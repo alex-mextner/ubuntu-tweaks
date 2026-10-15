@@ -40,6 +40,38 @@ class Defaults(unittest.TestCase):
     def test_missing_file_is_defaults(self):
         self.assertEqual(load_config("/nonexistent"), DEFAULTS)
 
+    def test_missing_file_returns_fresh_copy(self):
+        cfg = load_config("/nonexistent")
+        self.assertIsNot(cfg, DEFAULTS)
+        cfg["warn"]["low_avail_pct"] = 1
+        cfg["swap"]["drain_min_used_gb"] = 1.0
+        cfg["daemon"] = {}
+        self.assertEqual(DEFAULTS["warn"]["low_avail_pct"], 25)
+        self.assertEqual(ms.DEFAULTS["drain_min_used_gb"], 4.0)
+        self.assertEqual(DEFAULTS["daemon"]["interval_s"], 2)
+        cfg["swap"]["heavy_locks"].clear()
+        self.assertEqual(ms.DEFAULTS["heavy_locks"], ["/tmp/3d-cli-heavy.lock"])
+        self.assertEqual(ms.load_config("/nonexistent")["heavy_locks"], ["/tmp/3d-cli-heavy.lock"])
+        self.assertEqual(load_config("/nonexistent")["swap"]["heavy_locks"], ["/tmp/3d-cli-heavy.lock"])
+
+    def test_layout_covers_every_default_key(self):
+        import memguard_config
+
+        self.assertEqual(set(memguard_config.LAYOUT), set(DEFAULTS))
+        for name, (_, _, rows) in memguard_config.LAYOUT.items():
+            self.assertEqual({k for k, _ in rows if not k.startswith("#")}, set(DEFAULTS[name]), name)
+        self.assertEqual(set(tomllib.loads(render(DEFAULTS))["swap"]), set(ms.DEFAULTS))
+
+    def test_known_sections_validated_by_memguard_swap_apply_section(self):
+        with self.assertRaisesRegex(ValueError, r"unknown \[warn\] key 'nope'"):
+            ms.apply_section(DEFAULTS["warn"], {"nope": 1}, "x", "warn")
+        self.assertEqual(
+            ms.apply_section(
+                DEFAULTS["warn"], {"growth_gb": 5}, "x", "warn", base={**DEFAULTS["warn"], "top_abs_gb": 9}
+            ),
+            {**DEFAULTS["warn"], "growth_gb": 5, "top_abs_gb": 9},
+        )
+
     def test_shipped_toml_equals_defaults(self):
         self.assertEqual(load_config(os.path.join(MODULE, "memguard.toml")), DEFAULTS)
         with open(os.path.join(MODULE, "memguard.toml")) as f:
@@ -62,6 +94,9 @@ class Defaults(unittest.TestCase):
         self.assertEqual(cm.exception.key, "warn.low_avail_pt")
         with self.assertRaises(ConfigError):
             load_config(toml_file("warn = 1\n"))
+        with self.assertRaises(ConfigError) as cm:
+            load_config(toml_file('[swap]\n"" = 1\n'))
+        self.assertEqual(cm.exception.key, "swap.")
 
     def test_known_key_override_and_unknown_section_kept(self):
         cfg = load_config(toml_file("[warn]\nlow_avail_pct = 20\n[extra]\nx = 1\n"))
@@ -143,6 +178,10 @@ class Cli(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, "ultra\n"))
         r = self.run_cli("--config", base, "--get", "swap.heavy_locks")
         self.assertEqual((r.returncode, r.stdout), (0, "/tmp/3d-cli-heavy.lock\n"))
+        r = self.run_cli("--config", toml_file("[extra]\nflag = true\nn = 2.5\n"), "--get", "extra.flag")
+        self.assertEqual((r.returncode, r.stdout), (0, "true\n"))
+        r = self.run_cli("--config", toml_file("[extra]\nflag = true\nn = 2.5\n"), "--get", "extra.n")
+        self.assertEqual((r.returncode, r.stdout), (0, "2.5\n"))
         r = self.run_cli("--config", base, "--get", "nope.key")
         self.assertEqual(r.returncode, 2)
         r = self.run_cli("--render", toml_file('[critical]\navail_pct = "ten"\n'))

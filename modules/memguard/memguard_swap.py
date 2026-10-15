@@ -79,27 +79,33 @@ def same_type(default, value):
     return isinstance(value, str)
 
 
+def apply_section(defaults, table, where, name="swap", base=None):
+    """`table` (a parsed TOML table) over `base` (default: `defaults`), every key known to
+    `defaults` and of its type (same_type). Raises ValueError naming the first offending key;
+    memguard_config applies the same rule to the daemon's sections."""
+    if not isinstance(table, dict):
+        raise ValueError(f"{where}: [{name}] must be a table, got {type(table).__name__}")
+    cfg = dict(defaults if base is None else base)
+    for key, value in table.items():
+        if key not in defaults:
+            raise ValueError(f"{where}: unknown [{name}] key {key!r}")
+        if not same_type(defaults[key], value):
+            raise ValueError(f"{where}: [{name}] {key} = {value!r} has the wrong type")
+        cfg[key] = value
+    return cfg
+
+
 def load_config(path=None):
     """[swap] of memguard.toml over DEFAULTS. A missing file means defaults; an unknown key
     or one of the wrong type is an error (a typo must not silently disable a safety
     threshold)."""
     path = path or CONFIG_PATH
-    cfg = dict(DEFAULTS)
     try:
         with open(path, "rb") as f:
             data = tomllib.load(f)
     except FileNotFoundError:
-        return cfg
-    swap = data.get("swap", {})
-    if not isinstance(swap, dict):
-        raise ValueError(f"{path}: [swap] must be a table, got {type(swap).__name__}")
-    for key, value in swap.items():
-        if key not in DEFAULTS:
-            raise ValueError(f"{path}: unknown [swap] key {key!r}")
-        if not same_type(DEFAULTS[key], value):
-            raise ValueError(f"{path}: [swap] {key} = {value!r} has the wrong type")
-        cfg[key] = value
-    return cfg
+        return dict(DEFAULTS)
+    return apply_section(DEFAULTS, data.get("swap", {}), path)
 
 
 # ----------------------------------------------------------------------------- readers

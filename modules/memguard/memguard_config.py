@@ -19,6 +19,7 @@ CLI (used by install.sh):
 """
 
 import argparse
+import copy
 import datetime
 import sys
 import tomllib
@@ -150,6 +151,14 @@ LAYOUT = {
     ),
 }
 
+# A key missing from LAYOUT would silently vanish from the rendered file (and a stray one
+# would KeyError at render time): refuse to import instead.
+for _name, (_, _, _rows) in LAYOUT.items():
+    _keys = {k for k, _ in _rows if not k.startswith("#")}
+    assert _keys == set(DEFAULTS[_name]), f"LAYOUT[{_name!r}] keys {_keys ^ set(DEFAULTS[_name])} differ from DEFAULTS"
+assert set(LAYOUT) == set(DEFAULTS), "LAYOUT and DEFAULTS list different sections"
+del _name, _rows, _keys
+
 
 class ConfigError(ValueError):
     """A key of memguard.toml (or the user override) that cannot be used: `key` is
@@ -161,33 +170,41 @@ class ConfigError(ValueError):
 
 
 def _apply(base, data, where):
-    """`data` (parsed TOML, the shape of DEFAULTS) over `base`. A known section's keys must
-    exist in DEFAULTS with the default's type (memguard_swap.same_type: the rule swap-drain
-    applies to [swap]); an unknown section replaces the base one verbatim."""
-    cfg = {name: dict(section) if name in DEFAULTS else section for name, section in base.items()}
+    """`data` (parsed TOML, the shape of DEFAULTS) over `base`, as a fresh dict. A known
+    section is judged by memguard_swap.apply_section (the rule swap-drain applies to [swap]:
+    every key known to DEFAULTS and of the default's type); an unknown section replaces the
+    base one verbatim."""
+    cfg = copy.deepcopy(base)  # lists inside DEFAULTS (heavy_locks) must not be shared
     for name, table in data.items():
         if name not in DEFAULTS:
             cfg[name] = table
             continue
-        if not isinstance(table, dict):
-            raise ConfigError(name, f"{where}: [{name}] must be a table, got {type(table).__name__}")
-        defaults = DEFAULTS[name]
-        for key, value in table.items():
-            if key not in defaults:
-                raise ConfigError(f"{name}.{key}", f"{where}: unknown [{name}] key {key!r}")
-            if not memguard_swap.same_type(defaults[key], value):
-                raise ConfigError(f"{name}.{key}", f"{where}: [{name}] {key} = {value!r} has the wrong type")
-            cfg[name][key] = value
+        try:
+            cfg[name] = memguard_swap.apply_section(DEFAULTS[name], table, where, name, base=cfg[name])
+        except ValueError as e:
+            bad = (
+                next(
+                    (
+                        k
+                        for k in table
+                        if k not in DEFAULTS[name] or not memguard_swap.same_type(DEFAULTS[name][k], table[k])
+                    ),
+                    None,
+                )
+                if isinstance(table, dict)
+                else None
+            )
+            raise ConfigError(f"{name}.{bad}" if bad is not None else name, str(e)) from None
     return cfg
 
 
 def load_config(path=CONFIG_PATH):
-    """memguard.toml over DEFAULTS; a missing file means DEFAULTS."""
+    """memguard.toml over DEFAULTS; a missing file means DEFAULTS (always a fresh copy)."""
     try:
         with open(path, "rb") as f:
             data = tomllib.load(f)
     except FileNotFoundError:
-        return DEFAULTS
+        data = {}
     return _apply(DEFAULTS, data, path)
 
 
@@ -301,7 +318,7 @@ def main(argv=None):
         p.error(f"--get {args.get}: no such key")
     value = cfg[section][key]
     for item in value if isinstance(value, list) else [value]:
-        print(item)
+        print(item if isinstance(item, str) else _toml_value(item))
     return 0
 
 
