@@ -342,6 +342,34 @@ files. Installed by `modules/hang-capture/install.sh` (root, idempotent):
   `swapoff -a && swapon -a`; otherwise logs a skip. Values are keys under
   `[swap] drain_min_used_gb = 4`, `drain_headroom_gb = 8` in `memguard.toml`.
 
+#### Swap hygiene v2 (2026-10-15 refill cycle)
+
+Swap was 100 % full again (≈15.4 GB user-1000 + 1.8 GB system.slice) with ~25 GB free and
+no cgroup `memory.high`/`memory.max` forcing it: the biggest omp scope sat at 2.7 GB of 12 GB,
+the parent slices are unlimited. Cause: short spikes (allocstall ≈30k, PSI memory some
+avg300 > 0, kswapd scanning ≈4.6k pages/s) start global reclaim — helped by
+`vm.watermark_boost_factor=15000` and MGLRU — which swaps out idle anon heaps and `/tmp`
+tmpfs pages (Shmem ≈5.3 GB resident, ≈2 GB of tmpfs already in swap; `/tmp` is a 24 GB
+tmpfs with >19k agent scratch entries). `swap-drain` only moves those pages back into RAM;
+nothing is freed, so the next spike pushes them out again (503 GB out / 464 GB in over 4 days
+of uptime). Installer: `root-fixes/swap-hygiene2.sh` (idempotent, run with sudo).
+
+- `/etc/sysctl.d/93-memguard-reclaim.conf`: `vm.watermark_boost_factor = 0`. Boost reclaim
+  raised kswapd's target after fragmentation events and reclaimed with 25 GB free; the
+  normal min/low/high watermarks still apply.
+- `/usr/local/sbin/tmp-reaper` + `tmp-reaper.service` (oneshot, `Nice=10`, idle I/O) +
+  `tmp-reaper.timer` (`OnActiveSec=30min`, `OnUnitActiveSec=6h`). Deletes entries directly
+  under `/tmp` owned by uid 1000 whose whole tree is idle for > `TMP_REAPER_HOURS` (12 h,
+  mtime, plus atime for non-directories — directory atime is refreshed by the scan itself),
+  skipping names matching
+  `^(\.X11-unix|\.ICE-unix|\.font-unix|systemd-|snap-|tmux-|ssh-|dbus-|\.omp|omp-|hp-|h546|hang-|memguard)`,
+  mountpoints, trees containing inodes of another uid, and anything a process holds via an
+  fd, cwd or mmap (`/proc/*/{fd,cwd,map_files}` scan). One summary line (count, bytes) to the
+  journal; `--dry-run` lists candidates. `OnActiveSec` rather than `OnBootSec`: a monotonic
+  `OnBootSec` already elapsed on a days-old boot fires the moment the timer is enabled, i.e.
+  inside the installer; the installer only prints `tmp-reaper --dry-run | tail -15` so the
+  first real deletion happens 30 min later at the timer.
+
 ### Per-machine profile: `machines/msi-pulse-gl66/`
 
 Requirements of this laptop, each a file in the profile and a check in its `status.sh`:
