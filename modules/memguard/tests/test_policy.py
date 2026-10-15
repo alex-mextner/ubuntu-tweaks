@@ -93,6 +93,11 @@ class Merge(PolicyDirs):
         self.assertEqual(pol.classes, [])
         self.assertEqual(pol.oomd_pressure_kill, [])
 
+    def test_dotfiles_are_skipped(self):
+        self.put(self.sys, "10-x.toml", '[[class]]\nname = "x"\nmatch = { comm = "a" }\n')
+        self.put(self.sys, ".#10-x.toml", "not toml at all [[[\n")
+        self.assertEqual([c.name for c in self.load().classes], ["x"])
+
 
 class Matching(PolicyDirs):
     def test_cgroup_glob_matches_scope(self):
@@ -176,10 +181,23 @@ class Errors(PolicyDirs):
             self.load()
 
     def test_class_and_actions_must_be_arrays(self):
-        for text, key in (("class = 1\n", "class"), ('[[class]]\nname = "x"\nactions = false\n', "actions")):
+        for text, key in (
+            ("class = 1\n", "class"),
+            ('[[class]]\nname = "x"\nmatch = {}\nactions = false\n', "actions"),
+        ):
             self.put(self.sys, "10.toml", text)
             with self.assertRaisesRegex(PolicyError, key):
                 self.load()
+
+    def test_unknown_class_key_is_an_error(self):
+        self.put(self.sys, "10.toml", '[[class]]\nname = "x"\nmatch = { comm = "a" }\nprotected = true\n')
+        with self.assertRaisesRegex(PolicyError, "unknown key 'protected'"):
+            self.load()
+
+    def test_match_is_required(self):
+        self.put(self.sys, "10.toml", '[[class]]\nname = "x"\nprotect = true\n')
+        with self.assertRaisesRegex(PolicyError, "class 'x': match required"):
+            self.load()
 
     def test_deeply_nested_toml_is_a_policy_error(self):
         self.put(self.sys, "10.toml", "x = " + "[" * 1100 + "0" + "]" * 1100 + "\n")
@@ -211,18 +229,29 @@ class Errors(PolicyDirs):
         self.assertEqual(cm.exception.file, self.user.name)
 
 
+APP_SLICE = "user.slice/user-1000.slice/user@1000.service/app.slice/"
+
+
 class Shipped(unittest.TestCase):
+    def setUp(self):
+        self.pol = load_policy([os.path.join(MODULE, "policy.d")])
+
+    def scope(self, name, uid=1000):
+        return classify(self.pol, UnitFacts(cgroup=APP_SLICE + name, comms=[], cmdlines=[], uid=uid))
+
     def test_shipped_policy_d_loads(self):
-        pol = load_policy([os.path.join(MODULE, "policy.d")])
-        self.assertEqual([c.name for c in pol.classes], ["protected", "desktop-app", "docker", "docker-limited"])
+        pol = self.pol
+        self.assertEqual(
+            [c.name for c in pol.classes], ["protected", "desktop-app", "snap-app", "docker", "docker-limited"]
+        )
         self.assertEqual(pol.oomd_pressure_kill, [])
         self.assertTrue(pol.classes[0].protect)
-        for cls in pol.classes[2:]:
+        for cls in pol.classes[1:3]:
+            self.assertEqual(cls.display, {"resolver": "desktop-app"})
+            self.assertEqual([(a.stage, a.do) for a in cls.actions], [("warn", "notify"), ("critical", "freeze")])
+        for cls in pol.classes[3:]:
             self.assertEqual(cls.display, {"resolver": "exec", "exec": "/usr/local/libexec/memguard/docker-name"})
             self.assertEqual([(a.stage, a.do) for a in cls.actions], [("critical", "freeze")])
-        self.assertEqual(
-            [(a.stage, a.do) for a in pol.classes[1].actions], [("warn", "notify"), ("critical", "freeze")]
-        )
         self.assertEqual(
             classify(pol, UnitFacts(cgroup=None, comms=["gnome-shell"], cmdlines=[], uid=1000)).name, "protected"
         )
@@ -236,15 +265,15 @@ class Shipped(unittest.TestCase):
             classify(pol, UnitFacts(cgroup="docker-limited.slice/docker-abc.scope", comms=[], cmdlines=[], uid=0)).name,
             "docker-limited",
         )
-        app = "user.slice/user-1000.slice/user@1000.service/app.slice/"
-        for scope in (
-            "app-gnome-firefox-123.scope",
-            "app-flatpak-org.gimp.GIMP-9.scope",
-            "snap.firefox.firefox-1a2b.scope",
-        ):
-            self.assertEqual(
-                classify(pol, UnitFacts(cgroup=app + scope, comms=[], cmdlines=[], uid=1000)).name, "desktop-app"
-            )
+        self.assertEqual(self.scope("app-gnome-firefox-123.scope").name, "desktop-app")
+        self.assertEqual(self.scope("app-flatpak-org.gimp.GIMP-9.scope").name, "desktop-app")
+        self.assertEqual(self.scope("snap.firefox.firefox-1a2b.scope").name, "snap-app")
+
+    def test_terminal_spawn_scope_is_unclassified(self):
+        # a user shell (and any legacy omp session started in it) must never be frozen
+        # as a "desktop app": the spec forbids freezing all sessions plus the terminal
+        self.assertIsNone(self.scope("ptyxis-spawn-7f3a2c1e-9b8d-4e2f-a1c3-5d6e7f8a9b0c.scope"))
+        self.assertIsNone(self.scope("vte-spawn-7f3a2c1e-9b8d-4e2f-a1c3-5d6e7f8a9b0c.scope"))
 
 
 if __name__ == "__main__":

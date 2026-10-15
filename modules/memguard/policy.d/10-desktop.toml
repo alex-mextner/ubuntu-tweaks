@@ -1,9 +1,19 @@
 [[class]]
 name = "desktop-app"
-# glob on the cgroup path: app-gnome-*, app-flatpak-* and snap.<name>.* scopes alike
-match = { cgroup = "user.slice/*/app.slice/*.scope" }
+match = { cgroup = "user.slice/*/app.slice/app-*.scope" }     # glob on the cgroup path
 display = { resolver = "desktop-app" }                         # icon + name from .desktop
 actions = [
   { stage = "warn",     do = "notify" },                       # desktop notification
+  { stage = "critical", do = "freeze" },
+]
+
+# Snaps get their own scope name; app-* alone would also cover them only through a glob
+# that catches terminal spawn scopes (ptyxis-spawn-*, vte-spawn-*), which must stay out.
+[[class]]
+name = "snap-app"
+match = { cgroup = "user.slice/*/app.slice/snap.*.scope" }
+display = { resolver = "desktop-app" }
+actions = [
+  { stage = "warn",     do = "notify" },
   { stage = "critical", do = "freeze" },
 ]

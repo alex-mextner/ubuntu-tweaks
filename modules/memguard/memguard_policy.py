@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 STAGES = ("warn", "high", "critical")
 ACTIONS = ("notify", "freeze", "kill")
 MATCH_KEYS = ("cgroup", "comm", "cmdline", "uid")
+CLASS_KEYS = ("name", "match", "display", "protect", "ignore", "actions")
 
 
 class PolicyError(ValueError):
@@ -139,8 +140,13 @@ def _parse_class(raw, i):
     name = raw.get("name")
     if not isinstance(name, str) or not name:
         raise ValueError(f"class[{i}]: name must be a non-empty string")
+    unknown = sorted(set(raw) - set(CLASS_KEYS))
+    if unknown:
+        raise ValueError(f"class {name!r}: unknown key {unknown[0]!r} (known: {', '.join(CLASS_KEYS)})")
+    if "match" not in raw:
+        raise ValueError(f"class {name!r}: match required")
     try:
-        match = _parse_match(raw.get("match", {}))
+        match = _parse_match(raw["match"])
         actions = [_parse_action(a, j) for j, a in enumerate(_list(raw.get("actions", []), "actions"))]
     except ValueError as e:
         raise ValueError(f"class {name!r}: {e}") from None
@@ -174,14 +180,15 @@ def _parse_file(path):
 
 
 def policy_files(dirs):
-    """The files `load_policy` reads, in merge order. An absent directory contributes none
-    (the user dir is optional); any other listing failure is a PolicyError naming the
-    directory, so a reload never replaces a working policy with an empty one."""
+    """The files `load_policy` reads, in merge order: `*.toml`, editor dotfiles (`.#x.toml`)
+    skipped. An absent directory contributes none (the user dir is optional); any other
+    listing failure is a PolicyError naming the directory, so a reload never replaces a
+    working policy with an empty one."""
     out = []
     for d in dirs:
         d = os.path.expanduser(d)
         try:
-            names = sorted(n for n in os.listdir(d) if n.endswith(".toml"))
+            names = sorted(n for n in os.listdir(d) if n.endswith(".toml") and not n.startswith("."))
         except FileNotFoundError:
             continue
         except OSError as e:

@@ -160,17 +160,35 @@ a `[[class]]` with the same `name` replaces the earlier one (later/user wins). P
 name = "desktop-app"
 match = { cgroup = "user.slice/*/app.slice/app-*.scope" }     # glob on the cgroup path
 display = { resolver = "desktop-app" }                         # icon + name from .desktop
-[[class.actions]]
-stage = "warn";     do = "notify"                              # desktop notification
-[[class.actions]]
-stage = "critical"; do = "freeze"
+actions = [
+  { stage = "warn",     do = "notify" },                       # desktop notification
+  { stage = "critical", do = "freeze" },
+]
+
+[[class]]
+name = "snap-app"                                              # snap.<name>.*.scope; app-* must
+match = { cgroup = "user.slice/*/app.slice/snap.*.scope" }    # not widen to *.scope (terminal
+display = { resolver = "desktop-app" }                         # spawn scopes would be frozen)
+actions = [
+  { stage = "warn",     do = "notify" },
+  { stage = "critical", do = "freeze" },
+]
 
 [[class]]
 name = "docker"
 match = { cgroup = "system.slice/docker-*.scope" }
 display = { resolver = "exec", exec = "/usr/local/libexec/memguard/docker-name" }
-[[class.actions]]
-stage = "critical"; do = "freeze"
+actions = [
+  { stage = "critical", do = "freeze" },
+]
+
+[[class]]
+name = "docker-limited"                                        # cgroup-parent set by install
+match = { cgroup = "docker-limited.slice/docker-*.scope" }
+display = { resolver = "exec", exec = "/usr/local/libexec/memguard/docker-name" }
+actions = [
+  { stage = "critical", do = "freeze" },
+]
 
 [[class]]
 name = "protected"
@@ -181,7 +199,9 @@ protect = true                                                 # never frozen or
 - `match`: any of `cgroup` (glob, relative to `/sys/fs/cgroup`), `comm` (regex on
   `/proc/<pid>/comm`), `cmdline` (regex on the joined cmdline), `uid`. All given keys must
   match. First matching class in merged order wins for a unit; `protect = true` classes are
-  evaluated first and remove their pids and cgroups from every other class.
+  evaluated first and remove their pids and cgroups from every other class. Precisely:
+  classify evaluates protect classes first, then ignore classes, then the remaining classes
+  in merged order (first match wins).
 - `display`: how the dialog names a unit. Builtin `desktop-app` resolves the app id from the
   scope name (`app-gnome-<id>-…`, `app-flatpak-<id>-…`, `snap.<name>`) to its `.desktop` name
   and icon; builtin `cgroup-name` shows the scope name; `exec` runs the command with the
