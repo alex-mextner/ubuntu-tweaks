@@ -65,9 +65,24 @@ DEFAULTS = {
 }
 
 
+
+def same_type(default, value):
+    """True when `value` may replace `default`: bools only for bools, int/float for numbers
+    (never a bool), lists of str for lists, str otherwise. memguard_config judges the
+    daemon's sections with the same rule."""
+    if isinstance(default, bool):
+        return isinstance(value, bool)
+    if isinstance(default, (int, float)):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(default, list):
+        return isinstance(value, list) and all(isinstance(v, str) for v in value)
+    return isinstance(value, str)
+
+
 def load_config(path=None):
-    """[swap] of memguard.toml over DEFAULTS. A missing file means defaults; a key of the
-    wrong type is an error (a typo must not silently disable a safety threshold)."""
+    """[swap] of memguard.toml over DEFAULTS. A missing file means defaults; an unknown key
+    or one of the wrong type is an error (a typo must not silently disable a safety
+    threshold)."""
     path = path or CONFIG_PATH
     cfg = dict(DEFAULTS)
     try:
@@ -81,16 +96,7 @@ def load_config(path=None):
     for key, value in swap.items():
         if key not in DEFAULTS:
             raise ValueError(f"{path}: unknown [swap] key {key!r}")
-        default = DEFAULTS[key]
-        if isinstance(default, bool):
-            ok = isinstance(value, bool)
-        elif isinstance(default, (int, float)):
-            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
-        elif isinstance(default, list):
-            ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
-        else:
-            ok = isinstance(value, str)
-        if not ok:
+        if not same_type(DEFAULTS[key], value):
             raise ValueError(f"{path}: [swap] {key} = {value!r} has the wrong type")
         cfg[key] = value
     return cfg
