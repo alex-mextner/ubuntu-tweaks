@@ -158,7 +158,7 @@ a `[[class]]` with the same `name` replaces the earlier one (later/user wins). P
 ```toml
 [[class]]
 name = "desktop-app"
-match = { cgroup = "user.slice/*/app.slice/app-*.scope" }     # glob on the cgroup path
+match = { cgroup = "user.slice/*/*/app.slice/app-*.scope" }     # glob on the cgroup path
 display = { resolver = "desktop-app" }                         # icon + name from .desktop
 actions = [
   { stage = "warn",     do = "notify" },                       # desktop notification
@@ -167,7 +167,7 @@ actions = [
 
 [[class]]
 name = "snap-app"                                              # snap.<name>.*.scope; app-* must
-match = { cgroup = "user.slice/*/app.slice/snap.*.scope" }    # not widen to *.scope (terminal
+match = { cgroup = "user.slice/*/*/app.slice/snap.*.scope" }    # not widen to *.scope (terminal
 display = { resolver = "desktop-app" }                         # spawn scopes would be frozen)
 actions = [
   { stage = "warn",     do = "notify" },
@@ -196,7 +196,9 @@ match = { comm = "^(gnome-shell|pipewire|wireplumber|sshd|tailscaled|systemd.*|d
 protect = true                                                 # never frozen or killed
 ```
 
-- `match`: any of `cgroup` (glob, relative to `/sys/fs/cgroup`), `comm` (regex on
+- `match`: any of `cgroup` (glob, relative to `/sys/fs/cgroup`, `glob.glob(recursive=True)`
+  semantics: `*` stays within one path segment, `**` spans segments, so `app-*.scope` never
+  matches a `vte-spawn-*.scope` nested in `app-org.gnome.Terminal.slice`), `comm` (regex on
   `/proc/<pid>/comm`), `cmdline` (regex on the joined cmdline), `uid`. All given keys must
   match. First matching class in merged order wins for a unit; `protect = true` classes are
   evaluated first and remove their pids and cgroups from every other class. Precisely:
@@ -239,7 +241,7 @@ protect = true                                                 # never frozen or
 How the agent side plugs in (content and CLIs owned by agent-tools, dropped by `rig apply`;
 documented here as the reference use of the extension point):
 `~/.config/memguard/policy.d/50-agents.toml` matches
-`cgroup = "user.slice/*/omp.slice/omp-*.scope"`, `display.exec = "tg-ctl omp-live status
+`cgroup = "user.slice/*/*/omp.slice/omp-*.scope"`, `display.exec = "tg-ctl omp-live status
 --memguard"` (name "omp session: CRYPT", detail = cwd/title), `warn → notify.exec =
 "omp-steer --memguard"` (delivers mem-sentinel's steer text into the owning session),
 `critical → freeze`. The daemon never sees those names.

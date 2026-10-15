@@ -151,7 +151,7 @@ class Defaults(unittest.TestCase):
 ```python
 def test_user_dir_replaces_same_name(self):      # sys 10-desktop.toml name=desktop-app; user 10-desktop.toml same name, actions=[]; -> one class, actions == []
 def test_lexical_order_within_dir(self):          # 20-b.toml then 10-a.toml -> classes[0].name == "a"
-def test_cgroup_glob_matches_scope(self):         # "user.slice/*/app.slice/app-*.scope" matches "user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-firefox-123.scope"
+def test_cgroup_glob_matches_scope(self):         # "user.slice/*/*/app.slice/app-*.scope" matches "user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-firefox-123.scope"
 def test_all_given_keys_must_match(self):         # comm matches, uid differs -> None
 def test_protect_wins_over_earlier_class(self):   # desktop-app listed first; comm gnome-shell -> class.protect is True
 def test_first_match_wins(self):                  # two non-protect classes both match -> the earlier

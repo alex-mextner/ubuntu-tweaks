@@ -8,7 +8,10 @@ order, and a class with the same `name` replaces the earlier one in place (so th
 re-tune a shipped class without moving it); `[oomd] pressure_kill` lists are unioned.
 
 A class matches a unit when every given `match` key matches: `cgroup` is a glob on the
-cgroup path (fnmatch, `*` crosses `/`), `comm`/`cmdline` are regexes searched against any
+cgroup path with `glob.glob(recursive=True)` semantics (`*` and `?` stay inside one path
+segment, a whole `**` segment spans any number of segments, so `app-*.scope` cannot swallow
+a scope nested inside an `app-*.slice`; `cgroup_glob_match` is the matcher the sampler's
+enumeration agrees with), `comm`/`cmdline` are regexes searched against any
 pid of the unit, `uid` is exact. `classify` tries `protect = true` classes first regardless
 of order (they take their pids and cgroups away from every other class), then `ignore = true`
 classes the same way (returned as such so the caller drops the unit from accounting), then
@@ -19,6 +22,7 @@ Policy is untouched. Stdlib only.
 """
 
 import fnmatch
+import glob
 import os
 import re
 import tomllib
@@ -41,6 +45,7 @@ class PolicyError(ValueError):
 @dataclass
 class Match:
     cgroup: str | None = None
+    cgroup_re: re.Pattern | None = None  # cgroup_glob_regex(cgroup), compiled once at load
     comm: re.Pattern | None = None
     cmdline: re.Pattern | None = None
     uid: int | None = None
@@ -213,12 +218,48 @@ def load_policy(dirs):
     return Policy(classes=classes, oomd_pressure_kill=pressure_kill)
 
 
+def _segment_matches(pattern, name):
+    """One path segment against one pattern segment the way `glob` does: fnmatch (its `*`
+    cannot reach a `/`, `**` within a name is a plain `*`), a magic pattern never names a
+    dot-prefixed entry (glob skips hidden names unless the pattern segment is itself literal)."""
+    if name.startswith(".") and not pattern.startswith(".") and glob.has_magic(pattern):
+        return False
+    return fnmatch.fnmatchcase(name, pattern)
+
+
+def cgroup_glob_match(pattern, path):
+    """`path` (a cgroup relative to the root, no trailing slash) matches the `match.cgroup`
+    glob `pattern` exactly when `glob.glob(pattern, root_dir=root, recursive=True)` would list
+    it: segment by segment, a whole `**` segment spanning any number of segments (including
+    none, so `x/**` names `x` itself). Dynamic programming over segments — no regex over the
+    whole path, so no pattern can make a tick backtrack."""
+    pats = [p for p in pattern.split("/") if p]
+    segs = path.split("/")
+    # ok[j] = the first i pattern segments match the first j path segments
+    ok = [True] + [False] * len(segs)
+    for pat in pats:
+        if pat == "**":
+            # spans any run of non-hidden segments after a matched prefix
+            reach = False
+            for j in range(len(segs) + 1):
+                if j and (not reach or segs[j - 1].startswith(".")):
+                    reach = False
+                reach = reach or ok[j]
+                ok[j] = reach
+        else:
+            prev = ok
+            ok = [False] * (len(segs) + 1)
+            for j in range(1, len(segs) + 1):
+                ok[j] = prev[j - 1] and _segment_matches(pat, segs[j - 1])
+    return ok[len(segs)]
+
+
 def matches(match, facts):
     """Every given key of `match` holds for `facts`; a match with no keys matches nothing."""
     given = False
     if match.cgroup is not None:
         given = True
-        if facts.cgroup is None or not fnmatch.fnmatchcase(facts.cgroup, match.cgroup):
+        if facts.cgroup is None or not cgroup_glob_match(match.cgroup, facts.cgroup):
             return False
     if match.comm is not None:
         given = True

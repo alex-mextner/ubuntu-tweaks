@@ -1,6 +1,6 @@
 [[class]]
 name = "desktop-app"
-match = { cgroup = "user.slice/*/app.slice/app-*.scope" }     # glob on the cgroup path
+match = { cgroup = "user.slice/*/*/app.slice/app-*.scope" }     # glob on the cgroup path
 display = { resolver = "desktop-app" }                         # icon + name from .desktop
 actions = [
   { stage = "warn",     do = "notify" },                       # desktop notification
@@ -11,7 +11,7 @@ actions = [
 # that catches terminal spawn scopes (ptyxis-spawn-*, vte-spawn-*), which must stay out.
 [[class]]
 name = "snap-app"
-match = { cgroup = "user.slice/*/app.slice/snap.*.scope" }
+match = { cgroup = "user.slice/*/*/app.slice/snap.*.scope" }
 display = { resolver = "desktop-app" }
 actions = [
   { stage = "warn",     do = "notify" },

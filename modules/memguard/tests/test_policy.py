@@ -6,6 +6,7 @@ Run: python3 -B -m unittest discover -s modules/memguard/tests
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 MODULE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -15,7 +16,7 @@ from memguard_policy import PolicyError, UnitFacts, classify, load_policy  # noq
 DESKTOP = """
 [[class]]
 name = "desktop-app"
-match = { cgroup = "user.slice/*/app.slice/app-*.scope" }
+match = { cgroup = "user.slice/*/*/app.slice/app-*.scope" }
 display = { resolver = "desktop-app" }
 actions = [
   { stage = "warn",     do = "notify" },
@@ -58,7 +59,7 @@ class Merge(PolicyDirs):
         self.put(
             self.user,
             "10-desktop.toml",
-            '[[class]]\nname = "desktop-app"\nmatch = { cgroup = "user.slice/*/app.slice/app-*.scope" }\n',
+            '[[class]]\nname = "desktop-app"\nmatch = { cgroup = "user.slice/*/*/app.slice/app-*.scope" }\n',
         )
         pol = self.load()
         self.assertEqual([c.name for c in pol.classes], ["desktop-app"])
@@ -86,7 +87,7 @@ class Merge(PolicyDirs):
     def test_cgroup_globs(self):
         self.put(self.sys, "10-desktop.toml", DESKTOP)
         self.put(self.sys, "00-protected.toml", PROTECTED)
-        self.assertEqual(self.load().cgroup_globs(), ["user.slice/*/app.slice/app-*.scope"])
+        self.assertEqual(self.load().cgroup_globs(), ["user.slice/*/*/app.slice/app-*.scope"])
 
     def test_missing_dir_is_empty(self):
         pol = load_policy([os.path.join(self.sys.name, "nope")])
@@ -105,6 +106,87 @@ class Matching(PolicyDirs):
         cls = classify(self.load(), facts(cgroup=SCOPE))
         self.assertEqual(cls.name, "desktop-app")
         self.assertIsNone(classify(self.load(), facts(cgroup="system.slice/cron.service")))
+
+    def test_star_stays_in_a_segment_and_doublestar_spans(self):
+        self.put(self.sys, "10-x.toml", '[[class]]\nname = "x"\nmatch = { cgroup = "a/**/c-*.scope" }\n')
+        pol = self.load()
+        self.assertIsNotNone(classify(pol, facts(cgroup="a/b1/b2/c-1.scope")))
+        self.assertIsNotNone(classify(pol, facts(cgroup="a/c-1.scope")))
+        self.assertIsNone(classify(pol, facts(cgroup="a/b/c-1.slice/d.scope")))
+        self.assertIsNone(classify(pol, facts(cgroup="a/b/c-1.scope/x")))
+        self.assertIsNone(classify(pol, facts(cgroup="xa/b/c-1.scope")))
+        # an embedded ** is a plain * for glob.glob too: it must not cross a slash
+        self.put(self.sys, "10-x.toml", '[[class]]\nname = "x"\nmatch = { cgroup = "a/c-**.scope" }\n')
+        pol = self.load()
+        self.assertIsNotNone(classify(pol, facts(cgroup="a/c-1.scope")))
+        self.assertIsNone(classify(pol, facts(cgroup="a/c-1.slice/d.scope")))
+        # a negated class never consumes a slash either
+        self.put(self.sys, "10-x.toml", '[[class]]\nname = "x"\nmatch = { cgroup = "app-*[!x]*.scope" }\n')
+        pol = self.load()
+        self.assertIsNotNone(classify(pol, facts(cgroup="app-firefox.scope")))
+        self.assertIsNone(classify(pol, facts(cgroup="app-terminal.slice/vte-spawn-abc.scope")))
+        self.put(self.sys, "10-x.toml", '[[class]]\nname = "x"\nmatch = { cgroup = "app-[!-a].scope" }\n')
+        pol = self.load()
+        self.assertIsNotNone(classify(pol, facts(cgroup="app-1.scope")))
+        self.assertIsNone(classify(pol, facts(cgroup="app--.scope")))
+        self.assertIsNone(classify(pol, facts(cgroup="app-/.scope")))
+        self.put(self.sys, "10-x.toml", '[[class]]\nname = "x"\nmatch = { cgroup = "app-[!a-].scope" }\n')
+        pol = self.load()
+        self.assertIsNotNone(classify(pol, facts(cgroup="app-b.scope")))
+        self.assertIsNone(classify(pol, facts(cgroup="app--.scope")))
+        self.assertIsNone(classify(pol, facts(cgroup="app-/.scope")))
+        # a class spanning a slash is split at the slash, as glob.glob splits its pattern
+        self.put(self.sys, "10-x.toml", '[[class]]\nname = "x"\nmatch = { cgroup = "app-[a/]*.scope" }\n')
+        pol = self.load()
+        self.assertIsNotNone(classify(pol, facts(cgroup="app-[a/]b.scope")))
+        self.assertIsNone(classify(pol, facts(cgroup="app-ab.scope")))
+        self.assertIsNone(classify(pol, facts(cgroup="app-/vte-spawn.scope")))
+        # a terminal ** names the directory itself (glob.glob lists "work.slice/") and all below
+        self.put(self.sys, "10-x.toml", '[[class]]\nname = "x"\nmatch = { cgroup = "work.slice/**" }\n')
+        pol = self.load()
+        self.assertIsNotNone(classify(pol, facts(cgroup="work.slice")))
+        self.assertIsNotNone(classify(pol, facts(cgroup="work.slice/a/b.scope")))
+        self.assertIsNone(classify(pol, facts(cgroup="work.slicex")))
+        self.put(self.sys, "10-x.toml", '[[class]]\nname = "x"\nmatch = { cgroup = "work.slice/**/**" }\n')
+        pol = self.load()
+        self.assertIsNotNone(classify(pol, facts(cgroup="work.slice")))
+        self.assertIsNotNone(classify(pol, facts(cgroup="work.slice/a/b.scope")))
+        self.put(self.sys, "10-x.toml", '[[class]]\nname = "x"\nmatch = { cgroup = "work.slice/**/**/**.scope" }\n')
+        pol = self.load()
+        self.assertIsNotNone(classify(pol, facts(cgroup="work.slice/team/job.scope")))
+        self.assertIsNotNone(classify(pol, facts(cgroup="work.slice/job.scope")))
+        self.assertIsNone(classify(pol, facts(cgroup="work.slice/job.scope/x")))
+        self.put(self.sys, "10-x.toml", '[[class]]\nname = "x"\nmatch = { cgroup = "work.slice/**" }\n')
+        pol = self.load()
+        self.assertIsNotNone(classify(pol, facts(cgroup="work.slice/job\nchild.scope")))
+
+    def test_many_stars_do_not_backtrack_exponentially(self):
+        pattern = "work.slice/" + "*a" * 12 + "b.scope"
+        self.put(self.sys, "10-x.toml", f'[[class]]\nname = "x"\nmatch = {{ cgroup = "{pattern}" }}\n')
+        pol = self.load()
+        t0 = time.monotonic()
+        self.assertIsNone(classify(pol, facts(cgroup="work.slice/" + "a" * 60 + ".scope")))
+        self.assertIsNotNone(classify(pol, facts(cgroup="work.slice/" + "a" * 60 + "b.scope")))
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_hidden_segments_need_a_literal_dot(self):
+        # glob.glob never lists dot-prefixed entries for a wildcard segment or under **
+        self.put(self.sys, "10-x.toml", '[[class]]\nname = "x"\nmatch = { cgroup = "a/**/*.scope" }\n')
+        pol = self.load()
+        self.assertIsNotNone(classify(pol, facts(cgroup="a/b/c.scope")))
+        self.assertIsNone(classify(pol, facts(cgroup="a/.b/c.scope")))
+        self.assertIsNone(classify(pol, facts(cgroup="a/b/.c.scope")))
+        self.put(self.sys, "10-x.toml", '[[class]]\nname = "x"\nmatch = { cgroup = "a/.b/*.scope" }\n')
+        self.assertIsNotNone(classify(self.load(), facts(cgroup="a/.b/c.scope")))
+
+    def test_many_globstars_do_not_backtrack_exponentially(self):
+        pattern = "**/a/" * 12 + "Z"
+        self.put(self.sys, "10-x.toml", f'[[class]]\nname = "x"\nmatch = {{ cgroup = "{pattern}" }}\n')
+        pol = self.load()
+        t0 = time.monotonic()
+        self.assertIsNone(classify(pol, facts(cgroup="a/" * 60 + "Y")))
+        self.assertIsNotNone(classify(pol, facts(cgroup="a/" * 60 + "Z")))
+        self.assertLess(time.monotonic() - t0, 1.0)
 
     def test_all_given_keys_must_match(self):
         self.put(self.sys, "10.toml", '[[class]]\nname = "x"\nmatch = { comm = "^foo$", uid = 1000 }\n')
@@ -274,6 +356,11 @@ class Shipped(unittest.TestCase):
         # as a "desktop app": the spec forbids freezing all sessions plus the terminal
         self.assertIsNone(self.scope("ptyxis-spawn-7f3a2c1e-9b8d-4e2f-a1c3-5d6e7f8a9b0c.scope"))
         self.assertIsNone(self.scope("vte-spawn-7f3a2c1e-9b8d-4e2f-a1c3-5d6e7f8a9b0c.scope"))
+
+    def test_nested_terminal_scope_is_not_desktop_app(self):
+        # GNOME Terminal puts each tab in app-org.gnome.Terminal.slice/vte-spawn-*.scope:
+        # `*` must not cross `/`, or `app-*.scope` swallows the nested shell scope
+        self.assertIsNone(self.scope("app-org.gnome.Terminal.slice/vte-spawn-abc.scope"))
 
 
 if __name__ == "__main__":
