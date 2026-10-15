@@ -1,0 +1,16 @@
+[[class]]
+name = "docker"
+match = { cgroup = "system.slice/docker-*.scope" }
+display = { resolver = "exec", exec = "/usr/local/libexec/memguard/docker-name" }
+actions = [
+  { stage = "critical", do = "freeze" },
+]
+
+# Containers started after the installer set docker's cgroup-parent (docker-limited.slice).
+[[class]]
+name = "docker-limited"
+match = { cgroup = "docker-limited.slice/docker-*.scope" }
+display = { resolver = "exec", exec = "/usr/local/libexec/memguard/docker-name" }
+actions = [
+  { stage = "critical", do = "freeze" },
+]
