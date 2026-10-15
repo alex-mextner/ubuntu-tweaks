@@ -110,9 +110,14 @@ top_abs_gb = 8
 growth_gb = 4                 # (b) class grew ≥ 4 GB within growth_window_s
 growth_window_s = 30
 fall_gb_per_min = 6           # (c) MemAvailable falling ≥ 6 GB/min → fastest-growing class
-swapfree_pct = 30             # (d) SwapFree < 30 % → largest class
+swapfree_pct = 30             # (d) SwapFree < 30 % → the class holding the most swap (≥ swap_blame_gb)
+swap_blame_gb = 0.5           #     (d) names only a class that itself holds this much swap: on a full
+                              #     swap the largest class is often not the one swapped out
 class_max_gb = 16             # (e) one class ≥ 16 GB
 notify_cooldown_s = 180       # per class and per notify target
+repeat_cooldown_s = 900       # a notify with the same reasons and the same footprint (± repeat_delta_gb)
+repeat_delta_gb = 1           # as the last one to that class says nothing new: hold it this long
+kill_min_gb = 0.5             # a child below this anon RSS is not worth naming as the process to kill
 
 [critical]                    # heuristic f
 avail_pct = 10                # avail < 10 % (~1 min above earlyoom's 4 %)
@@ -185,17 +190,22 @@ protect = true                                                 # never frozen or
 - `[[class.actions]]`: ordered by stage `warn | high | critical`; `do = notify | freeze |
   kill`. `warn` fires on heuristics a–e for that unit; `high` fires when the unit alone
   exceeds `class_max_gb` *and* avail < `low_avail_pct`; `critical` is machine-wide (f).
-  `notify` takes `exec = "<cmd>"` (default: the desktop notification via the dialog
-  service). The JSON on stdin is the extension point:
+  `notify` takes `exec = "<cmd>"` (default: `notify-send` with the desktop env borrowed from a
+  user process, as mem-sentinel does). The JSON on stdin is the extension point:
 
   ```json
   {"schema": 1, "stage": "warn", "class": "agents", "unit": "omp.slice/omp-4242-1760181234.scope",
    "cgroup": "/sys/fs/cgroup/user.slice/…/omp-4242-1760181234.scope",
-   "pids": [4242, 4310], "rss": 9123456789, "growth_30s": 4521000000,
-   "top": [{"pid": 4310, "comm": "node", "rss": 3100000000}],
+   "pids": [4242, 4310], "leader": 4242, "footprint": 9123456789, "growth_30s": 4521000000,
+   "top": [{"pid": 4310, "comm": "node", "anon": 3100000000}],
    "machine": {"total": 51539607552, "avail": 9000000000, "fall_per_min": 6800000000,
-               "swap_free_pct": 12, "psi_full_avg10": 4.0}, "reasons": ["(b) grew 4.2 GB in 30 s"]}
+               "swap_free_pct": 12, "psi_full_avg10": 4.0}, "draining": false,
+   "reasons": ["(b) grew 4.2 GB in 30 s"]}
   ```
+
+  While a swap drain is active the daemon sends no warn hook for growth/fall; a hook that
+  still fires (the (a)/(b) gates) carries `"draining": true` and its reasons text ends with
+  `"swapoff in progress — not a leak"`.
 
   Rate-limited by `notify_cooldown_s` per unit; a repeat carries `"nth": 2`. Executed as
   the unit's uid (`runuser -u <user>` with the user's `PATH`/`HOME`, as mem-sentinel does),
@@ -220,7 +230,7 @@ documented here as the reference use of the extension point):
 |---|---|---|
 | warn | a–e on a unit | the unit's `warn` actions (notify); status line in the log |
 | high | unit ≥ `class_max_gb` and avail < `low_avail_pct` | the unit's `high` actions; default policy: notify again with `nth` |
-| critical | avail < 10 % or PSI full avg10 > 20 | freeze non-protected units largest-first until projected avail ≥ 30 % (frozen units' `memory.current` is subtracted from "used" — freezing does not free memory, it stops the growth and the thrash); open the dialog; `logger -p user.crit`; GNOME notification if no dialog |
+| critical | avail < 10 % or PSI full avg10 > 20 | freeze non-protected units largest-first until projected avail ≥ 30 % (frozen units' footprint is subtracted from "used" — freezing does not free memory, it stops the growth and the thrash); open the dialog; `logger -p user.crit`; GNOME notification if no dialog |
 | recovered | avail ≥ 30 % for one full tick while units are frozen | start the countdown (30 s); on expiry `cgroup.freeze = 0` largest-last; a new critical cancels the countdown |
 
 Freeze = `echo 1 > <cgroup>/cgroup.freeze`; trees = `SIGSTOP` all pids. The daemon keeps
@@ -450,6 +460,13 @@ files. Installed by `modules/hang-capture/install.sh` (root, idempotent):
   - `journalctl -t swap-drain` has one line per decision (`skip <reason>: …` or
     `drain start: …`, then `drain done|aborted in Ns …`).
 
+The daemon exposes one seam for the gated drain: `Daemon.swap_drain_trigger(sample) -> bool`,
+called once per tick after the stage step; it feeds `memguard_swap.DrainTrigger` when that
+class is importable (ported from 67b165d) and starts `swap-drain.service` through
+`memguard_swap`'s state-file contract; it returns False when the class is absent. The daemon
+reads `/run/memguard/swap-drain.json` every tick: an active drain (`active_drain`) marks the
+sample `draining`.
+
 #### Swap hygiene v2 (2026-10-15 refill cycle)
 
 Swap was 100 % full again (≈15.4 GB user-1000 + 1.8 GB system.slice) with ~25 GB free and
@@ -460,7 +477,8 @@ avg300 > 0, kswapd scanning ≈4.6k pages/s) start global reclaim — helped by
 tmpfs pages (Shmem ≈5.3 GB resident, ≈2 GB of tmpfs already in swap; `/tmp` is a 24 GB
 tmpfs with >19k agent scratch entries). `swap-drain` only moves those pages back into RAM;
 nothing is freed, so the next spike pushes them out again (503 GB out / 464 GB in over 4 days
-of uptime). Installer: `root-fixes/swap-hygiene2.sh` (idempotent, run with sudo).
+of uptime). Installer: `modules/memguard/install.sh` (Task 11a); `root-fixes/swap-hygiene2.sh`
+was the hand-run original.
 
 - `/etc/sysctl.d/93-memguard-reclaim.conf`: `vm.watermark_boost_factor = 0`. Boost reclaim
   raised kswapd's target after fragmentation events and reclaimed with 25 GB free; the
@@ -567,7 +585,7 @@ today only links extensions; the flag is additive).
 
 | Module | Files → target |
 |---|---|
-| `modules/memguard/` | `memguard.py` → `/usr/local/sbin/memguard`; `memguard.service` → `/etc/systemd/system/`; `memguard.toml` → `/etc/memguard/memguard.toml`; `policy.d/10-desktop.toml`, `20-docker.toml`, `00-protected.toml` → `/etc/memguard/policy.d/`; `memguard-dialog.py` → `/usr/local/libexec/memguard/dialog`; `memguard-dialog.service` → `/etc/systemd/user/`; `memguard-cli.py` → `/usr/local/bin/memguard`; `docker-name` → `/usr/local/libexec/memguard/`; `earlyoom.default` → `/etc/default/earlyoom`; `oomd/-.slice.conf` → `/etc/systemd/system/-.slice.d/90-memguard.conf`; `oomd/oomd.conf` → `/etc/systemd/oomd.conf.d/90-memguard.conf`; `docker-limited.slice` → `/etc/systemd/system/`; `92-memguard.sysctl.conf` → `/etc/sysctl.d/92-memguard.conf`; `swap-drain{,.service,.timer}` → `/usr/local/sbin/`, `/etc/systemd/system/`; `logrotate` → `/etc/logrotate.d/memguard` |
+| `modules/memguard/` | `memguard.py` → `/usr/local/sbin/memguard`; `memguard_{config,policy,sample,engine,actions,proto}.py` → `/usr/local/lib/memguard/`; `memguard_swap.py` → `/usr/local/lib/memguard/`; `memguard.service` → `/etc/systemd/system/`; `memguard.toml` → `/etc/memguard/memguard.toml`; `policy.d/10-desktop.toml`, `20-docker.toml`, `00-protected.toml` → `/etc/memguard/policy.d/`; `memguard-dialog.py` → `/usr/local/libexec/memguard/dialog`; `memguard-dialog.service` → `/etc/systemd/user/`; `memguard` → `/usr/local/bin/memguard`; `memguard-test.slice` nothing to install (transient); `docker-name` → `/usr/local/libexec/memguard/`; `earlyoom.default` → `/etc/default/earlyoom`; `oomd/-.slice.conf` → `/etc/systemd/system/-.slice.d/90-memguard.conf`; `oomd/oomd.conf` → `/etc/systemd/oomd.conf.d/90-memguard.conf`; `docker-limited.slice` → `/etc/systemd/system/`; `92-memguard.sysctl.conf` → `/etc/sysctl.d/92-memguard.conf`; `swap-drain{,.service,.timer}` → `/usr/local/sbin/`, `/etc/systemd/system/`; `50-memguard-swap-drain.rules` → `/etc/polkit-1/rules.d/`; `logrotate` → `/etc/logrotate.d/memguard` |
 | `modules/hang-capture/` | `90-lockup-capture.conf`, `90-dirty-writeback.conf`, `91-hang-evidence.conf` → `/etc/sysctl.d/`; `hw-watchdog.service` → `/etc/systemd/system/`; `90-hw-watchdog.conf` → `/etc/systemd/system.conf.d/`; `90-hang.conf` → `/etc/systemd/journald.conf.d/`; `hang-probe.sh` → `/usr/local/sbin/hang-probe`; `hang-probe.service` → `/etc/systemd/system/`; `after-hang.sh` → `/usr/local/sbin/after-hang`; `logrotate` → `/etc/logrotate.d/hang-probe` |
 | `modules/apple-hid-battery/` | `livepatch_hid_battery_offset.c`, `Makefile` (source, in repo); `build.sh` → `.ko` per kernel; `install.sh` → `/lib/modules/<k>/updates/livepatch_hid_battery_offset.ko`, `/etc/modules-load.d/livepatch-hid-battery-offset.conf`; `status.sh` |
 | `machines/msi-pulse-gl66/` | per-machine profile, applied only when `dmidecode -s system-product-name` matches `profile.toml` `match`: `90-usb-stability.rules` → `/etc/udev/rules.d/` (keep hubs, JMS578 bridge, both xHCI awake; never applied so far); `usb-storage-quirks.modprobe.conf`, `nvidia-runtime-pm.modprobe.conf` → `/etc/modprobe.d/` + `update-initramfs -u -k all`; `kernel-15.sh` (applied, current state: pins 7.0.0-15); `BIOS.md`; `inventory/` (see *Per-machine profile*) |
@@ -688,7 +706,7 @@ Once `ubuntu-tweak apply --commit --only memguard,hang-capture` (or
 - 19:5x: "WARNING #2, still growing" was sent with growth +0.0 GB, tree shrinking 9.8 -> 7.5 GB, avail 36.6 GB (79 %). Escalation (`nth`) MUST re-check the triggering reason on the current tick; a repeat notify without a live reason is a bug.
 - `fall_per_min` showed 6.8 GB/min while avail moved 36.4 -> 36.6 GB: compute the slope over the 60 s ring, report 0 when |delta avail| < 256 MB.
 - Tree accounting by RSS double-counts shared pages of omp + its subagents (7.5 GB for a tree whose top-3 sum to 0.7 GB): use PSS (`/proc/<pid>/smaps_rollup`) for process trees; cgroups use the `memory.stat` footprint (not `memory.current`, agent-tools#884).
-- The 2.4 GB spike was `tasklib.classify_server` (task-cli local model, on-demand, lives ~minutes): policy needs `ignore = { comm = "..." }` entries for known short-lived daemons; agent-tools' `50-agents.toml` (dropped by rig) carries one for classify_server.
+- The 2.4 GB spike was `tasklib.classify_server` (task-cli local model, on-demand, lives ~minutes): policy needs `ignore = { comm = "..." }` entries for known short-lived daemons; agent-tools' `50-agents.toml` (dropped by rig) carries one for classify_server; in this policy format that is a class with `ignore = true`: its pids and cgroups are removed from accounting the same way `protect` removes them from actions.
 
 ### 2026-10-13 22:04 critical: headless sessions are unreachable by steer
 
