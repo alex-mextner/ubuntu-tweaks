@@ -184,10 +184,11 @@ STATE = {
 
 
 class FakeDaemon:
-    """One canned reply per connection on a tmp socket; records what the client sent."""
+    """One canned reply per connection on a tmp socket (after `delay` seconds; never when
+    `reply` is None); records what the client sent."""
 
-    def __init__(self, path, reply):
-        self.path, self.reply, self.received = path, reply, []
+    def __init__(self, path, reply, delay=0.0):
+        self.path, self.reply, self.delay, self.received, self.held = path, reply, delay, [], []
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.srv.bind(path)
         self.srv.listen(4)
@@ -201,15 +202,23 @@ class FakeDaemon:
                 c, _ = self.srv.accept()
             except OSError:
                 return
-            with c, c.makefile("rb") as f:
-                line = f.readline()
-                if not line:
-                    continue
+            f = c.makefile("rb")
+            line = f.readline()
+            if line:
                 self.received.append(json.loads(line))
-                c.sendall((json.dumps(self.reply) + "\n").encode())
+            if line and self.reply is None:
+                self.held.append((c, f))  # stays open: the CLI must give up on its own, not see a close
+                continue
+            with c, f:
+                if line:
+                    time.sleep(self.delay)
+                    c.sendall((json.dumps(self.reply) + "\n").encode())
 
     def close(self):
         self.srv.close()
+        for c, f in self.held:
+            f.close()
+            c.close()
         self.thread.join(1)
 
 
@@ -226,8 +235,8 @@ class DaemonCommands(unittest.TestCase):
             os.unlink(self.sock)
         os.rmdir(self.dir)
 
-    def fake(self, reply):
-        self.daemon = FakeDaemon(self.sock, reply)
+    def fake(self, reply, delay=0.0):
+        self.daemon = FakeDaemon(self.sock, reply, delay)
         return self.daemon
 
     def memguard(self, *args):
@@ -245,6 +254,29 @@ class DaemonCommands(unittest.TestCase):
         self.assertEqual(lines[1], "Big — tab x  9.0 GB  app frozen  [app.slice/big.scope]")
         self.assertEqual(lines[2], "Small  1.0 GB  app ok  [app.slice/small.scope]")
         self.assertEqual(d.received, [{"req": "status"}])
+
+    def test_status_without_swap_shows_swap_free_100(self):
+        self.fake({**STATE, "machine": {**STATE["machine"], "swap_total": 0, "swap_free": 0}})
+        r = self.memguard("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("  swap free 100%  ", r.stdout.splitlines()[0])
+
+    def test_slow_reply_is_waited_for(self):
+        # the daemon serves between ticks and test/kill take seconds: 6 s is not "unreachable"
+        d = self.fake({"ok": True, "unit": "memguard-test.slice/memguard-test-1.scope"}, delay=6)
+        r = self.memguard("test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(d.received, [{"req": "test"}])
+        self.assertIn("memguard-test-1.scope", r.stdout)
+
+    def test_no_reply_is_a_timeout_not_the_group_hint(self):
+        self.fake(None)
+        r = self.memguard("kill", "app.slice/big.scope", "--reply-timeout", "1")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(
+            r.stderr.strip(), "memguard: daemon did not answer within 1 s — check `memguard status` before retrying"
+        )
+        self.assertNotIn("unreachable", r.stderr)
 
     def test_status_marks_swapoff_in_progress(self):
         self.fake({**STATE, "machine": {**STATE["machine"], "draining": True}})

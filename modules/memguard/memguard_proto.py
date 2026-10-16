@@ -7,8 +7,10 @@ the connection and the daemon then writes every event it emits (`events`): `stat
 full snapshot: stage, machine, countdown, units), `frozen`, `thawed`, `countdown`.
 Requests: `status`, `resume` + `unit`, `resume-all`, `kill` + `unit`, `cancel-countdown`,
 `test` (docs/specs/memguard.md § Dialog). An unreachable daemon is a `ConnectionError`
-whatever the socket error was. `unit_line` is the one-line rendering of a `state` unit the
-CLI prints and the dialog uses as accessible text. Stdlib only.
+whatever the socket error was; a daemon that accepted the request but did not answer in
+time is its subclass `ReplyTimeout` (the request may still be applied). `unit_line` is
+the one-line rendering of a `state` unit the CLI prints and the dialog uses as
+accessible text. Stdlib only.
 """
 
 import json
@@ -16,6 +18,10 @@ import socket
 
 SOCK = "/run/memguard/sock"
 GB = 1024**3
+
+
+class ReplyTimeout(ConnectionError):
+    """The daemon took the request but no reply arrived within the timeout."""
 
 
 def _connect(sock, timeout):
@@ -34,12 +40,15 @@ def _send(s, req):
 
 
 def request(req, sock=SOCK, timeout=5):
-    """One request, its reply; `ConnectionError` when the daemon cannot be reached."""
+    """One request, its reply; `ConnectionError` when the daemon cannot be reached,
+    `ReplyTimeout` when it was reached but did not answer within `timeout`."""
     s = _connect(sock, timeout)
     with s, s.makefile("rb") as f:
         try:
             _send(s, req)
             line = f.readline()
+        except TimeoutError:
+            raise ReplyTimeout(f"memguard daemon at {sock} did not answer within {timeout} s") from None
         except OSError as e:
             raise ConnectionError(f"memguard daemon at {sock}: {e}") from None
     if not line:

@@ -78,6 +78,21 @@ class ProtoTest(unittest.TestCase):
         with self.assertRaises(ConnectionError):
             next(proto.events(sock=os.path.join(self.tmp.name, "missing")))
 
+    def test_silent_daemon_is_reply_timeout(self):
+        """Reached but unanswered: `ReplyTimeout`, a `ConnectionError` the caller can tell apart."""
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.path)
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        held = []
+        threading.Thread(target=lambda: held.append(srv.accept()[0]), daemon=True).start()
+        with self.assertRaises(proto.ReplyTimeout) as cm:
+            proto.request({"req": "status"}, sock=self.path, timeout=0.3)
+        self.assertIsInstance(cm.exception, ConnectionError)
+        self.assertIn("did not answer within 0.3 s", str(cm.exception))
+        for c in held:
+            c.close()
+
     def test_unit_line(self):
         u = {
             "key": "user.slice/app-gnome-firefox-1.scope",

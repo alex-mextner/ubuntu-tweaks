@@ -32,6 +32,7 @@ import memguard_swap as ms  # noqa: E402
 
 UNIT = "swap-drain.service"
 DECISION_TIMEOUT_S = 120     # fall sampling + heavy scan take ~20 s; a start queued behind a job longer
+REPLY_TIMEOUT_S = 25         # below the daemon's REQUEST_TIMEOUT_S (30): its "daemon busy" arrives first
 
 
 def swap_drain_bin():
@@ -119,14 +120,14 @@ def swap_drain(args, extra):
         time.sleep(1)
 
 
-def pct(part, whole):
-    return round(100 * part / whole) if whole else 0
+def pct(part, whole, empty=0):
+    return round(100 * part / whole) if whole else empty
 
 
 def machine_line(state):
     m = state.get("machine") or {}
     line = (f"avail {(m.get('avail') or 0) / proto.GB:.1f} GB ({pct(m.get('avail') or 0, m.get('total') or 0)}%)  "
-            f"swap free {pct(m.get('swap_free') or 0, m.get('swap_total') or 0)}%  "
+            f"swap free {pct(m.get('swap_free') or 0, m.get('swap_total') or 0, empty=100)}%  "
             f"psi full10 {m.get('psi_full_avg10') or 0:.1f}  "
             f"fall {m.get('fall_gb_per_min') or 0:.1f} GB/min  stage {state.get('stage') or '?'}")
     if m.get("draining"):
@@ -147,10 +148,15 @@ def frozen_line(u, countdown):
 
 
 def ask(args, req):
-    """The reply, or an exit code once the error is printed: 1 unreachable or refused,
-    2 unknown unit."""
+    """The reply, or an exit code once the error is printed: 1 unreachable, unanswered or
+    refused, 2 unknown unit. The daemon answers between ticks and `test`/`kill` can take
+    seconds, so the reply wait stays below its own REQUEST_TIMEOUT_S (30)."""
     try:
-        reply = proto.request(req, args.sock)
+        reply = proto.request(req, args.sock, timeout=args.reply_timeout)
+    except proto.ReplyTimeout:
+        print(f"memguard: daemon did not answer within {args.reply_timeout:g} s — check `memguard status` "
+              "before retrying", file=sys.stderr)
+        return 1
     except ConnectionError:
         print(f"memguard: daemon unreachable at {args.sock} "
               "(is memguard.service active? are you in group memguard?)", file=sys.stderr)
@@ -207,6 +213,7 @@ def main(argv=None):
         if name in ("resume", "kill"):
             sp.add_argument("unit", help="unit key as shown by status" + (", or all" if name == "resume" else ""))
         sp.add_argument("--sock", default=proto.SOCK, help=argparse.SUPPRESS)   # tests
+        sp.add_argument("--reply-timeout", type=float, default=REPLY_TIMEOUT_S, help=argparse.SUPPRESS)   # tests
     sd = sub.add_parser("swap-drain", help="drain stale swap back into RAM if it is safe now")
     sd.add_argument("--dry-run", action="store_true", help="print the decision, execute nothing")
     sd.add_argument("--wait", action="store_true", help="wait for the drain to finish")
