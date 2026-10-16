@@ -1012,10 +1012,12 @@ class RunTest(DaemonBase):
             mock.patch.object(memguard.syslog, "syslog"),
             mock.patch.object(act.Cgroup, "freeze", side_effect=AssertionError("--once must not freeze")),
             mock.patch.object(act.Runner, "run_bg", side_effect=AssertionError("--once must not run hooks")),
-            mock.patch.object(act.Runner, "run_logged", side_effect=AssertionError("--once must not resolve")),
-            mock.patch.object(act.Runner, "run", side_effect=AssertionError("--once must not resolve")),
+            # DisplayCache.refresh is the synchronous entry of every resolver (desktop-app and
+            # exec); a resolver on the pool thread would swallow a raising run_logged
+            mock.patch.object(act.DisplayCache, "refresh") as refresh,
         ):
             self.assertEqual(memguard.main(argv), 0)
+        refresh.assert_not_called()
         state = json.loads(out.getvalue())
         self.assertEqual(state["stage"], "critical")
         self.assertEqual({u["key"]: u["frozen"] for u in state["units"] if u["key"] in (a, b)}, {a: False, b: True})

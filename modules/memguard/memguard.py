@@ -331,13 +331,13 @@ class Server:
             except (KeyError, OSError) as e:
                 self.log(f"socket {self.path}: group {self.group} not applied ({e})", syslog.LOG_WARNING)
         self.sock.listen(16)
-        self.thread = threading.Thread(target=self._accept, name="memguard-sock", daemon=True)
+        self.thread = threading.Thread(target=self._accept, args=(self.sock,), name="memguard-sock", daemon=True)
         self.thread.start()
 
-    def _accept(self):
+    def _accept(self, sock):
         while True:
             try:
-                conn, _ = self.sock.accept()
+                conn, _ = sock.accept()
             except OSError:
                 return
             client = _Client(conn)
@@ -413,13 +413,13 @@ class Server:
                 c.close()
 
     def close(self):
-        if self.sock is not None:
+        sock, self.sock = self.sock, None  # the accept thread keeps its own reference until it exits
+        if sock is not None:
             try:
-                self.sock.shutdown(socket.SHUT_RDWR)  # wakes the accept thread so it exits
+                sock.shutdown(socket.SHUT_RDWR)  # wakes the accept thread so it exits
             except OSError:
                 pass
-            self.sock.close()
-            self.sock = None
+            sock.close()
             if self.thread is not None:
                 self.thread.join(2)
         with self.lock:
