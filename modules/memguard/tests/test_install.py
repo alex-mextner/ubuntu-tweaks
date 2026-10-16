@@ -501,10 +501,10 @@ class Installer(Case):
         self.assertIn("nothing to change", self.installed().stdout)
 
     def test_daemon_json_merge_keeps_other_keys(self):
-        self.fake.write(
-            "/etc/docker/daemon.json",
-            json.dumps({"runtimes": {"nvidia": {"args": [], "path": "nvidia-container-runtime"}}}, indent=4) + "\n",
+        original = (
+            json.dumps({"runtimes": {"nvidia": {"args": [], "path": "nvidia-container-runtime"}}}, indent=4) + "\n"
         )
+        self.fake.write("/etc/docker/daemon.json", original, 0o600)
         r = self.fake.install("--dry-run")
         self.assertIn('* /etc/docker/daemon.json: merge "cgroup-parent": "docker-limited.slice"', r.stdout)
         self.installed()
@@ -512,9 +512,58 @@ class Installer(Case):
         self.assertEqual(data["cgroup-parent"], "docker-limited.slice")
         self.assertEqual(data["runtimes"]["nvidia"]["path"], "nvidia-container-runtime")
         self.assertFalse(any("docker" in c and "restart" in c for c in self.fake.calls()), "docker is never restarted")
+        # written atomically next to a backup of the previous file, the file's own mode kept
+        self.assertEqual(self.fake.read("/etc/docker/daemon.json.memguard-bak"), original)
+        self.assertEqual(stat.S_IMODE(os.stat(self.fake.path("/etc/docker/daemon.json")).st_mode), 0o600)
+        self.assertFalse(os.path.exists(self.fake.path("/etc/docker/daemon.json.memguard-tmp")))
         second = self.installed()
         self.assertIn("nothing to change", second.stdout)
         self.assertEqual(json.loads(self.fake.read("/etc/docker/daemon.json")), data)
+
+    def test_unreadable_daemon_json_is_not_drift(self):
+        p = self.fake.write("/etc/docker/daemon.json", "{}\n")
+        self.installed()
+        os.chmod(p, 0)
+        self.addCleanup(os.chmod, p, 0o644)
+        r = self.fake.install("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("? /etc/docker/daemon.json: not readable without sudo (compared on the real run)", r.stdout)
+        self.assertIn("nothing to change", r.stdout)
+        r = self.fake.status()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("? /etc/docker/daemon.json (not readable without sudo", r.stdout)
+        self.assertNotIn("no cgroup-parent", r.stdout)
+
+    def test_unsearchable_parent_dir_is_not_drift(self):
+        """Rootless: /etc/polkit-1/rules.d is root:polkitd 0750, so the rule file is invisible.
+        That is `?` (compared when run as root), not a missing file to install."""
+        self.installed()
+        rules_d = self.fake.path("/etc/polkit-1/rules.d")
+        os.chmod(rules_d, 0)
+        self.addCleanup(os.chmod, rules_d, 0o755)
+        r = self.fake.install("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("? /etc/polkit-1/rules.d/50-memguard-swap-drain.rules: not readable without sudo", r.stdout)
+        self.assertNotIn("+ /etc/polkit-1/rules.d/50-memguard-swap-drain.rules", r.stdout)
+        self.assertIn("nothing to change", r.stdout)
+        r = self.fake.status()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("? /etc/polkit-1/rules.d/50-memguard-swap-drain.rules (not readable without sudo", r.stdout)
+        # a file unreadable itself: the same
+        os.chmod(rules_d, 0o755)
+        rule = self.fake.path("/etc/polkit-1/rules.d/50-memguard-swap-drain.rules")
+        os.chmod(rule, 0)
+        self.addCleanup(os.chmod, rule, 0o644)
+        r = self.fake.install("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("? /etc/polkit-1/rules.d/50-memguard-swap-drain.rules: not readable without sudo", r.stdout)
+        # a search-only parent (0711) still lets the file be compared: drift is not masked
+        os.chmod(rule, 0o644)
+        self.fake.write("/etc/polkit-1/rules.d/50-memguard-swap-drain.rules", "// drifted\n")
+        os.chmod(rules_d, 0o711)
+        r = self.fake.status()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("~ /etc/polkit-1/rules.d/50-memguard-swap-drain.rules", r.stdout)
 
     def test_no_docker_dir_means_no_daemon_json(self):
         self.installed()

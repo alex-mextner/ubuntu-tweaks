@@ -30,7 +30,7 @@ for entry in "${files[@]}"; do
   case "$(entry_state "$render/$src" "$R$dst" "$mode")" in
     same) ;;
     missing) bad "? $dst (missing)" ;;
-    unreadable) bad "? $dst (not readable; run with sudo)" ;;
+    unreadable) echo "? $dst (not readable without sudo; compared when run as root)" ;;
     differs) bad "~ $dst" ;;
     mode) bad "~ $dst (mode $(stat -c %a "$R$dst"), want $mode)" ;;
   esac
@@ -70,16 +70,23 @@ done
 
 if [ -d "$R/etc/docker" ]; then
   daemon_json="$R/etc/docker/daemon.json"
-  if ! python3 - "$daemon_json" <<'EOF'
+  docker_state=0
+  python3 - "$daemon_json" <<'EOF' || docker_state=$?
 import json, sys
 try:
     with open(sys.argv[1]) as f:
         data = json.load(f)
 except FileNotFoundError:
     data = {}
-sys.exit(0 if data.get("cgroup-parent") == "docker-limited.slice" else 1)
+except PermissionError:
+    sys.exit(3)
+except ValueError:
+    sys.exit(2)
+sys.exit(0 if isinstance(data, dict) and data.get("cgroup-parent") == "docker-limited.slice" else 1)
 EOF
-  then
+  if [ "$docker_state" = 3 ]; then
+    echo "? /etc/docker/daemon.json (not readable without sudo; compared when run as root)"
+  elif [ "$docker_state" != 0 ]; then
     bad "~ /etc/docker/daemon.json: no cgroup-parent docker-limited.slice"
   elif ids=$(tool docker ps -q 2>/dev/null) && [ -n "$ids" ]; then
     # containers started before the daemon picked up cgroup-parent sit outside the slice

@@ -132,8 +132,8 @@ for entry in "${files[@]}"; do
   case "$(entry_state "$out" "$cur" "$mode")" in
     same) continue ;;
     unreadable)
+      # not drift: the real (root) run compares it; a dry run with nothing else pending exits 0
       echo "? $dst: not readable without sudo (compared on the real run)"
-      pending=1
       continue ;;
     missing) note "+ $dst (new, mode $mode, $(wc -l <"$out") lines from modules/memguard/$src)" ;;
     differs)
@@ -150,6 +150,7 @@ done
 # merge would fail halfway through the run, and docker itself would not start on it either.
 daemon_json="$R/etc/docker/daemon.json"
 docker_merge=0
+# exit 0 set, 1 to merge, 2 malformed (refused), 3 unreadable without sudo (compared on the real run)
 docker_parent_state() {
   python3 - "$daemon_json" <<'EOF'
 import json, sys
@@ -158,6 +159,8 @@ try:
         data = json.load(f)
 except FileNotFoundError:
     data = {}
+except PermissionError:
+    sys.exit(3)
 except ValueError as e:
     print(f"not valid JSON: {e}", file=sys.stderr)
     sys.exit(2)
@@ -174,6 +177,7 @@ if [ -d "$R/etc/docker" ]; then
     0) ;;
     1) note '* /etc/docker/daemon.json: merge "cgroup-parent": "docker-limited.slice" (docker is not restarted)'
        docker_merge=1 ;;
+    3) echo "? /etc/docker/daemon.json: not readable without sudo (compared on the real run)" ;;
     *) echo "/etc/docker/daemon.json cannot be merged into (see above); fix it by hand, nothing was changed" >&2
        exit 1 ;;
   esac
@@ -327,22 +331,30 @@ if [ "$pending" = 1 ]; then
     esac
   done
 
-  # docker: merge, never restart
+  # docker: merge, never restart. Written atomically (temp + rename, the file's own mode kept)
+  # next to a daemon.json.memguard-bak copy of what was there.
   if [ "$docker_merge" = 1 ]; then
     python3 - "$daemon_json" <<'EOF'
-import json, sys
+import json, os, shutil, sys
 path = sys.argv[1]
 try:
     with open(path) as f:
         data = json.load(f)
+    shutil.copy2(path, path + ".memguard-bak")
+    mode = os.stat(path).st_mode & 0o777
 except FileNotFoundError:
-    data = {}
+    data, mode = {}, 0o644
 data["cgroup-parent"] = "docker-limited.slice"
-with open(path, "w") as f:
+tmp = path + ".memguard-tmp"
+with open(tmp, "w") as f:
     json.dump(data, f, indent=4)
     f.write("\n")
+    f.flush()
+    os.fsync(f.fileno())
+os.chmod(tmp, mode)
+os.replace(tmp, path)
 EOF
-    echo "merged /etc/docker/daemon.json cgroup-parent (restart docker when its containers may stop)"
+    echo "merged /etc/docker/daemon.json cgroup-parent (previous file: daemon.json.memguard-bak; restart docker when its containers may stop)"
   fi
 
   # (5) apply: sysctl, units

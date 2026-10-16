@@ -153,10 +153,15 @@ EOF
   done
 }
 
-# entry_state <rendered> <target> <mode>: same | missing | differs | mode | unreadable
+# entry_state <rendered> <target> <mode>: same | missing | differs | mode | unreadable.
+# A parent we cannot search (e.g. /etc/polkit-1/rules.d is root:polkitd 0750) hides the file
+# from a rootless run: that is "unreadable" (compared on the real run), never "missing". Only
+# the search bit matters: a 0711 parent still lets the file be opened by name.
 entry_state() {
-  local out=$1 dst=$2 mode=$3
-  if [ ! -e "$dst" ]; then echo missing
+  local out=$1 dst=$2 mode=$3 parent
+  parent=$(dirname "$dst")
+  if [ -d "$parent" ] && [ ! -x "$parent" ]; then echo unreadable
+  elif [ ! -e "$dst" ]; then echo missing
   elif [ ! -r "$dst" ]; then echo unreadable
   elif ! cmp -s "$dst" "$out"; then echo differs
   elif [ "$(stat -c %a "$dst")" != "$mode" ]; then echo mode
