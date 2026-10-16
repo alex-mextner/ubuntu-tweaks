@@ -3,6 +3,7 @@ countdown` events into rows, the free-memory footer and the countdown; `Requeste
 the button requests over the socket; `feed` holds the subscription and reconnects. No GTK
 import here (the window needs a display)."""
 
+import errno
 import importlib.util
 import os
 import sys
@@ -169,6 +170,34 @@ class RequesterTest(unittest.TestCase):
         self.assertIsInstance(replies[0][2], ValueError)
         self.assertEqual(replies[1][1:], ({"ok": True}, None))
 
+    def test_same_request_in_flight_is_dropped_until_answered(self):
+        """Quit clicked twice behind a slow daemon sends one kill: the second `send` is
+        refused while the first is in flight (`busy`), accepted again once answered."""
+        gate = threading.Event()
+
+        def slow(req):
+            gate.wait(5)
+            return {"ok": True, "got": req}
+
+        d = FakeDaemon(self.sock, on_request=slow)
+        self.addCleanup(d.close)
+        replies = []
+        rq = dialog.Requester(self.sock, on_reply=lambda req, reply, err: replies.append(req))
+        kill = {"req": "kill", "unit": "k"}
+        self.assertTrue(rq.send(kill))
+        self.assertFalse(rq.send(dict(kill)))  # an equal dict, not the same object
+        self.assertTrue(rq.send({"req": "resume", "unit": "k"}))  # a different request still queues
+        self.assertTrue(rq.busy(kill))
+        self.assertFalse(rq.busy({"req": "resume-all"}))
+        gate.set()
+        self.assertTrue(rq.join(5))
+        self.assertFalse(rq.busy(kill))
+        self.assertEqual(d.received, [kill, {"req": "resume", "unit": "k"}])
+        self.assertEqual(replies, [kill, {"req": "resume", "unit": "k"}])
+        self.assertTrue(rq.send(kill))
+        self.assertTrue(rq.join(5))
+        self.assertEqual(d.received[-1], kill)
+
     def test_reply_notice_covers_error_refusal_and_empty_kill(self):
         """The daemon's real reply shapes: `kill` that found nothing below the leader is
         `ok` with `pids: []` and must be told (the CLI says 'nothing to kill below the leader')."""
@@ -300,6 +329,41 @@ class FeedTest(unittest.TestCase):
         self.wait_log("no snapshot: ")
         d.push({"event": "countdown", "remaining": 3})
         self.assertEqual([e["event"] for e in self.wait_events(1)], ["countdown"])
+
+    def test_raw_socket_error_mid_stream_reconnects(self):
+        """A read error that is an `OSError` but no `ConnectionError` (ENOMEM on recv under
+        the very pressure the dialog exists for, EIO) must not end the only subscription
+        thread: it is logged and the loop reconnects like after a lost daemon."""
+        real_events = dialog.proto.events
+        calls = []
+
+        def events_then_enomem(sock, timeout=None):
+            calls.append(sock)
+            if len(calls) > 1:
+                yield from real_events(sock, timeout)
+                return
+            yield {"ok": True}
+            yield {"event": "countdown", "remaining": 9}
+            raise OSError(errno.ENOMEM, "Cannot allocate memory")
+
+        dialog.proto.events = events_then_enomem
+        self.addCleanup(setattr, dialog.proto, "events", real_events)
+        d = FakeDaemon(self.sock, on_request=self.status_only(demo_state()))
+        self.addCleanup(d.close)
+        self.start_feed()
+        self.wait_log("[Errno 12]")
+
+        def resynced():  # the `state` snapshot of the second, real subscription
+            return len(calls) == 2 and bool(self.events) and self.events[-1]["event"] == "state"
+
+        with self.got:
+            self.assertTrue(self.got.wait_for(resynced, 5), self.events)
+        kinds = [e["event"] for e in self.events]
+        self.assertIn("countdown", kinds)
+        self.assertEqual(d.received, [{"req": "status"}, {"req": "status"}])
+        n = len(self.events)
+        d.push({"event": "countdown", "remaining": 8})
+        self.assertEqual(self.wait_events(n + 1)[-1]["remaining"], 8)
 
 
 if __name__ == "__main__":

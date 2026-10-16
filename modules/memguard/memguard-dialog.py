@@ -141,19 +141,36 @@ def reply_notice(req, reply, err, name=None):
 class Requester:
     """Sends the button requests one at a time on its own thread; `on_reply(req, reply,
     err)` is called there with the daemon's reply or the error (`ConnectionError`, incl.
-    `ReplyTimeout`; `ValueError` for a reply that is not JSON)."""
+    `ReplyTimeout`; `ValueError` for a reply that is not JSON). A request equal to one
+    still in flight is dropped (`send` returns False): a button clicked twice behind a slow
+    daemon must not queue a second kill or resume; `busy(req)` tells the button to go
+    insensitive meanwhile."""
 
     def __init__(self, sock, on_reply, timeout=REQUEST_TIMEOUT_S):
         self.sock, self.on_reply, self.timeout = sock, on_reply, timeout
         self.queue = queue.Queue()
-        self.pending = 0
+        self.in_flight = set()  # request keys queued or being answered, under `idle`
+        self.pending = 0  # requests whose callback has not returned yet, under `idle`
         self.idle = threading.Condition()
         threading.Thread(target=self._run, name="memguard-dialog-requests", daemon=True).start()
 
+    @staticmethod
+    def key(req):
+        return tuple(sorted(req.items()))
+
     def send(self, req):
+        """Queue `req`; False, and nothing queued, when the same request is still in flight."""
         with self.idle:
+            if self.key(req) in self.in_flight:
+                return False
+            self.in_flight.add(self.key(req))
             self.pending += 1
         self.queue.put(req)
+        return True
+
+    def busy(self, req):
+        with self.idle:
+            return self.key(req) in self.in_flight
 
     def join(self, timeout=None):
         """Wait until every sent request got its callback; False on timeout."""
@@ -168,6 +185,8 @@ class Requester:
                 reply = proto.request(req, self.sock, self.timeout)
             except (ConnectionError, ValueError) as e:  # unreachable, no reply in time, or a garbled reply line
                 err = e
+            with self.idle:  # no longer in flight before the callback: what it schedules sees the request done
+                self.in_flight.discard(self.key(req))
             try:
                 self.on_reply(req, reply, err)
             finally:
@@ -192,7 +211,7 @@ def feed(sock, deliver, log, stop):
             log("daemon closed the subscription")
         except StopIteration:
             log("daemon closed the subscription before acknowledging it")
-        except (ConnectionError, ValueError) as e:
+        except (OSError, ValueError) as e:  # any socket error (ConnectionError included), or a line that is not JSON
             log(str(e))
         stop.wait(RECONNECT_S)
 
@@ -244,6 +263,7 @@ def build_app(model, sock):
             super().__init__(application=app, title=TITLE, default_width=760, resizable=False, hide_on_close=True)
             self.requester = Requester(sock, self._reply_off_main)
             self.shape = None  # what the list currently shows, see refresh()
+            self.row_buttons = []  # the Quit/Resume buttons of the rows shown, for _sync_buttons()
             self.toasts = Adw.ToastOverlay()
             view = Adw.ToolbarView()
             view.add_top_bar(Adw.HeaderBar(show_title=False))
@@ -272,10 +292,8 @@ def build_app(model, sock):
             body.append(footer)
 
             actions = Gtk.Box(spacing=12, halign=Gtk.Align.END)
-            self.cancel = Gtk.Button(label="Cancel countdown")
-            self.cancel.connect("clicked", lambda _b: self.request({"req": "cancel-countdown"}))
-            self.resume_all = Gtk.Button(label="Resume all", css_classes=["suggested-action"])
-            self.resume_all.connect("clicked", lambda _b: self.request({"req": "resume-all"}))
+            self.cancel = self._action_button("Cancel countdown", {"req": "cancel-countdown"})
+            self.resume_all = self._action_button("Resume all", {"req": "resume-all"}, css_classes=["suggested-action"])
             actions.append(self.cancel)
             actions.append(self.resume_all)
             body.append(actions)
@@ -307,6 +325,7 @@ def build_app(model, sock):
             shape = [(r.key, r.bytes, r.name, r.detail, r.icon) for r in rows]
             if shape != self.shape:
                 self.shape = shape
+                self.row_buttons = []
                 while (child := self.list.get_first_child()) is not None:
                     self.list.remove(child)
                 for row in rows:
@@ -316,8 +335,20 @@ def build_app(model, sock):
             text = model.countdown_text
             self.countdown.set_label(text or "")
             self.countdown.set_visible(text is not None)
-            self.cancel.set_sensitive(text is not None)
-            self.resume_all.set_sensitive(model.visible)
+            self._sync_buttons()
+
+        def _sync_buttons(self):
+            """A button is insensitive while its request is in flight (a second click would
+            only queue a duplicate behind the first), and when it has nothing to act on."""
+            allowed = {"cancel-countdown": model.countdown is not None, "resume-all": model.visible}
+            for button in (self.cancel, self.resume_all, *self.row_buttons):
+                button.set_sensitive(allowed.get(button.req["req"], True) and not self.requester.busy(button.req))
+
+        def _action_button(self, label, req, **kw):
+            button = Gtk.Button(label=label, **kw)
+            button.req = req
+            button.connect("clicked", lambda _b: self.request(req))
+            return button
 
         def _row(self, row):
             r = Adw.ActionRow(title=f"{row.name} — {row.detail}" if row.detail else row.name, use_markup=False)
@@ -326,10 +357,11 @@ def build_app(model, sock):
             r.connect("query-tooltip", self._row_tooltip, row)
             r.add_prefix(Gtk.Image.new_from_icon_name(row.icon or FALLBACK_ICON))
             r.add_suffix(Gtk.Label(label=f"{row.bytes / GB:.1f} GB", css_classes=["numeric"], margin_end=12))
-            quit_ = Gtk.Button(label="Quit", valign=Gtk.Align.CENTER, css_classes=["destructive-action"])
-            quit_.connect("clicked", lambda _b: self.request({"req": "kill", "unit": row.key}))
-            resume = Gtk.Button(label="Resume", valign=Gtk.Align.CENTER)
-            resume.connect("clicked", lambda _b: self.request({"req": "resume", "unit": row.key}))
+            quit_ = self._action_button(
+                "Quit", {"req": "kill", "unit": row.key}, valign=Gtk.Align.CENTER, css_classes=["destructive-action"]
+            )
+            resume = self._action_button("Resume", {"req": "resume", "unit": row.key}, valign=Gtk.Align.CENTER)
+            self.row_buttons += [quit_, resume]
             r.add_suffix(quit_)
             r.add_suffix(resume)
             return r
@@ -344,11 +376,13 @@ def build_app(model, sock):
         # -- requests ------------------------------------------------------------------------
         def request(self, req):
             self.requester.send(req)
+            self._sync_buttons()
 
         def _reply_off_main(self, req, reply, err):
             GLib.idle_add(self._reply, req, reply, err)
 
         def _reply(self, req, reply, err):
+            self._sync_buttons()
             names = {r.key: r.name for r in model.rows}
             notice = reply_notice(req, reply, err, names.get(req.get("unit"), req.get("unit")))
             if notice:
