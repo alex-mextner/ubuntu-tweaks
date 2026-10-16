@@ -515,7 +515,7 @@ class Installer(Case):
         # written atomically next to a backup of the previous file, the file's own mode kept
         self.assertEqual(self.fake.read("/etc/docker/daemon.json.memguard-bak"), original)
         self.assertEqual(stat.S_IMODE(os.stat(self.fake.path("/etc/docker/daemon.json")).st_mode), 0o600)
-        self.assertFalse(os.path.exists(self.fake.path("/etc/docker/daemon.json.memguard-tmp")))
+        self.assertEqual(sorted(os.listdir(self.fake.path("/etc/docker"))), ["daemon.json", "daemon.json.memguard-bak"])
         second = self.installed()
         self.assertIn("nothing to change", second.stdout)
         self.assertEqual(json.loads(self.fake.read("/etc/docker/daemon.json")), data)

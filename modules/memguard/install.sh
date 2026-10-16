@@ -335,7 +335,7 @@ if [ "$pending" = 1 ]; then
   # next to a daemon.json.memguard-bak copy of what was there.
   if [ "$docker_merge" = 1 ]; then
     python3 - "$daemon_json" <<'EOF'
-import json, os, shutil, sys
+import json, os, shutil, sys, tempfile
 path = sys.argv[1]
 try:
     with open(path) as f:
@@ -345,14 +345,20 @@ try:
 except FileNotFoundError:
     data, mode = {}, 0o644
 data["cgroup-parent"] = "docker-limited.slice"
-tmp = path + ".memguard-tmp"
-with open(tmp, "w") as f:
-    json.dump(data, f, indent=4)
-    f.write("\n")
-    f.flush()
-    os.fsync(f.fileno())
-os.chmod(tmp, mode)
-os.replace(tmp, path)
+# a private (0600), uniquely named temp file: never a world-readable copy, never shared with
+# a concurrent run; the mode is widened to the original's only on the finished file
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".daemon.json.memguard-")
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=4)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+except BaseException:
+    os.unlink(tmp)
+    raise
 EOF
     echo "merged /etc/docker/daemon.json cgroup-parent (previous file: daemon.json.memguard-bak; restart docker when its containers may stop)"
   fi
