@@ -7,6 +7,7 @@ Focus 4 live here."""
 import copy
 import json
 import os
+import pathlib
 import pwd
 import shlex
 import signal
@@ -1123,7 +1124,7 @@ class RunTest(DaemonBase):
         frozen_json = os.path.join(self.state_dir, "frozen.json")
         with open(frozen_json, "w") as f:
             json.dump({"schema": 1, "held": False, "frozen": [record], "pending": []}, f)
-        before = open(frozen_json).read()
+        before = pathlib.Path(frozen_json).read_text()
         argv = [
             "--config", os.path.join(self.tmp.name, "none.toml"), "--policy-dir", os.path.join(MODULE, "policy.d"),
             "--cg-root", self.box.cg, "--proc-root", self.box.proc, "--state-dir", self.state_dir,
@@ -1146,7 +1147,7 @@ class RunTest(DaemonBase):
         state = json.loads(out.getvalue())
         self.assertEqual(state["stage"], "critical")
         self.assertEqual({u["key"]: u["frozen"] for u in state["units"] if u["key"] in (a, b)}, {a: False, b: True})
-        self.assertEqual(open(frozen_json).read(), before)
+        self.assertEqual(pathlib.Path(frozen_json).read_text(), before)
         with open(os.path.join(a_scope, "cgroup.freeze")) as f:
             self.assertEqual(f.read().strip(), "0")
 
