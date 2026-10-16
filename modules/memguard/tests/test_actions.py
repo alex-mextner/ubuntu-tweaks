@@ -1065,6 +1065,13 @@ class DockerNameTest(unittest.TestCase):
         act.resolve_display(user, cache, [], now=0.0)
         cache.join(10)
         self.assertEqual(seen, [1000])
+        # a unit sampled as uid 0 (a root-owned scope, or a vanished leader) never runs an
+        # untrusted command as root — resolver or notify hook alike
+        user.uid = 0
+        r = runner.run("/home/u/resolver", "x", None, 0)
+        self.assertEqual(r.rc, -1)
+        self.assertIn("refusing to run", r.out)
+        self.assertEqual(seen[-1], 1000)  # no further run was attempted for the root unit
 
 
 class ThreadHygieneTest(unittest.TestCase):

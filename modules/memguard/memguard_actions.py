@@ -55,13 +55,17 @@ TRUSTED_EXEC_DIR = "/usr/local/libexec/memguard/"  # the module's own resolvers:
 
 
 def trusted_exec(command):
-    """Whether a policy `exec` is one of the module's shipped commands: an absolute path
-    under TRUSTED_EXEC_DIR with no `..`. Only those run as root."""
-    try:
-        argv = shlex.split(command)
-    except ValueError:
+    """Whether a policy `exec` (a string or argv) is one of the module's shipped commands:
+    an absolute, normalised path under TRUSTED_EXEC_DIR. Only those may run as root."""
+    if isinstance(command, str):
+        try:
+            command = shlex.split(command)
+        except ValueError:
+            return False
+    if not command:
         return False
-    return bool(argv) and argv[0].startswith(TRUSTED_EXEC_DIR) and ".." not in argv[0].split("/")
+    path = command[0]
+    return path.startswith(TRUSTED_EXEC_DIR) and os.path.normpath(path) == path
 
 
 APP_SCOPE_RES = (re.compile(r"^app-gnome-(.+)-\d+\.scope$"), re.compile(r"^app-flatpak-(.+)-\d+\.scope$"))
@@ -433,6 +437,10 @@ class Runner:
                 return RunResult(-1, f"bad command {argv!r}: {e}")
         if not argv:
             return RunResult(-1, "bad command: empty")
+        if uid == 0 and not trusted_exec(argv):
+            # a policy class may match a root-owned unit (a vanished leader samples as uid 0,
+            # too); a user-writable policy's command must never gain root through it
+            return RunResult(-1, f"refusing to run {argv[0]!r} as root: not a shipped memguard command")
         try:
             cmd = self.command(argv, uid, extra_env)
         except KeyError:
