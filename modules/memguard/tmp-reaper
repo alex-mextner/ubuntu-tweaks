@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# installed by ubuntu-tweaks/memguard -> /usr/local/sbin/tmp-reaper (run by tmp-reaper.service)
+# tmp-reaper: delete stale uid-1000 scratch under /tmp (a 24 GB tmpfs) so its pages stop
+# cycling through swap. 2026-10-15: >19k agent scratch entries in /tmp; ~5 GB Shmem resident
+# and ~2 GB of tmpfs already in swap. Global reclaim swaps the idle tmpfs pages out, the hourly
+# swap-drain pulls them back, repeat. Nothing frees them except deleting the files.
+#
+#   tmp-reaper [--dry-run]
+#   TMP_REAPER_ROOT   directory to sweep            (default /tmp)
+#   TMP_REAPER_HOURS  idle threshold, atime+mtime    (default 12)
+#   TMP_REAPER_UID    owner whose entries qualify    (default 1000)
+#
+# An entry directly under ROOT is deleted when ALL hold: owned by UID (every inode in the tree),
+# nothing in the tree accessed or modified within HOURS, name not in the keep list, not a
+# mountpoint, and no process has an fd / cwd / mmap on anything inside it.
+set -euo pipefail
+
+ROOT=${TMP_REAPER_ROOT:-/tmp}
+HOURS=${TMP_REAPER_HOURS:-12}
+UID_KEEP=${TMP_REAPER_UID:-1000}
+# Sockets of X/ICE/fonts/systemd/snap/tmux/ssh/dbus, and our own supervisor/probe state.
+KEEP_RE='^(\.X11-unix|\.ICE-unix|\.font-unix|systemd-|snap-|tmux-|ssh-|dbus-|\.omp|omp-|hp-|h546|hang-|memguard)'
+DRY=0
+[ "${1:-}" = "--dry-run" ] && DRY=1
+[ -d "$ROOT" ] || { echo "tmp-reaper: $ROOT is not a directory" >&2; exit 2; }
+MIN=$((HOURS * 60))
+
+# One pass over /proc for every path a process holds open: fds, cwd, and mapped files (tmpfs
+# files that are mmap'd but closed still have no fd). As root this sees all processes; as a
+# plain user only its own, which is exactly the set that owns these files anyway.
+OPEN=$(mktemp)
+trap 'rm -f "$OPEN"' EXIT
+{
+  find /proc/[0-9]*/fd /proc/[0-9]*/cwd /proc/[0-9]*/map_files -maxdepth 1 -type l -printf '%l\n' 2>/dev/null || true
+} | sed 's/ (deleted)$//' | sort -u > "$OPEN"
+
+in_use() {  # $1 = absolute path; true if it or anything below it is held open
+  grep -qxF -- "$1" "$OPEN" || grep -qF -- "$1/" "$OPEN"
+}
+
+count=0; bytes=0
+while IFS= read -r -d '' entry; do
+  name=${entry##*/}
+  [[ $name =~ $KEEP_RE ]] && continue
+  mountpoint -q -- "$entry" && continue
+  # Whole tree must be idle and owned by UID; symlinks are not followed (find -P). Directory
+  # atime is ignored: listing a directory (this very scan, du, ls) refreshes it under relatime.
+  [ -n "$(find "$entry" \( -mmin "-$MIN" -o \( ! -type d -amin "-$MIN" \) -o ! -uid "$UID_KEEP" \) -print -quit 2>/dev/null)" ] && continue
+  in_use "$entry" && continue
+  sz=$(du -sb -- "$entry" 2>/dev/null | cut -f1 || echo 0)
+  bytes=$((bytes + ${sz:-0}))
+  count=$((count + 1))
+  if [ "$DRY" = 1 ]; then
+    printf '%12s  %s\n' "$sz" "$entry"
+  else
+    rm -rf -- "$entry"
+  fi
+done < <(find "$ROOT" -mindepth 1 -maxdepth 1 -uid "$UID_KEEP" -print0 2>/dev/null)
+
+summary="$([ "$DRY" = 1 ] && echo 'dry-run: would delete' || echo 'deleted') $count entries, $bytes bytes (idle > ${HOURS}h) under $ROOT"
+if [ "$DRY" = 1 ]; then
+  echo "tmp-reaper: $summary"
+else
+  logger -t tmp-reaper -- "$summary"
+  echo "tmp-reaper: $summary"
+fi

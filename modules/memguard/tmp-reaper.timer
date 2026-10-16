@@ -1,0 +1,15 @@
+# installed by ubuntu-tweaks/memguard -> /etc/systemd/system/tmp-reaper.timer
+# OnActiveSec instead of OnBootSec: a monotonic OnBootSec=30min already elapsed on a days-old
+# boot fires the moment the timer is enabled, i.e. inside the installer, before the user has
+# seen its dry-run. OnActiveSec counts from timer activation, which at boot is boot time.
+[Unit]
+Description=Run tmp-reaper 30 min after activation, then every 6 h
+Documentation=https://github.com/alex-mextner/ubuntu-tweaks/blob/main/docs/specs/memguard.md
+
+[Timer]
+OnActiveSec=30min
+OnUnitActiveSec=6h
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target
