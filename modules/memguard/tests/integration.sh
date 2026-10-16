@@ -34,8 +34,9 @@
 #                    allocation runs no warn hook in 30 s; then, that allocator gone and the
 #                    drain ended, the same allocation runs the hook with a (c) reason for its
 #                    own unit within 25 s (the control that the silence meant something)
-#     r4-kill        `memguard kill <scope>` on a leader with one 1 GB child: the child is
-#                    gone, the leader survives, the reply names the child's pid
+#     r4-kill        `memguard kill <scope>` on a leader with one 1 GB child: the whole unit
+#                    goes (a user's kill, unlike the automatic critical → kill, spares no
+#                    leader), the reply names both pids
 #   install — the real one, on this machine, once every test daemon and scope is gone:
 #     status         install.sh exits 0, then status.sh exits 0
 #     install-again  a second install.sh prints `memguard: nothing to change`
@@ -70,7 +71,8 @@ three_gb_pct=$((3 * 1024 * 1024 * 100 / mem_total_kb))
 
 precondition() {
   # 3 GB must move avail by more than the 2-point margin, and after it 15 % of MemTotal must
-  # remain: phase 2 holds 2 GB (then 1 GB) while the installed daemon's 10 % line is live.
+  # remain: phase 2 holds 2 GB (then 1 GB) under daemon B's shipped thresholds (critical at
+  # avail < 10 %; the installed daemon is paused for the daemon phases) with 5 points to spare.
   local problems=()
   [ "$three_gb_pct" -ge 3 ] || problems+=("MemTotal $((mem_total_kb / 1024 / 1024)) GB: 3 GB is under 3 % of it, the allocation would not trip avail_pct = $crit_pct")
   [ "$avail_pct" -ge 20 ] || problems+=("MemAvailable is $avail_pct % of MemTotal, need >= 20 %")
@@ -585,8 +587,8 @@ step_r4() {
   plan "# r4-kill" \
     "\$ $SCOPE_CMD --unit $R4_UNIT python3 -c '<leader: Popen a 1 GB python child, print its pid, wait for it>' > $TMP/r4-child.pid &" \
     "  wait <= 10 s for the child's pid; 5 s (two samples)" \
-    "\$ memguard kill $R4_KEY --sock $SOCK_B    # prints: killed <child pid>" \
-    "  wait <= 5 s: kill -0 <child pid> fails; kill -0 <leader pid> succeeds" \
+    "\$ memguard kill $R4_KEY --sock $SOCK_B    # prints: killed <leader pid> <child pid> (the whole unit: cgroup.kill)" \
+    "  wait <= 5 s: kill -0 <child pid> fails; kill -0 <leader pid> fails" \
     "-> ok r4-kill" && return
   local child out
   scope_run "$R4_UNIT" "$R4_PROGRAM" >"$TMP/r4-child.pid" &
@@ -597,9 +599,12 @@ step_r4() {
   child=$(cat "$TMP/r4-child.pid")
   sleep 5
   out=$(cli_b kill "$R4_KEY") || fail r4-kill "memguard kill exited $?"
-  [ "$out" = "killed $child" ] || fail r4-kill "unexpected reply: $out (child $child)"
+  [[ "$out" == "killed "* ]] || fail r4-kill "unexpected reply: $out (child $child)"
+  for pid in "$leader" "$child"; do
+    [[ " ${out#killed } " == *" $pid "* ]] || fail r4-kill "reply does not name pid $pid: $out"
+  done
   wait_for 5 r4-kill "child $child still alive" pid_gone "$child"
-  kill -0 "$leader" 2>/dev/null || fail r4-kill "leader $leader died"
+  wait_for 5 r4-kill "leader $leader still alive (a user's kill takes the whole unit)" pid_gone "$leader"
   ok r4-kill
 }
 
@@ -645,6 +650,11 @@ if [ "$PLAN" = 1 ]; then
   echo
   precondition || echo "(the real run would stop here)" >&2
 else
+  if [ "$INNER" = 0 ]; then
+    # the exec below replaces this shell on success; until then (a precondition that fails,
+    # an exec that cannot start) the private directory is this shell's to remove
+    trap 'rm -rf "$TMP"' EXIT
+  fi
   precondition || exit 1
   if [ "$INNER" = 0 ]; then
     # a scratch session bus and HOME: no notification, dialog or cache reaches the desktop

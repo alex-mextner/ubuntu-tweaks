@@ -9,7 +9,7 @@ The daemon commands talk to memguard.service over /run/memguard/sock (group memg
 the daemon does the freezing, thawing and killing, the CLI only asks. status prints the
 machine line and every sampled unit largest first; frozen only the frozen ones with their
 age and the resume countdown; resume thaws one unit (or all); kill asks the daemon to
-SIGKILL the unit's processes below the leader and prints the pids it signalled; test runs
+SIGKILL the whole unit (every process, leader included) and prints the pids it covered; test runs
 the synthetic freeze (docs/specs/memguard.md § Dialog). Exit codes: 0 ok, 1 error or
 daemon unreachable, 2 usage or unknown unit.
 
@@ -194,7 +194,7 @@ def daemon_command(args):
         print(f"resumed {', '.join(thawed)}" if thawed else "nothing frozen")
     elif args.command == "kill":
         pids = reply.get("pids") or []
-        print(f"killed {' '.join(str(p) for p in pids)}" if pids else "nothing to kill below the leader")
+        print(f"killed {' '.join(str(p) for p in pids)}" if pids else "nothing to kill: the unit's processes are gone")
     else:
         print(f"test unit {reply.get('unit')} frozen; see memguard frozen, resume with memguard resume all")
     return 0
@@ -207,7 +207,7 @@ def main(argv=None):
     for name, help_ in (("status", "the machine line and every sampled unit, largest first"),
                         ("frozen", "the frozen units, their age and the resume countdown"),
                         ("resume", "thaw a frozen unit (or all)"),
-                        ("kill", "ask the daemon to kill a unit's processes below the leader"),
+                        ("kill", "ask the daemon to kill a whole unit (every process, leader included)"),
                         ("test", "freeze a synthetic 64 MB scope to try the dialog")):
         sp = sub.add_parser(name, help=help_)
         if name in ("resume", "kill"):

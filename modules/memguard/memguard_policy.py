@@ -18,14 +18,24 @@ of order (they take their pids and cgroups away from every other class), then `i
 classes the same way (returned as such so the caller drops the unit from accounting), then
 the first match in merged order.
 
+Policy can be written by an unprivileged user and is acted on by the root daemon, so the
+parser is the first guard: `match.cgroup` may not name a `..` segment or otherwise leave the
+cgroup root (the sampler and the action layer check the resolved path again), and
+`[oomd] pressure_kill` names must be plain `*.slice` unit names, since they become root-written
+drop-in paths. Each class remembers its `tier` ("system" for the first directory given,
+"user" for any later one) and `owner_uid` (its file's owner), so an action `exec` from a user
+file never runs as anyone but that user.
+
 Loading is pure: a bad file raises PolicyError(file, reason) and the caller's previous
-Policy is untouched. Stdlib only.
+Policy is untouched. Stdlib only. `python3 memguard_policy.py --count DIR...` prints the
+number of classes the directories contribute (the installer's migration gate).
 """
 
 import fnmatch
 import glob
 import os
 import re
+import sys
 import tomllib
 from dataclasses import dataclass, field
 
@@ -33,6 +43,7 @@ STAGES = ("warn", "high", "critical")
 ACTIONS = ("notify", "freeze", "kill")
 MATCH_KEYS = ("cgroup", "comm", "cmdline", "uid")
 CLASS_KEYS = ("name", "match", "display", "protect", "ignore", "actions")
+SLICE_NAME_RE = re.compile(r"^[A-Za-z0-9_.:@-]+\.slice$")
 
 
 class PolicyError(ValueError):
@@ -67,6 +78,8 @@ class PolicyClass:
     protect: bool = False
     ignore: bool = False
     actions: list[Action] = field(default_factory=list)
+    tier: str = "system"  # "system" | "user": which policy directory the class came from
+    owner_uid: int = 0  # the owner of the file that defined it
 
 
 @dataclass
@@ -107,6 +120,14 @@ def _regex(value, key):
         raise ValueError(f"match.{key}: invalid regex {value!r}: {e}") from None
 
 
+def _check_cgroup_pattern(pattern):
+    """A `match.cgroup` glob that stays inside the cgroup root: no `..` segment, and the
+    normalised pattern does not climb above where it starts."""
+    segs = pattern.lstrip("/").split("/")
+    if ".." in segs or os.path.normpath("/" + pattern.lstrip("/")).startswith("/.."):
+        raise ValueError(f"match.cgroup {pattern!r} escapes the cgroup root ('..' segment)")
+
+
 def _parse_match(raw):
     raw = _table(raw, "match")
     unknown = sorted(set(raw) - set(MATCH_KEYS))
@@ -116,6 +137,7 @@ def _parse_match(raw):
     if "cgroup" in raw:
         if not isinstance(raw["cgroup"], str):
             raise ValueError("match.cgroup must be a string")
+        _check_cgroup_pattern(raw["cgroup"])
         m.cgroup = raw["cgroup"]
     if "comm" in raw:
         m.comm = _regex(raw["comm"], "comm")
@@ -170,28 +192,35 @@ def _parse_class(raw, i):
     )
 
 
-def _parse_file(path):
+def _parse_file(path, tier):
     """(classes, pressure_kill) of one file; any problem is a PolicyError naming the file."""
     try:
         with open(path, "rb") as f:
+            owner_uid = os.fstat(f.fileno()).st_uid
             data = tomllib.load(f)
         classes = [_parse_class(c, i) for i, c in enumerate(_list(data.get("class", []), "class"))]
         oomd = _table(data.get("oomd", {}), "oomd")
         kill = oomd.get("pressure_kill", [])
         if not isinstance(kill, list) or not all(isinstance(s, str) for s in kill):
             raise ValueError("oomd.pressure_kill must be a list of strings")
+        for name in kill:
+            if not SLICE_NAME_RE.match(name):
+                raise ValueError(f"oomd.pressure_kill: {name!r} is not a slice unit name ([A-Za-z0-9_.:@-]+.slice)")
     except (OSError, tomllib.TOMLDecodeError, ValueError, RecursionError) as e:  # tomllib recurses on nesting
         raise PolicyError(path, str(e) or type(e).__name__) from None
+    for cls in classes:
+        cls.tier, cls.owner_uid = tier, owner_uid
     return classes, kill
 
 
 def policy_files(dirs):
-    """The files `load_policy` reads, in merge order: `*.toml`, editor dotfiles (`.#x.toml`)
-    skipped. An absent directory contributes none (the user dir is optional); any other
-    listing failure is a PolicyError naming the directory, so a reload never replaces a
-    working policy with an empty one."""
+    """The (file, tier) pairs `load_policy` reads, in merge order: `*.toml`, editor dotfiles
+    (`.#x.toml`) skipped; the first directory is the "system" tier, every later one "user".
+    An absent directory contributes none (the user dir is optional); any other listing
+    failure is a PolicyError naming the directory, so a reload never replaces a working
+    policy with an empty one."""
     out = []
-    for d in dirs:
+    for i, d in enumerate(dirs):
         d = os.path.expanduser(d)
         try:
             names = sorted(n for n in os.listdir(d) if n.endswith(".toml") and not n.startswith("."))
@@ -199,7 +228,7 @@ def policy_files(dirs):
             continue
         except OSError as e:
             raise PolicyError(d, str(e)) from None
-        out.extend(os.path.join(d, n) for n in names)
+        out.extend((os.path.join(d, n), "system" if i == 0 else "user") for n in names)
     return out
 
 
@@ -207,8 +236,8 @@ def load_policy(dirs):
     classes = []
     index = {}
     pressure_kill = []
-    for path in policy_files(dirs):
-        file_classes, kill = _parse_file(path)
+    for path, tier in policy_files(dirs):
+        file_classes, kill = _parse_file(path, tier)
         for cls in file_classes:
             if cls.name in index:
                 classes[index[cls.name]] = cls
@@ -287,3 +316,21 @@ def classify(policy, facts):
             if pick(cls) and matches(cls.match, facts):
                 return cls
     return None
+
+
+def main(argv):
+    """`--count DIR...`: print how many classes the directories define (merged); a policy
+    that does not load is an error on stderr and exit 1."""
+    if len(argv) < 2 or argv[0] != "--count":
+        print("usage: memguard_policy.py --count DIR...", file=sys.stderr)
+        return 2
+    try:
+        print(len(load_policy(argv[1:]).classes))
+    except PolicyError as e:
+        print(f"memguard policy: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

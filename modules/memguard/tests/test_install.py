@@ -67,7 +67,8 @@ SYSTEMCTL = textwrap.dedent("""\
       show)
         for u in "${units[@]}"; do
           if [ -e "$S/active.$u" ]; then v=active; else v=inactive; fi
-          case "$prop" in ActiveState) echo "$v" ;; *) echo "$prop=" ;; esac
+          if [ -e "$S/loaded.$u" ]; then l=loaded; else l=not-found; fi
+          case "$prop" in ActiveState) echo "$v" ;; LoadState) echo "$l" ;; *) echo "$prop=" ;; esac
         done ;;
       daemon-reload|daemon-reexec|list-timers) ;;
       *) echo "systemctl stub: unknown verb $cmd" >&2; rc=2 ;;
@@ -264,6 +265,14 @@ class Case(unittest.TestCase):
         r = self.fake.install()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r
+
+    def user_class(self, name="agents"):
+        """A class in the owner's ~/.config/memguard/policy.d (the migration gate's proxy for
+        'agent sessions are covered')."""
+        user_policy = os.path.join(self.fake.home, ".config", "memguard", "policy.d")
+        os.makedirs(user_policy, exist_ok=True)
+        with open(os.path.join(user_policy, "50-agents.toml"), "w") as f:
+            f.write(f'[[class]]\nname = "{name}"\nmatch = {{ cgroup = "user.slice/*/*/omp.slice/omp-*.scope" }}\n')
 
 
 class Installer(Case):
@@ -462,6 +471,7 @@ class Installer(Case):
         self.assertNotIn("> /", second.stdout)
 
     def test_mem_sentinel_removed_only_after_memguard_healthy(self):
+        self.user_class()
         self.fake.write("/etc/systemd/system/mem-sentinel.service", "[Unit]\nDescription=mem-sentinel\n")
         self.fake.write("/usr/local/sbin/mem-sentinel", "#!/usr/bin/env python3\n", 0o755)
         self.fake.mark("fail.memguard")  # the unit does not come up
@@ -499,6 +509,41 @@ class Installer(Case):
         self.assertFalse(os.path.exists(self.fake.path("/etc/systemd/system/mem-sentinel.service")))
         self.assertFalse(os.path.exists(self.fake.path("/usr/local/sbin/mem-sentinel")))
         self.assertIn("nothing to change", self.installed().stdout)
+
+    def test_mem_sentinel_kept_until_a_user_policy_class_exists(self):
+        """P1-2: healthy daemon, but nothing in ~/.config/memguard/policy.d covers the agent
+        sessions yet: mem-sentinel stays (installed, migration pending — exit 0, status
+        reports it as information, not drift) until a user class appears."""
+        self.fake.write("/etc/systemd/system/mem-sentinel.service", "[Unit]\nDescription=mem-sentinel\n")
+        self.fake.write("/usr/local/sbin/mem-sentinel", "#!/usr/bin/env python3\n", 0o755)
+        self.fake.mark("cli-ok")
+        r = self.fake.install()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(
+            "mem-sentinel kept: no user policy class yet (install the agent policy, then run install.sh again)",
+            r.stdout,
+        )
+        self.assertTrue(os.path.exists(self.fake.path("/usr/local/sbin/mem-sentinel")))
+        self.assertNotIn("systemctl disable --now mem-sentinel.service", self.fake.calls())
+        r = self.fake.status()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("mem-sentinel: kept (no user policy)", r.stdout)
+        self.assertNotIn("~ mem-sentinel", r.stdout)
+        # an [oomd]-only user file is not a class either
+        user_policy = os.path.join(self.fake.home, ".config", "memguard", "policy.d")
+        with open(os.path.join(user_policy, "50-agents.toml"), "w") as f:
+            f.write("[oomd]\npressure_kill = []\n")
+        r = self.fake.install()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("mem-sentinel kept: no user policy class yet", r.stdout)
+        # one class: removed
+        self.user_class()
+        self.fake.clear_calls()
+        r = self.installed()
+        self.assertIn("- /usr/local/sbin/mem-sentinel (mem-sentinel)", r.stdout)
+        self.assertIn("systemctl disable --now mem-sentinel.service", self.fake.calls())
+        self.assertFalse(os.path.exists(self.fake.path("/usr/local/sbin/mem-sentinel")))
+        self.assertEqual(self.fake.status().returncode, 0)
 
     def test_daemon_json_merge_keeps_other_keys(self):
         original = (
@@ -620,6 +665,8 @@ class Installer(Case):
     def test_oomd_pressure_kill_dropins(self):
         user_policy = os.path.join(self.fake.home, ".config", "memguard", "policy.d")
         os.makedirs(user_policy)
+        for s in ("omp.slice", "agents.slice"):
+            self.fake.mark(f"loaded.{s}")  # the system manager knows these slices
         with open(os.path.join(user_policy, "50-agents.toml"), "w") as f:
             f.write('[oomd]\npressure_kill = ["omp.slice", "agents.slice"]\n')
         r = self.fake.install("--dry-run")
@@ -666,6 +713,20 @@ class Installer(Case):
         )
         self.assertIn("nothing to change", self.installed().stdout)
         self.assertTrue(os.path.exists(self.fake.path("/etc/systemd/system/other.slice.d/90-memguard.conf")))
+        # P2-1: a slice the system manager does not know (a user manager's, say omp.slice before
+        # rig moved it) gets no system drop-in, only a warning; a name that is not a plain
+        # *.slice unit name (it becomes a root-written path) fails the policy load
+        with open(os.path.join(user_policy, "50-agents.toml"), "w") as f:
+            f.write('[oomd]\npressure_kill = ["omp.slice", "mine.slice"]\n')
+        r = self.installed()
+        self.assertIn("pressure_kill lists mine.slice: not a system-manager slice", r.stderr)
+        self.assertFalse(os.path.exists(self.fake.path("/etc/systemd/system/mine.slice.d/90-memguard.conf")))
+        self.assertTrue(os.path.exists(self.fake.path("/etc/systemd/system/omp.slice.d/90-memguard.conf")))
+        with open(os.path.join(user_policy, "50-agents.toml"), "w") as f:
+            f.write('[oomd]\npressure_kill = ["../../../etc/cron.d/x.slice"]\n')
+        r = self.fake.install("--dry-run")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("oomd.pressure_kill: '../../../etc/cron.d/x.slice' is not a slice unit name", r.stderr)
 
     def test_legacy_mem_guard_swap_drain_is_removed(self):
         """R2: the hand-installed swap-drain and its hourly timer are removed (disable --now,
@@ -677,6 +738,7 @@ class Installer(Case):
         self.fake.write("/etc/systemd/system/swap-drain.service", "[Unit]\nDescription=Fold swap (mem-guard)\n")
         self.fake.mark("enabled.swap-drain.timer")  # the legacy timer was enabled and running
         self.fake.mark("active.swap-drain.timer")
+        self.fake.mark("active.swap-drain")  # a drain run by the legacy timer is in flight (the stub strips .service)
         r = self.fake.install("--dry-run")
         self.assertEqual(r.returncode, 3)
         self.assertIn("- /usr/local/sbin/swap-drain (legacy mem-guard.sh)", r.stdout)
@@ -694,6 +756,13 @@ class Installer(Case):
             calls.index("systemctl disable --now swap-drain.timer"),
             calls.index("systemctl enable --now swap-drain.timer"),
         )
+        # P3-2: the legacy service (a drain in flight) is stopped and waited for before its
+        # files go — a `swapoff` must not run on under a unit whose file was just deleted
+        self.assertIn("systemctl stop swap-drain.service", calls)
+        self.assertLess(
+            calls.index("systemctl stop swap-drain.service"), calls.index("systemctl enable --now swap-drain.timer")
+        )
+        self.assertFalse(os.path.exists(os.path.join(self.fake.state, "active.swap-drain")))
         for marker in ("enabled.swap-drain.timer", "active.swap-drain.timer"):
             self.assertTrue(
                 os.path.exists(os.path.join(self.fake.state, marker)),
@@ -984,6 +1053,7 @@ class Status(Case):
         self.assertIn("~ legacy swap-drain", r.stdout)
 
     def test_status_mem_sentinel_present(self):
+        self.user_class()
         self.installed()
         self.fake.write("/usr/local/sbin/mem-sentinel", "#!/usr/bin/env python3\n", 0o755)
         r = self.fake.status()

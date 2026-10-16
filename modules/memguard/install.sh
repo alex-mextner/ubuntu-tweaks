@@ -9,11 +9,13 @@
 #   modules/memguard/install.sh --dry-run   only show it (no root needed); exit 3 = changes pending
 #
 # Steps, in order: (0) remove root-fixes/mem-guard.sh's hand-installed swap-drain files (by
-# header, never overwritten in place) (1) group memguard + the owner's membership (2) render
-# and compare the files table (3) renames of the mem-guard files (4) install (5) sysctl,
-# daemon-reload, restart what changed, enable the units, the dialog's user unit (6) once
-# memguard.service is active, /run/memguard/sock exists and `memguard status` answers:
-# disable and remove mem-sentinel (7) remove the absorbed root-fixes scripts (8) status.
+# header, never overwritten in place; its timer and a running service stopped first) (1) group
+# memguard + the owner's membership (2) render and compare the files table (3) renames of the
+# mem-guard files (4) install (5) sysctl, daemon-reload, restart what changed, enable the
+# units, the dialog's user unit (6) once memguard.service is active, /run/memguard/sock exists,
+# `memguard status` answers and the owner's ~/.config/memguard/policy.d contributes at least
+# one class (the agent policy): disable and remove mem-sentinel — else it is kept and said so
+# (7) remove the absorbed root-fixes scripts (8) status.
 # Idempotent: a second run prints "nothing to change". Docker is never restarted (status.sh
 # reports the pending restart). Legend: + new, ~ changed, > renamed, - removed, * action.
 #
@@ -29,7 +31,7 @@ dry=0
 case "${1:-}" in
   --dry-run) dry=1 ;;
   "") ;;
-  -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
 esac
 if [ -z "$R" ] && [ "$dry" = 0 ] && [ "$(id -u)" != 0 ]; then
@@ -271,9 +273,11 @@ if [ "$pending" = 1 ]; then
   dialog_changed=0
   run_sysctl=0
 
-  # (0) legacy removal: stop the hourly timer through its unit, then drop the files
+  # (0) legacy removal: stop the hourly timer through its unit, wait out a drain it may have
+  # started (the service file is about to go), then drop the files
   if [ "${#legacy[@]}" -gt 0 ]; then
     tool systemctl disable --now swap-drain.timer >/dev/null 2>&1 || true
+    tool systemctl stop swap-drain.service >/dev/null 2>&1 || true
     for p in "${legacy[@]}"; do
       rm -f "$R$p"
       echo "removed $p"
@@ -412,6 +416,16 @@ EOF
       echo "memguard not healthy; mem-sentinel kept (memguard.service active, /run/memguard/sock and \`memguard status\` all needed)"
       exit 1
     fi
+    # the daemon is only half the migration: mem-sentinel watched agent sessions, which
+    # the shipped policy does not know. Until the owner's ~/.config/memguard/policy.d
+    # contributes a class (rig drops 50-agents.toml there), both stay.
+    user_classes=$(python3 -B "$here/memguard_policy.py" --count "$owner_home/.config/memguard/policy.d") || user_classes=0
+    if [ "${user_classes:-0}" -lt 1 ]; then
+      echo "mem-sentinel kept: no user policy class yet (install the agent policy, then run install.sh again)"
+      sentinel=()
+    fi
+  fi
+  if [ "${#sentinel[@]}" -gt 0 ]; then
     tool systemctl disable --now mem-sentinel.service >/dev/null 2>&1 || true
     for p in "${sentinel[@]}"; do
       rm -f "$R$p"

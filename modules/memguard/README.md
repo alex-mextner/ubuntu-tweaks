@@ -26,7 +26,7 @@ Day to day, as the desktop user (group `memguard`, no password):
 memguard status                 # the machine line and every sampled unit, largest first; rows end with  [<unit key>]
 memguard frozen                 # the frozen units, their age and the resume countdown
 memguard resume <unit key>|all  # thaw one unit (the key shown in brackets) or everything
-memguard kill <unit key>        # SIGKILL the unit's heaviest process below its leader; prints the pid
+memguard kill <unit key>        # SIGKILL the whole unit (every process, leader included); prints the pids
 memguard test                   # freeze a synthetic 64 MB scope in memguard-test.slice to try the dialog
 memguard swap-drain [--dry-run] [--wait]
 ```
@@ -103,7 +103,7 @@ round-trips. A second daemon with the shipped thresholds then covers the swap-dr
 exemption (a hand-written live `swap-drain.json`: `memguard status` says `swapoff in
 progress` and a 2 GB allocation by the desktop user runs no warn hook in 30 s, then the same
 allocation with the drain gone runs it — the control that the silence meant something) and
-`memguard kill` (the child dies, the leader lives, the reply names the pid). Last, with every
+`memguard kill` (the whole unit dies, leader included; the reply names both pids). Last, with every
 test daemon and scope gone, it runs the real `install.sh` on this machine: `status.sh` exits
 0 and a second `install.sh` prints `memguard: nothing to change`. An already installed
 `memguard.service` is stopped for the daemon phases (it would sample the same test slice)

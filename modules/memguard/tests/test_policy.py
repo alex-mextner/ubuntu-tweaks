@@ -310,6 +310,37 @@ class Errors(PolicyDirs):
             self.load()
         self.assertEqual(cm.exception.file, self.user.name)
 
+    def test_cgroup_pattern_may_not_escape_the_root(self):
+        # P1-1: a `..` segment (or anything normalising above the root) would let a
+        # user-writable policy steer the root daemon's cgroup.freeze writes anywhere
+        for pattern in ("../x", "a/../../x", "**/..", "a/./../../b", "/../x"):
+            self.put(self.sys, "10.toml", f'[[class]]\nname = "x"\nmatch = {{ cgroup = "{pattern}" }}\n')
+            with self.assertRaisesRegex(PolicyError, "match.cgroup.*escape", msg=pattern):
+                self.load()
+        self.put(self.sys, "10.toml", '[[class]]\nname = "x"\nmatch = { cgroup = "a/..b/c" }\n')
+        self.assertEqual(self.load().cgroup_globs(), ["a/..b/c"])
+
+    def test_pressure_kill_names_are_validated(self):
+        # P2-1: the names become root-written drop-in paths
+        for name in ("../x.slice", "a/b.slice", "omp", "a b.slice", "", ".slice", "omp.service"):
+            self.put(self.sys, "10.toml", f'[oomd]\npressure_kill = ["{name}"]\n')
+            with self.assertRaisesRegex(PolicyError, "pressure_kill", msg=name):
+                self.load()
+        self.put(self.sys, "10.toml", '[oomd]\npressure_kill = ["omp.slice", "user-1000.slice", "a_b:c@d.slice"]\n')
+        self.assertEqual(self.load().oomd_pressure_kill, ["omp.slice", "user-1000.slice", "a_b:c@d.slice"])
+
+    def test_classes_carry_tier_and_owner(self):
+        # P2-2: a user-dir class may only act as its file's owner
+        self.put(self.sys, "10.toml", '[[class]]\nname = "s"\nmatch = { comm = "a" }\n')
+        self.put(self.user, "10.toml", '[[class]]\nname = "u"\nmatch = { comm = "b" }\n')
+        pol = self.load()
+        self.assertEqual(
+            [(c.name, c.tier, c.owner_uid) for c in pol.classes],
+            [("s", "system", os.getuid()), ("u", "user", os.getuid())],
+        )
+        pol = load_policy([self.sys.name])
+        self.assertEqual([(c.tier, c.owner_uid) for c in pol.classes], [("system", os.getuid())])
+
 
 APP_SLICE = "user.slice/user-1000.slice/user@1000.service/app.slice/"
 
@@ -344,7 +375,10 @@ class Shipped(unittest.TestCase):
             "docker",
         )
         self.assertEqual(
-            classify(pol, UnitFacts(cgroup="docker.slice/docker-limited.slice/docker-abc.scope", comms=[], cmdlines=[], uid=0)).name,
+            classify(
+                pol,
+                UnitFacts(cgroup="docker.slice/docker-limited.slice/docker-abc.scope", comms=[], cmdlines=[], uid=0),
+            ).name,
             "docker-limited",
         )
         self.assertEqual(self.scope("app-gnome-firefox-123.scope").name, "desktop-app")

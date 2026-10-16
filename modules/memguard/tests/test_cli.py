@@ -318,11 +318,11 @@ class DaemonCommands(unittest.TestCase):
         self.assertIn("4242", r.stdout)
         self.assertIn("4243", r.stdout)
 
-    def test_kill_nothing_below_the_leader(self):
+    def test_kill_with_nothing_left_says_so(self):
         self.fake({"ok": True, "unit": "app.slice/big.scope", "pids": []})
         r = self.memguard("kill", "app.slice/big.scope")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "nothing to kill below the leader")
+        self.assertEqual(r.stdout.strip(), "nothing to kill: the unit's processes are gone")
 
     def test_kill_unknown_unit_exits_2(self):
         self.fake({"ok": False, "error": "unknown unit"})

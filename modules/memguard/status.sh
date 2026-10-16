@@ -2,10 +2,12 @@
 # memguard module status (module.toml [system] status; spec § Module layout): every shipped
 # file installed with the rendered content and mode, the units enabled and active, the dialog
 # globally enabled, the owner in group memguard, vm.watermark_boost_factor = 0, no legacy
-# mem-guard.sh swap-drain, no mem-sentinel, docker's cgroup-parent set. Exit 0 = installed
-# and active, 3 = drift (each problem on its own `~`/`?` line). Informational lines:
-# `docker: restart pending` (containers outside docker-limited.slice; the installer never
-# restarts docker) and `! rm is not GNU` (tmp-reaper's --one-file-system is a no-op under uutils).
+# mem-guard.sh swap-drain, no mem-sentinel once the owner's policy dir has a class, docker's
+# cgroup-parent set. Exit 0 = installed and active, 3 = drift (each problem on its own
+# `~`/`?` line). Informational lines: `docker: restart pending` (containers outside
+# docker-limited.slice; the installer never restarts docker), `mem-sentinel: kept (no user
+# policy)` (migration pending, install.sh step 6) and `! rm is not GNU` (tmp-reaper's
+# --one-file-system is a no-op under uutils).
 # Needs no root for a readable install; same MEMGUARD_ROOT / MEMGUARD_<CMD> seams as install.sh.
 set -euo pipefail
 
@@ -14,7 +16,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/files.sh"
 
 case "${1:-}" in
   "") ;;
-  -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "usage: $0" >&2; exit 2 ;;
 esac
 
@@ -64,9 +66,22 @@ fi
 boost=$(tool sysctl -n vm.watermark_boost_factor 2>/dev/null || echo "?")
 [ "$boost" = 0 ] || bad "~ vm.watermark_boost_factor = $boost (want 0)"
 
+# mem-sentinel: drift once the owner's policy dir contributes a class (the installer then
+# removes it); before that it is kept on purpose (install.sh step 6) and only reported
+sentinel_left=0
 for p in /etc/systemd/system/mem-sentinel.service /usr/local/sbin/mem-sentinel; do
-  [ -e "$R$p" ] && bad "~ mem-sentinel still installed: $p"
+  [ -e "$R$p" ] && sentinel_left=1
 done
+if [ "$sentinel_left" = 1 ]; then
+  user_classes=$(python3 -B "$here/memguard_policy.py" --count "$owner_home/.config/memguard/policy.d" 2>/dev/null) || user_classes=0
+  if [ "${user_classes:-0}" -lt 1 ]; then
+    echo "mem-sentinel: kept (no user policy)"
+  else
+    for p in /etc/systemd/system/mem-sentinel.service /usr/local/sbin/mem-sentinel; do
+      [ -e "$R$p" ] && bad "~ mem-sentinel still installed: $p"
+    done
+  fi
+fi
 
 if [ -d "$R/etc/docker" ]; then
   daemon_json="$R/etc/docker/daemon.json"

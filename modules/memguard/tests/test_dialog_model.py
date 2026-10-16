@@ -199,8 +199,8 @@ class RequesterTest(unittest.TestCase):
         self.assertEqual(d.received[-1], kill)
 
     def test_reply_notice_covers_error_refusal_and_empty_kill(self):
-        """The daemon's real reply shapes: `kill` that found nothing below the leader is
-        `ok` with `pids: []` and must be told (the CLI says 'nothing to kill below the leader')."""
+        """The daemon's real reply shapes: a Quit (`kill`) that found nothing of the unit left
+        is `ok` with `pids: []` and must be told (the CLI says 'nothing to kill: …gone')."""
         notice = dialog.reply_notice
         self.assertEqual(notice({"req": "resume-all"}, None, ConnectionError("gone")), "gone")
         self.assertEqual(
@@ -210,7 +210,7 @@ class RequesterTest(unittest.TestCase):
         self.assertIsNone(notice({"req": "kill", "unit": "k"}, {"ok": True, "unit": "k", "pids": [4242]}, None))
         self.assertEqual(
             notice({"req": "kill", "unit": "k"}, {"ok": True, "unit": "k", "pids": []}, None, name="Chrome"),
-            "Chrome: nothing to quit below the leader — resume it and close it from the app",
+            "Chrome: nothing to quit — its processes are already gone",
         )
         self.assertTrue(
             notice({"req": "kill", "unit": "k"}, {"ok": True, "unit": "k", "pids": []}, None).startswith("k: ")
@@ -255,6 +255,35 @@ class FeedTest(unittest.TestCase):
     def status_only(state):
         """A daemon that answers `status` with `state` and pushes nothing on subscribe."""
         return lambda req: {"ok": True, **state} if req["req"] == "status" else {"ok": True, "got": req}
+
+    def test_reconnect_logs_once_per_error_and_backs_off(self):
+        """P3-1: a daemon that stays away must not fill the journal every 2 s: the first
+        failure is logged, then only when the error text changes or every 5 min; the wait
+        doubles to 60 s while the same error repeats and resets once a subscription opens."""
+        now = [1000.0]
+        logs = []
+        r = dialog.Reconnect(logs.append, clock=lambda: now[0])
+        waits = []
+        for _ in range(8):
+            waits.append(r.failed("[Errno 2] No such file or directory"))
+            now[0] += waits[-1]
+        self.assertEqual(waits, [0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4])  # RECONNECT_S is 0.05 here
+        self.assertEqual(logs, ["[Errno 2] No such file or directory"])
+        self.assertEqual(r.failed("[Errno 111] Connection refused"), 0.05)  # a new error: logged, wait restarts
+        self.assertEqual(logs[-1], "[Errno 111] Connection refused")
+        now[0] += 301
+        self.assertEqual(r.failed("[Errno 111] Connection refused"), 0.1)  # the same, 5 min later: logged again
+        self.assertEqual(logs, ["[Errno 2] No such file or directory"] + ["[Errno 111] Connection refused"] * 2)
+        dialog.RECONNECT_S = 2.0
+        for _ in range(7):
+            wait = r.failed("[Errno 111] Connection refused")
+        self.assertEqual(wait, 60.0)  # capped
+        r.reset()
+        self.assertEqual(r.failed("[Errno 111] Connection refused"), 2.0)
+        self.assertEqual(logs[-1], "[Errno 111] Connection refused")
+        self.assertEqual(len(logs), 4)
+        r.repeats = 1024  # ~17 h offline at the cap: no OverflowError, the thread must live on
+        self.assertEqual(r.failed("[Errno 111] Connection refused"), 60.0)
 
     def test_feed_snapshots_streams_and_reconnects(self):
         """Subscribe → the `status` snapshot (never the ack), then the stream; when the

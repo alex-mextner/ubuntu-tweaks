@@ -119,6 +119,37 @@ class CgroupTest(unittest.TestCase):
         with open(os.path.join(self.scope, name)) as f:
             return f.read()
 
+    def test_cgroup_file_writes_never_follow_a_symlink(self):
+        # P1-1: a policy-steered path must not let the root daemon write through a
+        # symlinked cgroup.freeze / cgroup.kill into some other file
+        victim = os.path.join(self.tmp.name, "victim")
+        with open(victim, "w") as f:
+            f.write("untouched")
+        for name in ("cgroup.freeze", "cgroup.kill"):
+            os.remove(os.path.join(self.scope, name))
+            os.symlink(victim, os.path.join(self.scope, name))
+        with mock.patch("os.kill") as kill:
+            with self.assertRaises(OSError):
+                self.cg.freeze(unit())
+            orphan = {p: Proc(ppid=1, comm="w", anon=9 * GB, cache=0, swap=0, uid=1000) for p in (100, 201, 202)}
+            with self.assertRaises(OSError):
+                self.cg.kill(unit(), orphan)
+        kill.assert_not_called()
+        with open(victim) as f:
+            self.assertEqual(f.read(), "untouched")
+        # the opened file must be the one lstat names: an identity mismatch is refused
+        os.remove(os.path.join(self.scope, "cgroup.freeze"))
+        with open(os.path.join(self.scope, "cgroup.freeze"), "w") as f:
+            f.write("0\n")
+        real_lstat = os.lstat
+        with mock.patch(
+            "os.lstat",
+            side_effect=lambda p, **kw: os.stat(self.cg_root) if p.endswith("cgroup.freeze") else real_lstat(p, **kw),
+        ):
+            with self.assertRaises(OSError):
+                self.cg.freeze(unit())
+        self.assertEqual(self.read("cgroup.freeze"), "0\n")
+
     def test_freeze_writes_cgroup_freeze_1_and_thaw_0(self):
         with mock.patch("os.kill") as kill:
             self.cg.freeze(unit())
@@ -247,6 +278,48 @@ class CgroupTest(unittest.TestCase):
         self.assertEqual(kill.call_args_list, [mock.call(202, signal.SIGKILL)])
         self.assertEqual(got, [202])
 
+    def test_kill_unit_takes_the_whole_unit_on_request(self):
+        """Quit / `memguard kill <unit>` is the user's decision: the whole unit goes, leader
+        included — cgroup.kill after the orphan path's membership check, or every pid by
+        literal pid when a protected pid lives inside; a tree by start-time-checked pids."""
+        with mock.patch("os.kill") as kill:
+            got = self.cg.kill_unit(unit(), procs_with_children())
+        kill.assert_not_called()
+        self.assertEqual((self.read("cgroup.kill"), got), ("1", [100, 201, 202]))
+        # a protected pid inside: never cgroup.kill; every other member by literal pid
+        with open(os.path.join(self.scope, "cgroup.kill"), "w") as f:
+            f.write("")
+        with mock.patch("os.kill") as kill:
+            got = self.cg.kill_unit(unit(), procs_with_children(), protected_pids={201})
+        self.assertEqual(self.read("cgroup.kill"), "")
+        self.assertEqual(kill.call_args_list, [mock.call(100, signal.SIGKILL), mock.call(202, signal.SIGKILL)])
+        self.assertEqual(got, [100, 202])
+        # a sampled pid that left the cgroup (recycled, or a scope recreated at the path): nothing
+        self.box.write_procs(self.scope, [100, 202])
+        self.box.add_proc(201, 1, "bun", anon=1 * GB)  # pid 201 now lives outside the scope
+        with mock.patch("os.kill") as kill:
+            got = self.cg.kill_unit(unit(), procs_with_children())
+        kill.assert_not_called()
+        self.assertEqual((self.read("cgroup.kill"), got), ("", []))
+        # a scope replaced since the record was written is not ours
+        record = SimpleNamespace(key=SCOPE, cgroup=SCOPE, cgroup_id=5, pids=[100], cls=None)
+        with mock.patch("os.kill") as kill:
+            self.assertEqual(self.cg.kill_unit(record, {}), [])
+        kill.assert_not_called()
+        self.assertEqual(self.read("cgroup.kill"), "")
+        # a tree: every pid whose start time still matches the frozen record's
+        tree = SimpleNamespace(key="pid-100", kind="tree", cgroup=None, pids=[100, 201, 202], leader=100, cls=None)
+        cg = act.Cgroup(self.cg_root, pid_start={100: 10, 201: 20, 202: 99}.get)
+        with mock.patch("os.kill") as kill:
+            got = cg.kill_unit(tree, procs_with_children(), starts=[10, 20, 30])
+        self.assertEqual(kill.call_args_list, [mock.call(100, signal.SIGKILL), mock.call(201, signal.SIGKILL)])
+        self.assertEqual(got, [100, 201])
+        # a tree with no record to check against is refused, like freeze/thaw
+        with self.assertRaises(ValueError):
+            cg.kill_unit(tree, procs_with_children())
+        with self.assertRaises(act.ProtectedUnit):
+            self.cg.kill_unit(unit(protected=True), procs_with_children())
+
     def test_kill_never_signals_protected_or_leader(self):
         procs = {100: Proc(ppid=LAUNCHER, comm="omp", anon=8 * GB, cache=0, swap=0, uid=1000)}
         with mock.patch("os.kill") as kill:
@@ -335,11 +408,21 @@ class CgroupTest(unittest.TestCase):
                     elif target == "_signal":
                         signal_sites.append((node.name, ast.unparse(sub.args[0])))
         self.assertEqual(kill_sites, [("_signal", "pid")])
-        self.assertEqual(sorted(signal_sites), [("_apply", "pids"), ("kill", "[pid]")])
+        self.assertEqual(
+            sorted(signal_sites), [("_apply", "pids"), ("kill", "[pid]"), ("kill_unit", "pids"), ("kill_unit", "pids")]
+        )
         # and those names come from the record's own identity-checked pids / the heavy child
+        # / the unit's own members (start-time checked for a tree, protected ones left out)
         self.assertEqual(assigned[("_apply", "pids")], ["self._live_pids(target)"])
         self.assertEqual(assigned[("kill", "pid")], ["rows[0][0]"])
         self.assertEqual(assigned[("kill", "rows")], ["heavy_children(unit, procs, protected_pids, n=1)"])
+        self.assertEqual(
+            assigned[("kill_unit", "pids")],
+            [
+                "[pid for pid, start in zip(unit.pids, starts) if self.pid_start(pid) == start]",
+                "[p for p in unit.pids if p not in protected_pids]",
+            ],
+        )
         # the only other signal: the hook session the runner itself started, at its timeout
         self.assertEqual(killpg_sites, [("run", "proc.pid")])
 
@@ -1072,6 +1155,32 @@ class DockerNameTest(unittest.TestCase):
         self.assertEqual(r.rc, -1)
         self.assertIn("refusing to run", r.out)
         self.assertEqual(seen[-1], 1000)  # no further run was attempted for the root unit
+
+    def test_user_policy_exec_runs_only_as_its_owner(self):
+        """P2-2: a class from ~/.config/memguard/policy.d may match another user's unit; its
+        exec never runs as anyone but the file's owner. A system-tier class may target any uid."""
+        runner = act.Runner(Collect(), root=False)
+        display = {"resolver": "exec", "exec": "/home/u/resolver"}
+        user_cls = SimpleNamespace(name="mine", tier="user", owner_uid=1000, display=display, protect=False)
+        r = runner.run(["true"], "x", None, 1001, cls=user_cls)
+        self.assertEqual(r.rc, -1)
+        self.assertIn("refusing to run 'true' as uid 1001: user policy class 'mine' is owned by uid 1000", r.out)
+        self.assertEqual(runner.run(["true"], "x", None, 1000, cls=user_cls).rc, 0)
+        system_cls = SimpleNamespace(name="sys", tier="system", owner_uid=0, display={}, protect=False)
+        self.assertEqual(runner.run(["true"], "x", None, 1001, cls=system_cls).rc, 0)
+        # the notify hook and the display resolver both hand the runner the unit's class
+        seen = []
+        runner.run_logged = lambda argv, what, stdin, uid, *a, **kw: seen.append(kw.get("cls")) or act.RunResult(0, "")
+        u = unit()
+        u.cls = user_cls
+        cache = act.DisplayCache(runner)
+        act.resolve_display(u, cache, [], now=0.0)
+        cache.join(10)
+        notifier = act.Notifier(runner)
+        notifier.notify(
+            u, {"reasons": [], "draining": False}, Action(stage="warn", do="notify", exec="/home/u/hook"), {}
+        ).join(10)
+        self.assertEqual(seen, [user_cls, user_cls])
 
 
 class ThreadHygieneTest(unittest.TestCase):

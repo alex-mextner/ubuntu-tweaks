@@ -78,13 +78,13 @@ class FakeRunner:
             self.on_run(argv)
         return act.RunResult(self.rc, "")
 
-    def run(self, argv, what, stdin, uid, extra_env=None, timeout_s=None):
+    def run(self, argv, what, stdin, uid, extra_env=None, timeout_s=None, cls=None):
         return self._record(argv, stdin, uid, extra_env)
 
-    def run_logged(self, argv, what, stdin, uid, extra_env=None, timeout_s=None):
+    def run_logged(self, argv, what, stdin, uid, extra_env=None, timeout_s=None, cls=None):
         return self._record(argv, stdin, uid, extra_env)
 
-    def run_bg(self, argv, what, stdin, uid, on_done, extra_env=None, timeout_s=None):
+    def run_bg(self, argv, what, stdin, uid, on_done, extra_env=None, timeout_s=None, cls=None):
         on_done(self._record(argv, stdin, uid, extra_env))
         return None
 
@@ -113,6 +113,10 @@ class FakeCgroup:
     def kill(self, unit, procs, protected_pids=frozenset()):
         self.calls.append(("kill", unit.key))
         return [unit.pids[-1]]
+
+    def kill_unit(self, unit, procs, protected_pids=frozenset(), starts=None):
+        self.calls.append(("kill_unit", unit.key, list(starts or [])))
+        return list(unit.pids)
 
 
 class FakeServer:
@@ -386,12 +390,29 @@ class TickTest(DaemonBase):
         self.assertEqual(d.handle({"req": "resume-all"}), {"ok": True, "units": [key]})
         self.assertEqual(self.cgroup.calls[-1], ("thaw", key))
 
-    def test_kill_request_signals_through_cgroup_and_reports_pids(self):
+    def test_kill_request_takes_the_whole_unit_and_reports_pids(self):
+        # P2-3: Quit / `memguard kill` is the user's call: the whole unit (R4's heaviest-child
+        # rule is the automatic policy action's); a frozen tree is killed from its record's starts
         key, _ = self.app(gb=9, child=301, rel="apps/one.scope")
         d = self.daemon(HOOKED, shipped=False)
         d.tick(now=1000.0)
-        self.assertEqual(d.handle({"req": "kill", "unit": key}), {"ok": True, "unit": key, "pids": [301]})
-        self.assertEqual(self.cgroup.calls, [("kill", key)])
+        self.assertEqual(d.handle({"req": "kill", "unit": key}), {"ok": True, "unit": key, "pids": [300, 301]})
+        self.assertEqual(self.cgroup.calls, [("kill_unit", key, [])])
+        self.assertTrue(any(line.startswith(f"kill {key} ") and "[300, 301]" in line for line in self.log))
+        self.cgroup.calls.clear()
+        self.box.add_proc(100, 1, "omp", anon=12 * GB, uid=UID)
+        self.box.add_proc(201, 100, "bun", anon=1 * GB, uid=UID)
+        self.box.set_mem(avail=4 * GB, swap_free_pct=50.0)
+        d = self.daemon(FailureOrderTest.OMP, shipped=False)
+        d.stages.pid_start = lambda pid: 5000 + pid  # the fake box's stat has no field 22
+        d.tick(now=1000.0)
+        self.assertIn("pid-100", d.stages.frozen)
+        starts = d.stages.frozen["pid-100"].starts
+        self.assertEqual(starts, [5100, 5201])
+        self.assertEqual(
+            d.handle({"req": "kill", "unit": "pid-100"}), {"ok": True, "unit": "pid-100", "pids": [100, 201]}
+        )
+        self.assertEqual(self.cgroup.calls[-1], ("kill_unit", "pid-100", starts))
         self.assertEqual(d.handle({"req": "kill", "unit": "nope"}), {"ok": False, "error": "unknown unit"})
         self.assertEqual(d.handle({"req": "frobnicate"}), {"ok": False, "error": "unknown request"})
         self.assertEqual(d.handle("junk"), {"ok": False, "error": "bad request"})
@@ -558,6 +579,47 @@ class TickTest(DaemonBase):
         os.kill(os.getpid(), signal.SIGHUP)
         time.sleep(0.05)
         self.assertTrue(d.reload_wanted)
+
+    def test_second_daemon_is_refused_by_the_lock(self):
+        # P2-4: one daemon per state dir — a second `start` finds daemon.lock held and
+        # raises; main() turns that into exit 1 with the lock path named
+        d = self.daemon()
+        d.start()
+        lock = os.path.join(self.state_dir, "daemon.lock")
+        self.assertTrue(os.path.exists(lock))
+        second = self.daemon()
+        with self.assertRaises(memguard.DaemonLockHeld) as cm:
+            second.start()
+        self.assertEqual(str(cm.exception), f"another daemon holds {lock}")
+        d.close()  # the lock is released with the daemon
+        third = self.daemon()
+        third.start()
+        third.close()
+        # main(): the second daemon exits 1 with the message, never runs
+        argv = [
+            "--config", os.path.join(self.tmp.name, "none.toml"), "--policy-dir", self.pol_dir,
+            "--cg-root", self.box.cg, "--proc-root", self.box.proc, "--state-dir", self.state_dir,
+            "--log", os.path.join(self.tmp.name, "m.log"), "--sock", os.path.join(self.tmp.name, "s"),
+        ]  # fmt: skip
+        holder = self.daemon()
+        holder.start()
+        self.addCleanup(holder.close)
+        import io
+
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err), mock.patch.object(memguard.syslog, "syslog"):
+            self.assertEqual(memguard.main(argv), 1)
+        self.assertEqual(err.getvalue().strip(), f"memguard: another daemon holds {lock}")
+
+    def test_no_verb_as_a_user_prints_usage(self):
+        # P2-4: `memguard` alone from a user shell is a CLI mistake, not a daemon start
+        import io
+
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err), mock.patch.object(memguard.os, "geteuid", return_value=1000):
+            self.assertEqual(memguard.main([]), 2)
+        self.assertIn("usage:", err.getvalue())
+        self.assertIn("memguard status", err.getvalue())
 
     def test_swap_drain_trigger_starts_unit_when_conditions_hold(self):
         """R2: the seam calls DrainTrigger.update with the tick's readings and starts the gated

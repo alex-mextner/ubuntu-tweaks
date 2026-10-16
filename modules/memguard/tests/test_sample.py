@@ -140,6 +140,20 @@ class Sampling(unittest.TestCase):
         self.assertEqual(list(s.units), ["work.slice"])
         self.assertEqual(s.units["work.slice"].cls.name, "work")
 
+    def test_cgroup_symlinked_outside_the_root_is_not_a_unit(self):
+        # P1-1: a matched directory whose real path leaves the cgroup root is nobody's
+        # unit: the daemon would otherwise freeze (write "1") through it
+        outside = self.box.scope("work.slice/real.scope")
+        self.box.add_proc(700, 1, "worker", anon=1 * GB)
+        self.box.write_procs(outside, [700])
+        elsewhere = os.path.join(self.tmp.name, "elsewhere")
+        shutil.move(outside, elsewhere)
+        os.symlink(elsewhere, os.path.join(self.box.cg, "work.slice/link.scope"))
+        pol = '[[class]]\nname = "work"\nmatch = { cgroup = "work.slice/*.scope" }\n'
+        sampler = self.sampler(pol)
+        self.assertEqual(sampler._matched_cgroups(), [])
+        self.assertEqual(list(sampler.sample(1000.0).units), [])
+
     def test_deepest_leaf_wins(self):
         parent = self.box.scope(LIMITED)
         child = self.box.scope(LIMITED + "/docker-abc.scope")

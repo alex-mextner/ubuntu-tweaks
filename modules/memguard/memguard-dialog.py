@@ -13,8 +13,9 @@ for the snapshot, so a dialog restart shows what is already frozen. The window i
 shell's urgency path), it hides itself when the frozen set is empty and on close, and is
 shown again by the next freeze. Quit / Resume / Cancel countdown / Resume all are requests
 to the daemon (`kill`, `resume`, `cancel-countdown`, `resume-all`) sent off the main loop
-by `Requester`; nothing here signals a process (R5). A lost socket is retried every
-RECONNECT_S seconds; the rows stay until the daemon's next snapshot replaces them.
+by `Requester`; nothing here signals a process (R5). A lost socket is retried after
+RECONNECT_S seconds, doubling to RECONNECT_MAX_S while the same error repeats (logged
+once, then every RELOG_S); the rows stay until the daemon's next snapshot replaces them.
 
 GTK is imported only in `build_app()` (from `main()`), so tests import the model headless.
 """
@@ -33,7 +34,9 @@ import memguard_config  # noqa: E402
 import memguard_proto as proto  # noqa: E402
 
 GB = proto.GB
-RECONNECT_S = 2.0
+RECONNECT_S = 2.0  # the first wait after a lost subscription; doubles while the same error repeats
+RECONNECT_MAX_S = 60.0
+RELOG_S = 300.0  # a repeating error is logged again this often
 REQUEST_TIMEOUT_S = 25  # below the daemon's REQUEST_TIMEOUT_S (30): its "daemon busy" arrives first
 APP_ID = "org.ubuntutweaks.MemguardDialog"
 TITLE = "Your system has run out of memory"
@@ -127,14 +130,15 @@ def snapshot(sock):
 
 def reply_notice(req, reply, err, name=None):
     """The toast for a request's outcome, None when the daemon's events say it all: the
-    error, a refused request, or a `kill` that found no process below the unit's leader
-    (the daemon replies `ok` with `pids: []`; the unit stays frozen, so the user must know)."""
+    error, a refused request, or a Quit (`kill`) that found nothing of the unit left to
+    kill (the daemon replies `ok` with `pids: []`: its processes are gone or replaced since
+    the row was built; the row stays until the next snapshot, so the user must know)."""
     if err is not None:
         return str(err)
     if not reply.get("ok"):
         return f"{req.get('req')}: {reply.get('error', 'refused')}"
     if req.get("req") == "kill" and not reply.get("pids"):
-        return f"{name or req.get('unit')}: nothing to quit below the leader — resume it and close it from the app"
+        return f"{name or req.get('unit')}: nothing to quit — its processes are already gone"
     return None
 
 
@@ -195,9 +199,41 @@ class Requester:
                     self.idle.notify_all()
 
 
+class Reconnect:
+    """What a lost subscription costs in log lines and waiting. The first failure is logged;
+    the same text again only every RELOG_S (a daemon that stays down must not fill the
+    journal), a different text at once. The wait doubles from RECONNECT_S up to
+    RECONNECT_MAX_S while the error repeats and starts over on a new error or `reset`
+    (a subscription opened)."""
+
+    def __init__(self, log, clock=time.monotonic):
+        self.log = log
+        self.clock = clock
+        self.reset()
+
+    def reset(self):
+        self.text = None
+        self.repeats = 0
+        self.logged_at = 0.0
+
+    def failed(self, text):
+        """Record one failure; returns how long to wait before the next attempt."""
+        now = self.clock()
+        if text != self.text:
+            self.text, self.repeats = text, 0
+        self.repeats += 1
+        if self.repeats == 1 or now - self.logged_at >= RELOG_S:
+            self.log(text)
+            self.logged_at = now
+        return min(
+            RECONNECT_S * 2 ** min(self.repeats - 1, 16), RECONNECT_MAX_S
+        )  # exponent capped: no overflow after hours offline
+
+
 def feed(sock, deliver, log, stop):
     """Subscription loop for a background thread: subscribe, then deliver every event; on
-    any loss wait RECONNECT_S and start over until `stop` is set. The `status` snapshot
+    any loss wait (`Reconnect`: RECONNECT_S, doubling while the same error repeats) and
+    start over until `stop` is set. The `status` snapshot
     (what is frozen right now, for a dialog that starts or reconnects while units are
     frozen) is fetched beside the stream, never in front of it: a busy daemon may take
     seconds to answer `status` while a `frozen` event is already waiting on the
@@ -205,22 +241,25 @@ def feed(sock, deliver, log, stop):
     the stream is newer, and every event the daemon emits is followed by a `state` on the
     same tick (a tick with events or a frozen set always ends in one) — and a snapshot the
     daemon never answers is only logged."""
+    reconnect = Reconnect(log)
     while not stop.is_set():
         try:
-            _subscribe_once(sock, deliver, log)
-            log("daemon closed the subscription")
+            _subscribe_once(sock, deliver, log, reconnect.reset)
+            lost = "daemon closed the subscription"
         except StopIteration:
-            log("daemon closed the subscription before acknowledging it")
+            lost = "daemon closed the subscription before acknowledging it"
         except (OSError, ValueError) as e:  # any socket error (ConnectionError included), or a line that is not JSON
-            log(str(e))
-        stop.wait(RECONNECT_S)
+            lost = str(e)
+        stop.wait(reconnect.failed(lost))
 
 
-def _subscribe_once(sock, deliver, log):
-    """One subscription until the daemon closes it (or raises); the snapshot thread
-    delivers only while this subscription is live and nothing came through it yet."""
+def _subscribe_once(sock, deliver, log, opened):
+    """One subscription until the daemon closes it (or raises); `opened()` once the daemon
+    acknowledged it. The snapshot thread delivers only while this subscription is live
+    and nothing came through it yet."""
     lines = proto.events(sock)
     next(lines)  # the subscribe acknowledgement
+    opened()
     order = threading.Lock()
     snapshot_wanted = [True]  # under `order`
 

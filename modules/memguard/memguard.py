@@ -35,6 +35,7 @@ signals a process; every action goes through `memguard_actions.Cgroup`. Stdlib o
 
 import argparse
 import ctypes
+import fcntl
 import grp
 import json
 import os
@@ -78,6 +79,32 @@ from memguard_proto import SOCK  # noqa: E402
 from memguard_sample import GB, Sampler, read_file  # noqa: E402
 
 STATE_DIR = "/run/memguard"
+LOCK_NAME = "daemon.lock"  # under the state dir; flocked by the running daemon
+
+
+class DaemonLockHeld(RuntimeError):
+    """Another daemon holds the state dir's lock."""
+
+    def __init__(self, path):
+        super().__init__(f"another daemon holds {path}")
+        self.path = path
+
+
+def daemon_lock(state_dir):
+    """A non-blocking exclusive flock on `<state_dir>/daemon.lock`: the fd, kept open for the
+    daemon's lifetime (the lock goes with it, crash included). DaemonLockHeld when another
+    process holds it."""
+    os.makedirs(state_dir, exist_ok=True)
+    path = os.path.join(state_dir, LOCK_NAME)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise DaemonLockHeld(path) from None
+    return fd
+
+
 POLICY_DIRS = ["/etc/memguard/policy.d"]  # the user's ~/.config/memguard/policy.d is passed by the unit
 TEST_SLICE = "memguard-test.slice"  # a hyphenated slice nests: systemd places it under memguard.slice/
 TEST_SLICE_PATH = "memguard.slice/memguard-test.slice"
@@ -519,6 +546,7 @@ class Daemon:
         self.watch = None
         self.stop = threading.Event()
         self.old_handlers = {}
+        self.lock_fd = None  # daemon.lock, held from start() to close()
         self.wait_s = 2.0  # how long `test` waits for its scope to appear
         # the last tick, for `state()` and requests between ticks
         self.last = None
@@ -686,6 +714,25 @@ class Daemon:
             self.log(f"kill {u.key} class={u.cls.name} pids={pids} reason={reason}", syslog.LOG_WARNING)
         else:
             self.log(f"kill {u.key}: nothing to kill below the leader ({reason})")
+        return pids
+
+    def _kill_unit(self, u):
+        """A user's Quit / `memguard kill <unit>`: the whole unit through `Cgroup.kill_unit`
+        (a frozen tree from its record's start times). The pids covered."""
+        record = self.stages.frozen.get(u.key)
+        starts = record.starts if record is not None and record.cgroup is None else None
+        try:
+            pids = self.cgroup.kill_unit(u, self.last.procs, self.last.protected_pids, starts=starts)
+        except ProtectedUnit:
+            self.log(f"kill {u.key}: protected, refused", syslog.LOG_WARNING)
+            return []
+        except (OSError, ValueError) as e:
+            self.log(f"kill {u.key}: {e}", syslog.LOG_ERR)
+            return []
+        if pids:
+            self.log(f"kill {u.key} class={u.cls.name} pids={pids} reason=requested (whole unit)", syslog.LOG_WARNING)
+        else:
+            self.log(f"kill {u.key}: nothing of it left to kill (requested)")
         return pids
 
     # -- events -------------------------------------------------------------------------
@@ -1028,7 +1075,7 @@ class Daemon:
             u = units.get(key)
             if u is None:
                 return {"ok": False, "error": "unknown unit"}
-            return {"ok": True, "unit": key, "pids": self._kill(u, self.last, "requested")}
+            return {"ok": True, "unit": key, "pids": self._kill_unit(u)}
         if kind == "cancel-countdown":
             cancelled = self.stages.cancel_countdown()
             if cancelled:
@@ -1085,7 +1132,9 @@ class Daemon:
             self.old_handlers[sig] = signal.signal(sig, handler)
 
     def start(self):
-        """Pin memory, re-apply the persisted frozen set, watch the policy, open the socket."""
+        """Take the single-instance lock, pin memory, re-apply the persisted frozen set, watch
+        the policy, open the socket."""
+        self.lock_fd = daemon_lock(self.state_dir)
         if os.geteuid() == 0:
             lock_memory(self.log)
         self.log(
@@ -1144,6 +1193,9 @@ class Daemon:
             signal.signal(sig, handler)
         self.old_handlers = {}
         self.display.pool.shutdown(wait=False)
+        if self.lock_fd is not None:
+            os.close(self.lock_fd)  # releases the flock
+            self.lock_fd = None
         if self.own_log:
             self.log.close()
 
@@ -1175,6 +1227,12 @@ def main(argv=None):
     p.add_argument("--proc-root", default="/proc")
     p.add_argument("--log", default=None, help="log file (default: [daemon] log of the config)")
     p.add_argument("--once", action="store_true", help="one tick, print the state JSON, exit")
+    if not argv and os.geteuid() != 0:
+        # a bare `memguard` from a user shell is a CLI slip, not a daemon start
+        p.print_usage(sys.stderr)
+        print("memguard: the daemon runs as root (memguard.service); as a user: memguard status | frozen | "
+              "resume <unit>|all | kill <unit> | test | swap drain", file=sys.stderr)  # fmt: skip
+        return 2
     args = p.parse_args(argv)
     try:
         cfg = load_config(args.config)
@@ -1199,6 +1257,9 @@ def main(argv=None):
         daemon.run()
         log("stop")
         return 0
+    except DaemonLockHeld as e:
+        print(f"memguard: {e}", file=sys.stderr)
+        return 1
     finally:
         daemon.close()
         log.close()

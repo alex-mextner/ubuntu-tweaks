@@ -137,6 +137,12 @@ EOF
       echo "! policy [oomd] pressure_kill lists $slice: not rendered, its drop-in is shipped by the module" >&2
       continue
     fi
+    if [ "$(tool systemctl show -p LoadState --value "$slice" 2>/dev/null || true)" != loaded ]; then
+      # a slice only a user manager knows (rig's omp.slice lives in ~/.config/systemd/user):
+      # a system drop-in would be dead letter at best; the slice owner carries its own setting
+      echo "! policy [oomd] pressure_kill lists $slice: not a system-manager slice (a user manager's?), no drop-in rendered" >&2
+      continue
+    fi
     printf '# installed by ubuntu-tweaks/memguard -> /etc/systemd/system/%s.d/90-memguard.conf\n' "$slice" >"$render/oomd/$slice.d.conf"
     printf '# [oomd] pressure_kill of the policy: systemd-oomd kills in this slice at its pressure limit.\n' >>"$render/oomd/$slice.d.conf"
     printf '[Slice]\nManagedOOMMemoryPressure=kill\n' >>"$render/oomd/$slice.d.conf"

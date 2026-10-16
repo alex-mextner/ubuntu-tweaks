@@ -303,12 +303,16 @@ class Sampler:
     # -- units ----------------------------------------------------------------------------
     def _matched_cgroups(self):
         """Every cgroup a policy glob names, relative to the root, sorted (parents first).
-        A leading `/` in a glob is the root itself, as it is for the matcher."""
+        A leading `/` in a glob is the root itself, as it is for the matcher. A match whose
+        real path is not inside the root (a symlink leading out) is dropped: the daemon
+        writes cgroup.freeze/cgroup.kill under these paths as root."""
         found = set()
+        root = os.path.realpath(self.cg_root) + "/"
         for pattern in self.policy.cgroup_globs():
             for rel in glob.glob(pattern.lstrip("/"), root_dir=self.cg_root, recursive=True):
                 rel = rel.rstrip("/")
-                if rel and os.path.isdir(os.path.join(self.cg_root, rel)):
+                path = os.path.join(self.cg_root, rel)
+                if rel and os.path.isdir(path) and os.path.realpath(path).startswith(root):
                     found.add(rel)
         return sorted(found)
 
@@ -426,8 +430,11 @@ class Sampler:
         stop = excluded | {pid for pid, _ in roots}
         units = {}
         for pid, cls in roots:
-            tree = [q for q in descendants(pid, children, stop - {pid})
-                    if q not in scoped and (q == pid or not self._in_classified(q, classified))]
+            tree = [
+                q
+                for q in descendants(pid, children, stop - {pid})
+                if q not in scoped and (q == pid or not self._in_classified(q, classified))
+            ]
             pss = tree_pss(tree, self.proc_root, procs)
             swap = sum(procs[q].swap for q in tree)
             units[f"pid-{pid}"] = Unit(

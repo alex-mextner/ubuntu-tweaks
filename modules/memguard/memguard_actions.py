@@ -6,10 +6,12 @@ Freeze, thaw and kill go through `Cgroup`. A cgroup unit is frozen by writing `1
 `cgroup.freeze` and killed through literal pids; a tree unit gets SIGSTOP/SIGCONT per pid.
 R5: no process is ever found by name or pattern — the only pids that reach `os.kill` are the
 unit's own list (read from `cgroup.procs` or the /proc snapshot by the sampler) or the heavy
-child `heavy_children` picked out of that list; `_signal` is the single call site. R4: `kill`
-targets the unit's heaviest non-leader, non-protected child (killing the leader loses the
-whole unit's work); `cgroup.kill` is used only for an orphan scope, one with no leader started
-from outside and no protected pid, where there is nothing to spare.
+child `heavy_children` picked out of that list; `_signal` is the single call site. R4: the
+automatic `critical → kill` policy action (`kill`) targets the unit's heaviest non-leader,
+non-protected child (killing the leader loses the whole unit's work); `cgroup.kill` is used
+only for an orphan scope, one with no leader started from outside and no protected pid,
+where there is nothing to spare. A user's Quit / `memguard kill <unit>` (`kill_unit`) is
+the whole unit, leader included, behind the same membership and identity checks.
 
 `Runner` runs hooks off the sampling thread (mem-sentinel `run_bg`, agent-tools#889: output
 captured bounded to `cap` bytes, a wedged hook is killed at `timeout_s`), as the unit's user
@@ -93,8 +95,18 @@ def _signal(pids, sig):
 
 
 def _write(path, value):
-    with open(path, "w") as f:
-        f.write(value)
+    """Write `value` to a cgroup control file as root, without following a symlink at the
+    last step and only when the opened file is the one `path` names (st_dev/st_ino of an
+    lstat): a policy-steered path cannot be turned into a write anywhere else."""
+    fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        opened, expected = os.fstat(fd), os.lstat(path)
+        if (opened.st_dev, opened.st_ino) != (expected.st_dev, expected.st_ino):
+            raise OSError(f"{path}: not the file it names (replaced while opening)")
+        os.ftruncate(fd, 0)
+        os.write(fd, value.encode())
+    finally:
+        os.close(fd)
 
 
 class Cgroup:
@@ -220,6 +232,34 @@ class Cgroup:
             return []
         _signal([pid], signal.SIGKILL)
         return [pid]
+
+    def kill_unit(self, unit, procs, protected_pids=frozenset(), starts=None):
+        """The user's Quit / `memguard kill <unit>`: SIGKILL the whole unit, leader included,
+        and return the pids it covered. A cgroup unit goes through `cgroup.kill` after the
+        orphan path's checks (the directory is still the sampled cgroup, every sampled pid
+        still a member — else `[]`, nothing of ours is there); one holding a protected pid
+        is never `cgroup.kill`ed: every other still-member pid is signalled by literal pid.
+        A tree is signalled pid by pid against `starts` (its Frozen record's start times:
+        a recycled pid is not ours); without them it is refused, as freeze/thaw are."""
+        if _protected(unit):
+            raise ProtectedUnit(unit.key)
+        if not self._is_cgroup(unit):
+            if not starts:
+                raise ValueError(f"{unit.key}: a tree is killed from its Frozen record (starts), not a Unit")
+            pids = [pid for pid, start in zip(unit.pids, starts) if self.pid_start(pid) == start]
+            _signal(pids, signal.SIGKILL)
+            return pids
+        if not unit.pids or not self._same_cgroup(unit):
+            return []
+        procs = unit_procs(unit, procs, self.proc_root)
+        if not all(p in procs and self._still_member(unit, p, procs[p]) for p in unit.pids):
+            return []
+        if set(unit.pids) & set(protected_pids):
+            pids = [p for p in unit.pids if p not in protected_pids]
+            _signal(pids, signal.SIGKILL)
+            return pids
+        _write(os.path.join(self.cg_root, unit.cgroup, "cgroup.kill"), "1")
+        return list(unit.pids)
 
 
 # ----------------------------------------------------------------------------- hook JSON
@@ -426,10 +466,12 @@ class Runner:
             return user_argv(uid, argv, extra_env)
         return list(argv)
 
-    def run(self, argv, what, stdin, uid, extra_env=None, timeout_s=None):
+    def run(self, argv, what, stdin, uid, extra_env=None, timeout_s=None, cls=None):
         """Synchronous: the result, never an exception (a command that cannot start, a uid
         with no account, or a command that outlives the timeout and is killed is a result
-        with rc -1). `argv` may be a policy `exec` string, split like a shell would."""
+        with rc -1). `argv` may be a policy `exec` string, split like a shell would. `cls`
+        is the policy class the command comes from: a user-tier class (~/.config) runs
+        only as the uid that owns its file, since it can match any user's unit."""
         timeout_s = self.timeout_s if timeout_s is None else timeout_s
         if isinstance(argv, str):
             try:
@@ -442,6 +484,12 @@ class Runner:
             # a policy class may match a root-owned unit (a vanished leader samples as uid 0,
             # too); a user-writable policy's command must never gain root through it
             return RunResult(-1, f"refusing to run {argv[0]!r} as root: not a shipped memguard command")
+        if cls is not None and getattr(cls, "tier", "system") == "user" and uid is not None and uid != cls.owner_uid:
+            # a ~/.config policy can match any user's unit; its command is the owner's alone
+            return RunResult(
+                -1,
+                f"refusing to run {argv[0]!r} as uid {uid}: user policy class {cls.name!r} is owned by uid {cls.owner_uid}",
+            )
         try:
             cmd = self.command(argv, uid, extra_env)
         except KeyError:
@@ -485,21 +533,21 @@ class Runner:
         text = stdout + stderr
         return RunResult(-1, f"{text}\n{note}" if text else note, stdout)
 
-    def run_logged(self, argv, what, stdin, uid, extra_env=None, timeout_s=None):
+    def run_logged(self, argv, what, stdin, uid, extra_env=None, timeout_s=None, cls=None):
         """`run`, with the result written to the log as `<what>: rc=N <output>`."""
-        r = self.run(argv, what, stdin, uid, extra_env, timeout_s)
+        r = self.run(argv, what, stdin, uid, extra_env, timeout_s, cls=cls)
         text = r.out.strip().replace("\n", " | ")
         if len(text) > self.cap:  # stdout and stderr are each bounded; the log line is too
             text = text[: self.cap] + TRUNCATED
         self.log(f"{what}: rc={r.rc} {text}", syslog.LOG_INFO if r.rc == 0 else syslog.LOG_WARNING)
         return r
 
-    def run_bg(self, argv, what, stdin, uid, on_done, extra_env=None, timeout_s=None):
+    def run_bg(self, argv, what, stdin, uid, on_done, extra_env=None, timeout_s=None, cls=None):
         """Off-thread: the sampling loop never waits on a hook. `on_done(RunResult)` runs on
         the worker thread after the result is logged; returns the thread."""
 
         def work():
-            on_done(self.run_logged(argv, what, stdin, uid, extra_env, timeout_s))
+            on_done(self.run_logged(argv, what, stdin, uid, extra_env, timeout_s, cls=cls))
 
         t = threading.Thread(target=work, name=f"memguard-{what}", daemon=True)
         t.start()
@@ -569,7 +617,7 @@ class Notifier:
             argv, stdin, extra_env = ["notify-send", "-u", "normal", "-a", "memguard", title, body], None, desktop_env
         with self.lock:
             self.pending[key] = token
-        return self.runner.run_bg(argv, f"notify {key}", stdin, unit.uid, on_done, extra_env=extra_env)
+        return self.runner.run_bg(argv, f"notify {key}", stdin, unit.uid, on_done, extra_env=extra_env, cls=unit.cls)
 
 
 # ----------------------------------------------------------------------------- display
@@ -766,7 +814,9 @@ def resolve_display(unit, cache, desktop_dirs=None, now=None, cg_root="/sys/fs/c
             # may come from a user's ~/.config policy and runs as the unit's uid
             stdin = json.dumps(unit_json(unit, cg_root)).encode()
             uid = None if trusted_exec(display["exec"]) else unit.uid
-            r = cache.runner.run_logged(display["exec"], f"display {unit.key}", stdin, uid, timeout_s=DISPLAY_TIMEOUT_S)
+            r = cache.runner.run_logged(
+                display["exec"], f"display {unit.key}", stdin, uid, timeout_s=DISPLAY_TIMEOUT_S, cls=unit.cls
+            )
             return _parse_display(r)
 
     else:
