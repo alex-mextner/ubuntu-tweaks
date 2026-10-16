@@ -51,6 +51,19 @@ DISPLAY_PARALLEL = 4  # resolvers running at once across all units
 REAP_TIMEOUT_S = 5.0  # how long a killed hook may take to be reaped before the runner gives up on it
 TRUNCATED = "…[truncated]"
 FALLBACK_ICON = "application-x-executable"
+TRUSTED_EXEC_DIR = "/usr/local/libexec/memguard/"  # the module's own resolvers: run as the daemon
+
+
+def trusted_exec(command):
+    """Whether a policy `exec` is one of the module's shipped commands: an absolute path
+    under TRUSTED_EXEC_DIR with no `..`. Only those run as root."""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return False
+    return bool(argv) and argv[0].startswith(TRUSTED_EXEC_DIR) and ".." not in argv[0].split("/")
+
+
 APP_SCOPE_RES = (re.compile(r"^app-gnome-(.+)-\d+\.scope$"), re.compile(r"^app-flatpak-(.+)-\d+\.scope$"))
 SNAP_SCOPE_RE = re.compile(r"^snap\.([^.]+)\.")
 SYSTEMD_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
@@ -732,12 +745,12 @@ def resolve_display(unit, cache, desktop_dirs=None, now=None, cg_root="/sys/fs/c
     elif resolver == "exec" and display.get("exec"):
 
         def compute():
-            # as the daemon, not the unit's uid: a container's uid has no host account and no
-            # docker socket, and a display command is the policy author's (root-owned) code
+            # the shipped resolvers (under TRUSTED_EXEC_DIR, root-owned) run as the daemon: a
+            # container's uid has neither a host account nor the docker socket; anything else
+            # may come from a user's ~/.config policy and runs as the unit's uid
             stdin = json.dumps(unit_json(unit, cg_root)).encode()
-            r = cache.runner.run_logged(
-                display["exec"], f"display {unit.key}", stdin, None, timeout_s=DISPLAY_TIMEOUT_S
-            )
+            uid = None if trusted_exec(display["exec"]) else unit.uid
+            r = cache.runner.run_logged(display["exec"], f"display {unit.key}", stdin, uid, timeout_s=DISPLAY_TIMEOUT_S)
             return _parse_display(r)
 
     else:

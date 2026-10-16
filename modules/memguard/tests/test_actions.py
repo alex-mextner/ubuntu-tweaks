@@ -1048,10 +1048,23 @@ class DockerNameTest(unittest.TestCase):
         u = unit(key=f"system.slice/docker-{self.CID}.scope", display={"resolver": "exec", "exec": self.SCRIPT})
         u.uid = 100000
         with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([tmp, "/usr/bin", "/bin"])}):
-            act.resolve_display(u, cache, [], now=0.0)
-            cache.join(10)
+            with mock.patch.object(
+                act, "TRUSTED_EXEC_DIR", MODULE + "/"
+            ):  # the repo stands in for /usr/local/libexec/memguard/
+                act.resolve_display(u, cache, [], now=0.0)
+                cache.join(10)
         self.assertEqual(seen, [None])
         self.assertEqual(act.resolve_display(u, cache, [], now=1.0)["name"], "Docker: web")
+        # a command outside the shipped directory (a user's ~/.config policy) never runs as root
+        self.assertTrue(act.trusted_exec("/usr/local/libexec/memguard/docker-name --x"))
+        for cmd in ("/home/u/resolver", "/usr/local/libexec/memguard/../../bin/sh", "docker-name", "", "'unterminated"):
+            self.assertFalse(act.trusted_exec(cmd), cmd)
+        user = unit(key="omp.slice/omp-9.scope", display={"resolver": "exec", "exec": "/home/u/resolver"})
+        user.uid = 1000
+        seen.clear()
+        act.resolve_display(user, cache, [], now=0.0)
+        cache.join(10)
+        self.assertEqual(seen, [1000])
 
 
 class ThreadHygieneTest(unittest.TestCase):
