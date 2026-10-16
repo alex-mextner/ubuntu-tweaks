@@ -108,11 +108,14 @@ class Cgroup:
         return target.cgroup is not None
 
     def _live_pids(self, target):
-        """The target's pids that still are the processes it names: a `Frozen` record carries
-        the start time it saw per pid, a sampled Unit is this tick's truth."""
+        """The pids of a tree target that still are the processes it names: those whose
+        start time equals the one recorded at freeze time. A tree is only ever stopped or
+        resumed from a `Frozen` record (the engine records `starts` for exactly this); a
+        sampled Unit carries none and is refused, since a pid recycled since the sample
+        would get the signal and never match the record on thaw."""
         starts = getattr(target, "starts", None)
         if not starts:
-            return list(target.pids)
+            raise ValueError(f"{target.key}: a tree is frozen and thawed from its Frozen record (starts), not a Unit")
         return [pid for pid, start in zip(target.pids, starts) if self.pid_start(pid) == start]
 
     def _same_cgroup(self, target):
@@ -154,28 +157,41 @@ class Cgroup:
         reparented_ok = unit.cgroup.endswith(".scope")
         return len(known) == len(unit.pids) and all(p.ppid in inside or (reparented_ok and p.ppid == 1) for p in known)
 
+    def _pid_cgroup(self, pid):
+        text = read_file(f"{self.proc_root}/{pid}/cgroup") or ""
+        return next((line.partition("::/")[2].strip() for line in text.splitlines() if "::/" in line), None)
+
     def _still_member(self, unit, pid, seen):
         """Whether `pid` is still the process the sample saw in this unit: the snapshot can
         be a tick old and a pid can be recycled meanwhile. A cgroup unit's pid must still
         sit in the unit's cgroup or a descendant (its `/proc/<pid>/cgroup`, as the sampler
-        enumerates them; whatever runs there belongs to the unit being acted on); a tree's
-        must still carry the sampled parent and comm."""
+        enumerates them; whatever runs there belongs to the unit being acted on). A tree's
+        must still carry the sampled parent and comm, and — for a tree the sampler made out
+        of a cgroup because a protected descendant lives inside it — still sit in the unit's
+        cgroup itself: a pid that moved into a descendant may now be the protected one."""
         if self._is_cgroup(unit):
-            text = read_file(f"{self.proc_root}/{pid}/cgroup") or ""
-            path = next((line.partition("::/")[2].strip() for line in text.splitlines() if "::/" in line), None)
+            path = self._pid_cgroup(pid)
             return path is not None and (path == unit.cgroup or path.startswith(unit.cgroup + "/"))
         now = read_proc(self.proc_root, pid)
-        return now is not None and (now.ppid, now.comm) == (seen.ppid, seen.comm)
+        if now is None or (now.ppid, now.comm) != (seen.ppid, seen.comm):
+            return False
+        return unit.cgroup is None or self._pid_cgroup(pid) == unit.cgroup
 
     def kill(self, unit, procs, protected_pids=frozenset()):
         """SIGKILL the heaviest non-leader, non-protected child and return `[pid]`; `[]` when
         nothing below the leader is worth killing, or when that child is no longer the
         process the sample saw (gone or recycled: nothing of this unit's to kill now). An
-        orphan scope (`_orphan`) has no leader to spare: `cgroup.kill`, every pid returned."""
+        orphan scope (`_orphan`) has no leader to spare: `cgroup.kill`, every pid returned —
+        but only while every sampled pid is still a member (a scope recreated at the same
+        path since the sample is somebody else's) and something in it is worth killing."""
         if _protected(unit):
             raise ProtectedUnit(unit.key)
         procs = unit_procs(unit, procs, self.proc_root)
         if self._orphan(unit, procs, protected_pids):
+            if max(procs[p].anon for p in unit.pids) < self.kill_min:
+                return []
+            if not all(self._still_member(unit, p, procs[p]) for p in unit.pids):
+                return []
             _write(os.path.join(self.cg_root, unit.cgroup, "cgroup.kill"), "1")
             return list(unit.pids)
         rows = heavy_children(unit, procs, protected_pids, n=1)
@@ -376,7 +392,10 @@ def _read_bounded(streams, cap, deadline):
 
 class Runner:
     """Runs hooks and commands. `root` says whether commands for a uid are wrapped with
-    `runuser` (the daemon runs as root; tests and a dev run do not)."""
+    `runuser` (the daemon runs as root; tests and a dev run do not). A notify hook runs as
+    the unit's uid (`uid`); a display resolver runs as the daemon (`uid=None`): it is the
+    policy's own command, and a container's uid has neither a host account nor the docker
+    socket."""
 
     def __init__(self, log, timeout_s=40, cap=4096, root=None):
         self.log = log
@@ -448,6 +467,8 @@ class Runner:
         """`run`, with the result written to the log as `<what>: rc=N <output>`."""
         r = self.run(argv, what, stdin, uid, extra_env, timeout_s)
         text = r.out.strip().replace("\n", " | ")
+        if len(text) > self.cap:  # stdout and stderr are each bounded; the log line is too
+            text = text[: self.cap] + TRUNCATED
         self.log(f"{what}: rc={r.rc} {text}", syslog.LOG_INFO if r.rc == 0 else syslog.LOG_WARNING)
         return r
 
@@ -667,23 +688,26 @@ class DisplayCache:
             with self.lock:
                 if self.inflight.get(key) is not token:
                     return  # pruned or superseded while queued
+            value = None
             try:
-                value = compute()
-            except Exception as e:  # a resolver must never take the daemon down
-                self.runner.log(f"display {key}: {e.__class__.__name__}: {e}", syslog.LOG_WARNING)
-                value = None
-            with self.lock:
-                if self.inflight.get(key) is not token:
-                    return  # the unit left (or a new one took its key) while we ran: not ours to publish
-                if value is None:
-                    cached = self.entries.get(key)
-                    self.runner.log(
-                        f"display {key}: no usable name; keeping {'the cached name' if cached else 'the scope name'}"
-                    )
-                    value = cached[1] if cached else _display_cgroup_name(unit)
-                self.entries[key] = (stamp, value)
-                del self.inflight[key]
-                del self.futures[key]
+                try:
+                    value = compute()
+                except Exception as e:  # a resolver must never take the daemon down
+                    self.runner.log(f"display {key}: {e.__class__.__name__}: {e}", syslog.LOG_WARNING)
+                with self.lock:
+                    if self.inflight.get(key) is not token:
+                        return  # the unit left (or a new one took its key) while we ran: not ours to publish
+                    if value is None:
+                        cached = self.entries.get(key)
+                        kept = "the cached name" if cached else "the scope name"
+                        self.runner.log(f"display {key}: no usable name; keeping {kept}", syslog.LOG_WARNING)
+                        value = cached[1] if cached else _display_cgroup_name(unit)
+                    self.entries[key] = (stamp, value)
+            finally:
+                with self.lock:
+                    if self.inflight.get(key) is token:  # whatever happened, this job is over
+                        del self.inflight[key]
+                        self.futures.pop(key, None)
 
         with self.lock:
             if key in self.inflight:
@@ -708,9 +732,11 @@ def resolve_display(unit, cache, desktop_dirs=None, now=None, cg_root="/sys/fs/c
     elif resolver == "exec" and display.get("exec"):
 
         def compute():
+            # as the daemon, not the unit's uid: a container's uid has no host account and no
+            # docker socket, and a display command is the policy author's (root-owned) code
             stdin = json.dumps(unit_json(unit, cg_root)).encode()
             r = cache.runner.run_logged(
-                display["exec"], f"display {unit.key}", stdin, unit.uid, timeout_s=DISPLAY_TIMEOUT_S
+                display["exec"], f"display {unit.key}", stdin, None, timeout_s=DISPLAY_TIMEOUT_S
             )
             return _parse_display(r)
 

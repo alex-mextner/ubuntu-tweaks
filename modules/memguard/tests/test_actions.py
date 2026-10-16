@@ -10,6 +10,7 @@ import ast
 import json
 import os
 import pwd
+import shutil
 import signal
 import stat
 import subprocess
@@ -343,14 +344,78 @@ class CgroupTest(unittest.TestCase):
         self.assertEqual(killpg_sites, [("run", "proc.pid")])
 
     def test_tree_freeze_sends_sigstop_to_every_pid(self):
-        tree = unit(key="pid-100", kind="tree", pids=(100, 201))
+        """A tree is stopped and resumed from its Frozen record: pids plus the start times
+        the engine recorded, so a pid recycled since the sample is never signalled."""
+        starts = [10, 20]
+        cg = act.Cgroup(self.cg_root, proc_root=self.box.proc, pid_start={100: 10, 201: 20}.get)
+        record = SimpleNamespace(key="pid-100", cgroup=None, pids=[100, 201], starts=starts)
         with mock.patch("os.kill") as kill:
-            self.cg.freeze(tree)
+            self.assertTrue(cg.freeze(record))
         self.assertEqual(kill.call_args_list, [mock.call(100, signal.SIGSTOP), mock.call(201, signal.SIGSTOP)])
         with mock.patch("os.kill", side_effect=[ProcessLookupError, None]) as kill:
-            self.cg.thaw(tree)  # a pid that exited meanwhile is skipped, the rest still thaws
+            cg.thaw(record)  # a pid that exited meanwhile is skipped, the rest still thaws
         self.assertEqual(kill.call_args_list, [mock.call(100, signal.SIGCONT), mock.call(201, signal.SIGCONT)])
         self.assertEqual(self.read("cgroup.freeze"), "0\n")  # a tree never touches cgroup files
+        # fix round 1 #2: a start time that no longer matches (pid recycled) is skipped
+        recycled = SimpleNamespace(key="pid-100", cgroup=None, pids=[100, 201], starts=[starts[0], starts[1] + 1])
+        with mock.patch("os.kill") as kill:
+            self.assertTrue(cg.freeze(recycled))
+        self.assertEqual(kill.call_args_list, [mock.call(100, signal.SIGSTOP)])
+        # a sampled tree Unit carries no starts and is refused: nothing is signalled
+        with mock.patch("os.kill") as kill:
+            with self.assertRaises(ValueError):
+                cg.freeze(unit(key="pid-100", kind="tree", pids=(100, 201)))
+        kill.assert_not_called()
+
+    def test_orphan_cgroup_kill_requires_every_pid_still_a_member(self):
+        """Fix round 1 #1: a scope recreated at the same path between the sample and the kill
+        belongs to someone else; cgroup.kill is written only while every sampled pid still
+        sits in the scope."""
+        procs = {
+            100: Proc(ppid=1, comm="omp", anon=1 * GB, cache=0, swap=0, uid=1000),
+            201: Proc(ppid=100, comm="bun", anon=6 * GB, cache=0, swap=0, uid=1000),
+            202: Proc(ppid=1, comm="node", anon=1 * GB, cache=0, swap=0, uid=1000),
+        }
+        shutil.rmtree(self.scope)
+        os.makedirs(self.scope)
+        for name in ("cgroup.kill", "cgroup.freeze"):
+            with open(os.path.join(self.scope, name), "w"):
+                pass
+        self.box.add_proc(900, 1, "newcomer", anon=1 * GB)
+        self.box.write_procs(self.scope, [900])  # the replacement scope; 100/201/202 moved elsewhere
+        for pid in (100, 201, 202):
+            with open(os.path.join(self.box.proc, str(pid), "cgroup"), "w") as f:
+                f.write("0::/user.slice/elsewhere.scope\n")
+        with mock.patch("os.kill") as kill:
+            got = self.cg.kill(unit(), procs)
+        kill.assert_not_called()
+        self.assertEqual((self.read("cgroup.kill"), got), ("", []))
+        # fix round 1 #5: an orphan scope whose processes are all below kill_min_gb is left alone
+        self.box.write_procs(self.scope, [100, 201, 202])
+        small = {
+            p: Proc(ppid=1 if p != 201 else 100, comm="x", anon=100 * 1024**2, cache=0, swap=0, uid=1000)
+            for p in (100, 201, 202)
+        }
+        with mock.patch("os.kill") as kill:
+            got = self.cg.kill(unit(), small)
+        kill.assert_not_called()
+        self.assertEqual((self.read("cgroup.kill"), got), ("", []))
+
+    def test_tree_with_cgroup_never_kills_a_pid_moved_into_a_protected_descendant(self):
+        """Fix round 1 #3: a cgroup sampled as a tree (a protected descendant lives inside)
+        may only kill a pid that still sits in the unit's cgroup itself."""
+        tree = unit(key=SCOPE, kind="tree")
+        tree.cgroup = SCOPE
+        with open(os.path.join(self.box.proc, "201", "cgroup"), "w") as f:
+            f.write(f"0::/{SCOPE}/protected-child\n")
+        with mock.patch("os.kill") as kill:
+            got = self.cg.kill(tree, procs_with_children())
+        kill.assert_not_called()
+        self.assertEqual(got, [])
+        self.box.write_procs(self.scope, [100, 201, 202])  # back in the cgroup itself: killable
+        with mock.patch("os.kill") as kill:
+            got = self.cg.kill(tree, procs_with_children())
+        self.assertEqual((kill.call_args_list, got), ([mock.call(201, signal.SIGKILL)], [201]))
 
     def test_protected_unit_raises(self):
         with mock.patch("os.kill") as kill:
@@ -473,6 +538,16 @@ class RunnerTest(unittest.TestCase):
         both = self.runner.run(["sh", "-c", "head -c 9000 /dev/zero | tr '\\0' e >&2; echo out"], "both", None, None)
         self.assertEqual(both.stdout, "out\n")
         self.assertTrue(both.out.startswith("out\n" + "e" * 4096 + "…[truncated]"))
+        # fix round 1 #7: the log line is bounded to cap too, not stdout + stderr (~8 KB)
+        self.runner.run_logged(
+            ["sh", "-c", "head -c 9000 /dev/zero | tr '\\0' o; head -c 9000 /dev/zero | tr '\\0' e >&2"],
+            "flood",
+            None,
+            None,
+        )
+        line = next(m for m in self.log if m.startswith("flood: rc=0 "))
+        self.assertLessEqual(len(line), len("flood: rc=0 ") + 4096 + len("…[truncated]"))
+        self.assertTrue(line.endswith("…[truncated]"))
 
     def test_hung_hook_never_blocks_a_tick(self):
         """parity 316: a wedged hook returns to the caller at once and is killed at the timeout."""
@@ -758,6 +833,25 @@ class DisplayTest(unittest.TestCase):
         )
         self.assertEqual(self.settled(u, 1.0), {"name": "N", "detail": "D", "icon": "I"})
 
+    def test_resolver_exception_frees_the_key_for_the_next_refresh(self):
+        """Fix round 1 #6: a job that blows up (or is superseded) must not leave its token in
+        `inflight`, or the unit is never refreshed again."""
+        runs = []
+
+        def boom():
+            runs.append(1)
+            raise RuntimeError("resolver crashed")
+
+        u = unit()
+        self.cache.refresh(u, boom, 0.0)
+        self.cache.join(10)
+        self.assertEqual((self.cache.inflight, self.cache.futures), ({}, {}))
+        self.assertEqual(self.cache.get(u.key, 1.0)[0]["name"], "app-gnome-org.gnome.Nautilus-4242")
+        self.cache.refresh(u, boom, 100.0)
+        self.cache.join(10)
+        self.assertEqual(len(runs), 2)
+        self.assertTrue(any("RuntimeError" in m for m in self.log), self.log)
+
     def test_drop_gone_bounds_the_caches(self):
         self.cache.put("a", {}, 0.0)
         self.cache.put("b", {}, 0.0)
@@ -935,6 +1029,29 @@ class DockerNameTest(unittest.TestCase):
             act.resolve_display(u, cache, [], now=1.0),
             {"name": f"Docker: {self.CID[:12]}", "detail": f"container {self.CID[:12]}", "icon": "docker"},
         )
+
+    def test_resolver_runs_as_the_daemon_so_a_container_uid_still_resolves(self):
+        """Fix round 1 #4: a container's uid has no host account; the shipped resolver runs
+        as the daemon (uid None), so the fake docker still answers."""
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        fake = os.path.join(tmp, "docker")
+        with open(fake, "w") as f:
+            f.write('#!/bin/sh\necho "/web nginx:1.27"\n')
+        os.chmod(fake, 0o755)
+        runner = act.Runner(Collect(), root=True)  # root: a uid would be wrapped in runuser
+        seen = []
+        original = runner.run_logged
+        runner.run_logged = lambda argv, what, stdin, uid, *a, **kw: (
+            seen.append(uid) or original(argv, what, stdin, uid, *a, **kw)
+        )
+        cache = act.DisplayCache(runner)
+        u = unit(key=f"system.slice/docker-{self.CID}.scope", display={"resolver": "exec", "exec": self.SCRIPT})
+        u.uid = 100000
+        with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([tmp, "/usr/bin", "/bin"])}):
+            act.resolve_display(u, cache, [], now=0.0)
+            cache.join(10)
+        self.assertEqual(seen, [None])
+        self.assertEqual(act.resolve_display(u, cache, [], now=1.0)["name"], "Docker: web")
 
 
 class ThreadHygieneTest(unittest.TestCase):
