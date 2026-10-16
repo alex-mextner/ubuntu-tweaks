@@ -255,14 +255,17 @@ class _Client:
         deadline = time.monotonic() + self.send_timeout if deadline is None else deadline
         with self.lock:
             while data:
-                _, ready, _ = select.select([], [self.conn], [], max(deadline - time.monotonic(), 0.0))
+                try:
+                    _, ready, _ = select.select([], [self.conn], [], max(deadline - time.monotonic(), 0.0))
+                except (OSError, ValueError):  # ValueError: the serving thread closed the socket meanwhile
+                    return False
                 if not ready:
                     return False
                 try:
                     n = self.conn.send(data, socket.MSG_DONTWAIT)
                 except BlockingIOError:
                     continue  # the buffer filled between select and send: wait again, same deadline
-                except OSError:
+                except (OSError, ValueError):
                     return False
                 data = data[n:]
         return True
@@ -316,7 +319,11 @@ class Server:
             pass
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.bind(self.path)
+        old = os.umask(0o117)  # the node is 0660 from its first instant: no world-readable window
+        try:
+            self.sock.bind(self.path)
+        finally:
+            os.umask(old)
         os.chmod(self.path, 0o660)
         if self.group:
             try:
@@ -407,8 +414,14 @@ class Server:
 
     def close(self):
         if self.sock is not None:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)  # wakes the accept thread so it exits
+            except OSError:
+                pass
             self.sock.close()
             self.sock = None
+            if self.thread is not None:
+                self.thread.join(2)
         with self.lock:
             clients = list(self.subscribers)
             self.subscribers.clear()
@@ -675,6 +688,11 @@ class Daemon:
                 if not self._thaw(e, save=False):
                     failed = True
                 thawed = True
+                if e.reason == "exited":
+                    # whatever reappears under this key is a new unit: no inherited hook result
+                    # (no-channel -> freeze) and no inherited cooldown
+                    self.notifier.forget(e.key)
+                    self.cooldown.forget(e.key)
             elif e.kind == "critical":
                 self.log(f"critical: {e.reason}", syslog.LOG_CRIT)
                 critical.append(e)
@@ -828,8 +846,14 @@ class Daemon:
 
     # -- state ---------------------------------------------------------------------------
     def broadcast(self, event):
-        if self.server is not None:
+        """Nothing on the server path may abort the act/commit sequence: a failure to reach
+        a client is logged and the tick goes on."""
+        if self.server is None:
+            return
+        try:
             self.server.broadcast(event)
+        except Exception as e:  # a client-side race must never leave Stages persisted-but-unacted
+            self.log(f"broadcast {event.get('event')}: {e.__class__.__name__}: {e}", syslog.LOG_WARNING)
 
     def _broadcast_state(self):
         """The full snapshot is built only when someone listens: it is O(units) per tick
@@ -1006,7 +1030,7 @@ class Daemon:
             if time.monotonic() > deadline:
                 return {"ok": False, "error": f"test scope {rel} did not appear (is systemd-run available?)"}
             time.sleep(0.05)
-        now = time.monotonic() if self.now is None else self.now
+        now = time.monotonic()  # the tick thread's clock: the record's `since` is fresh, not the last tick's
         sample = self.sampler.sample(now)
         self.last, self.now = sample, now
         self.names.update(

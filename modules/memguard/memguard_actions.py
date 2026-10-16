@@ -541,6 +541,13 @@ class Notifier:
             _drop_gone(self.results, live_keys)
             _drop_gone(self.pending, live_keys)
 
+    def forget(self, key):
+        """The unit under `key` exited: a hook still running for it publishes nothing, and a
+        new unit at the same key never sees its channel result."""
+        with self.lock:
+            self.results.pop(key, None)
+            self.pending.pop(key, None)
+
     def notify(self, unit, payload, action, desktop_env, name=None):
         key = unit.key
         token = object()

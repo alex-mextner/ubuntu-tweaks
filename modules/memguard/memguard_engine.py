@@ -196,6 +196,13 @@ class Cooldown:
             del self.flagged[key]
             self.count.pop(key, None)
 
+    def forget(self, key):
+        """The unit under `key` is gone (its scope exited): whatever takes the key next is a
+        new unit and starts at #1 with no held repeat."""
+        self.last.pop(key, None)
+        self.flagged.pop(key, None)
+        self.count.pop(key, None)
+
 
 # ----------------------------------------------------------------------------- stages
 FROZEN_SCHEMA = 1

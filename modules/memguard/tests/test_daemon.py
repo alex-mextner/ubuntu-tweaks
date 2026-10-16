@@ -622,7 +622,7 @@ class TickTest(DaemonBase):
             d.tick(now=1030.0)
         kill.assert_called_once_with(301, signal.SIGKILL)
         self.assertTrue(any(line.startswith("kill ") and c in line and "301" in line for line in self.log))
-        self.assertIn("(b)", d.state()["units"][1]["reasons"][0] if d.state()["units"][1]["key"] == c else "(b)")
+        self.assertTrue(next(u for u in d.state()["units"] if u["key"] == c)["reasons"][0].startswith("(b)"))
 
     def test_heartbeat_status_line(self):
         self.app()
@@ -669,6 +669,61 @@ class TickTest(DaemonBase):
         # a reload keeps the synthetic class
         d.reload()
         self.assertIn("test", [c.name for c in d.policy.classes])
+
+    def test_test_request_record_is_fresh(self):
+        """`test` is served between ticks: its record's age is 0 at the reply, not the age of
+        the last tick."""
+        self.app()
+        d = self.daemon()
+
+        def on_run(argv):
+            if argv[0] == "systemd-run":
+                scope = self.box.scope(f"memguard.slice/memguard-test.slice/{argv[argv.index('--unit') + 1]}.scope")
+                self.box.add_proc(900, 1, "python3", anon=64 * MB, uid=0)
+                self.box.write_procs(scope, [900])
+
+        self.runner.on_run = on_run
+        d.tick(now=time.monotonic() - 500.0)
+        reply = d.handle({"req": "test"})
+        unit = next(u for u in d.state()["units"] if u["key"] == reply["unit"])
+        self.assertLess(unit["frozen_age"], 1.0)
+
+    def test_two_notify_actions_both_run(self):
+        """One cooldown decision per unit and round: a class with two notify hooks runs both."""
+        two = """
+[[class]]
+name = "two"
+match = { cgroup = "apps/*.scope" }
+actions = [
+  { stage = "warn", do = "notify", exec = "hook-a" },
+  { stage = "warn", do = "notify", exec = "hook-b" },
+]
+"""
+        self.app(gb=9, rel="apps/one.scope")
+        self.box.set_mem(avail=0.15 * TOTAL, swap_free_pct=50.0)
+        d = self.daemon(two, shipped=False)
+        with mock.patch.object(d.cooldown, "nth", wraps=d.cooldown.nth) as nth:
+            d.tick(now=1000.0)
+        self.assertEqual(nth.call_count, 1)
+        self.assertEqual([a[-1] for a in self.runner.argvs()], ["hook-a", "hook-b"])
+        d.tick(now=1002.0)  # held by the cooldown: neither runs again
+        self.assertEqual(len(self.runner.calls), 2)
+
+    def test_replacement_scope_inherits_no_channel_result_or_cooldown(self):
+        """A scope recreated at the same path is a new unit: the old one's failed hook (no
+        channel) must not freeze it, and its cooldown starts at #1."""
+        key, scope = self.app(gb=17, rel="apps/one.scope")
+        self.box.set_mem(avail=0.20 * TOTAL, swap_free_pct=50.0)
+        d = self.daemon(HOOKED, shipped=False, rc=1)
+        d.tick(now=1000.0)
+        self.assertEqual(self.cgroup.calls, [("freeze", key)])
+        shutil.rmtree(scope)
+        self.app(gb=17, leader=310, rel="apps/one.scope")  # same path, new inode, new leader
+        self.runner.rc = 0
+        d.tick(now=1002.0)  # prune: exited -> thaw; forget; the newcomer is notified afresh (#1)
+        self.assertEqual(self.cgroup.calls[1], ("thaw", key))
+        self.assertEqual(json.loads(self.runner.calls[-1][1])["nth"], 1)
+        self.assertEqual([c for c in self.cgroup.calls if c[0] == "freeze"], [("freeze", key)])
 
     def test_test_request_before_the_first_tick(self):
         d = self.daemon()
@@ -933,6 +988,7 @@ class RunTest(DaemonBase):
         persisted frozen set is neither re-applied nor overwritten; it is reported as is."""
         a, a_scope = self.app(gb=12, rel=APP + "app-gnome-a-1.scope")
         b, b_scope = self.app(gb=5, leader=400, rel=APP + "app-gnome-b-2.scope")
+        self.app(gb=1, leader=500, rel="system.slice/docker-" + "ab" * 32 + ".scope")  # an exec resolver class
         self.box.set_mem(avail=1 * GB, swap_free_pct=50.0)
         os.makedirs(self.state_dir)
         record = {
@@ -956,11 +1012,13 @@ class RunTest(DaemonBase):
             mock.patch.object(memguard.syslog, "syslog"),
             mock.patch.object(act.Cgroup, "freeze", side_effect=AssertionError("--once must not freeze")),
             mock.patch.object(act.Runner, "run_bg", side_effect=AssertionError("--once must not run hooks")),
+            mock.patch.object(act.Runner, "run_logged", side_effect=AssertionError("--once must not resolve")),
+            mock.patch.object(act.Runner, "run", side_effect=AssertionError("--once must not resolve")),
         ):
             self.assertEqual(memguard.main(argv), 0)
         state = json.loads(out.getvalue())
         self.assertEqual(state["stage"], "critical")
-        self.assertEqual({u["key"]: u["frozen"] for u in state["units"]}, {a: False, b: True})
+        self.assertEqual({u["key"]: u["frozen"] for u in state["units"] if u["key"] in (a, b)}, {a: False, b: True})
         self.assertEqual(open(frozen_json).read(), before)
         with open(os.path.join(a_scope, "cgroup.freeze")) as f:
             self.assertEqual(f.read().strip(), "0")
@@ -1159,6 +1217,40 @@ class ServerTest(unittest.TestCase):
         s2, f2 = self.client()  # a slot freed: served again
         s2.sendall(b'{"req":"status"}\n')
         self.assertTrue(json.loads(f2.readline())["ok"])
+
+    def test_close_stops_the_accept_thread(self):
+        self.server.close()
+        self.server.thread.join(2)
+        self.assertFalse(self.server.thread.is_alive())
+
+    def test_socket_node_is_0660_from_its_first_instant(self):
+        """The node is bound under umask 0117: no window where it is world-connectable."""
+        path = os.path.join(self.tmp.name, "sock2")
+        modes = []
+        real_bind = socket.socket.bind
+
+        def bind(sock, addr):
+            real_bind(sock, addr)
+            modes.append(os.stat(addr).st_mode & 0o777)
+
+        with mock.patch.object(socket.socket, "bind", bind):
+            srv = memguard.Server(path, group="memguard", handler=lambda req, alive: {"ok": True})
+            srv.start()
+        self.addCleanup(srv.close)
+        self.assertEqual([oct(m) for m in modes], [oct(0o660)])
+
+    def test_subscriber_closed_between_snapshot_and_send_is_dropped_quietly(self):
+        s, f = self.client()
+        s.sendall(b'{"req":"subscribe"}\n')
+        self.assertEqual(json.loads(f.readline()), {"ok": True})
+        for _ in range(100):
+            if self.server.subscribers:
+                break
+            time.sleep(0.01)
+        (client,) = list(self.server.subscribers)
+        client.conn.close()  # what the serving thread does on EOF, raced against the broadcast
+        self.server.broadcast({"event": "state"})  # no exception
+        self.assertEqual(self.server.subscribers, set())
 
 
 class SdNotifyTest(unittest.TestCase):
