@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""memguard display resolver for docker scopes (policy.d `display = { resolver = "exec" }`).
+
+Reads the unit JSON on stdin, takes the container id from the scope name
+(`docker-<64 hex>.scope`) and asks `docker inspect` for its name and image; without docker
+on PATH, or when inspect fails or is slow, the short id names the container. Prints
+`{"name": "Docker: <name>", "detail": "container <id12> <image>", "icon": "docker"}` and
+exits 0; exits 1 only when stdin is not the unit JSON. The daemon kills a display command
+at 2 s (memguard_actions.DISPLAY_TIMEOUT_S), so inspect gets less than that and the
+fallback still gets printed. Stdlib only, no daemon state.
+"""
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+
+SCOPE_RE = re.compile(r"docker-([0-9a-f]{64})\.scope$")
+INSPECT_TIMEOUT_S = 1.0  # well inside memguard_actions.DISPLAY_TIMEOUT_S (2 s), fork and startup included
+
+
+def inspect(cid):
+    """(name, image) from docker, or None when docker is absent, slow or does not know the id.
+    A slow inspect is killed with its whole session, so a helper it spawned cannot hold the
+    pipe open past the timeout."""
+    if not shutil.which("docker"):
+        return None
+    try:
+        p = subprocess.Popen(
+            ["docker", "inspect", "--format", "{{.Name}} {{.Config.Image}}", cid],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True,
+        )  # fmt: skip
+    except OSError:
+        return None
+    try:
+        out, _ = p.communicate(timeout=INSPECT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)  # the session this script started
+        except ProcessLookupError:  # it exited right after the deadline: nothing left to kill
+            pass
+        p.communicate()
+        return None
+    if p.returncode != 0:
+        return None
+    name, _, image = out.strip().partition(" ")
+    return name.lstrip("/"), image
+
+
+def main():
+    try:
+        unit = json.load(sys.stdin)["unit"]
+    except (ValueError, KeyError, TypeError):
+        print("docker-name: expected the memguard unit JSON on stdin", file=sys.stderr)
+        return 1
+    scope = unit.rsplit("/", 1)[-1]
+    m = SCOPE_RE.search(scope)
+    if not m:
+        name = scope[: -len(".scope")] if scope.endswith(".scope") else scope
+        print(json.dumps({"name": name, "detail": "", "icon": "docker"}))
+        return 0
+    cid = m.group(1)
+    short = cid[:12]
+    found = inspect(cid)
+    if found:
+        name, image = found
+        out = {"name": f"Docker: {name}", "detail": f"container {short} {image}".rstrip(), "icon": "docker"}
+    else:
+        out = {"name": f"Docker: {short}", "detail": f"container {short}", "icon": "docker"}
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
