@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# installed by ubuntu-tweaks/memguard -> /usr/local/lib/memguard/memguard_sample.py
 """memguard sampling: what the daemon measures each tick, from /proc and the cgroup tree only.
 
 `Sampler.sample(now)` returns the machine line (MemAvailable, swap, PSI, fall rate, swap

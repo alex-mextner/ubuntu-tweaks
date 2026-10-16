@@ -568,6 +568,10 @@ class TickTest(DaemonBase):
         d.drain_trigger = None
         self.assertFalse(d.swap_drain_trigger(sample))
         self.assertEqual(self.runner.calls, [])
+        with open(os.path.join(self.box.proc, "swaps"), "w") as f:
+            f.write("Filename\tType\tSize\tUsed\tPriority\n/swap.img file 16777212 8000000 -1\n")
+        with open(os.path.join(self.box.proc, "pressure", "memory"), "w") as f:
+            f.write("some avg10=0.00 avg60=25.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n")
         d.drain_trigger = FakeTrigger("swap 60 % used, headroom ok")
         self.assertTrue(d.swap_drain_trigger(sample, now=1000.0, wall=5000.0))
         self.assertEqual(self.runner.argvs(), [["systemctl", "start", "--no-block", "swap-drain.service"]])
@@ -575,7 +579,10 @@ class TickTest(DaemonBase):
         self.assertEqual((now, wall, draining, fall), (1000.0, 5000.0, False, 0.0))
         self.assertIsInstance(snap, memguard_swap.Snapshot)
         self.assertEqual((snap.mem_total_kb, snap.avail_kb), (TOTAL // 1024, int(21.6 * GB) // 1024))
-        self.assertEqual(snap.psi_val("full", "avg10"), 0.0)
+        # the whole PSI file, not the sampler's full avg10 alone: the drain's psi gate reads some avg60
+        self.assertEqual((snap.psi_val("full", "avg10"), snap.psi_val("some", "avg60")), (0.0, 25.0))
+        # the devices of /proc/swaps: without them the trigger's headroom check has nothing to drain
+        self.assertEqual([(dev.name, dev.used_kb) for dev in snap.devices], [("/swap.img", 8000000)])
         self.assertEqual(state, {})
         self.assertTrue(any("swap-drain trigger: swap 60 % used" in line for line in self.log))
         d.drain_trigger = FakeTrigger(None)

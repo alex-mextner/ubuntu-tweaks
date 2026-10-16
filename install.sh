@@ -2,9 +2,24 @@
 # Installs every tweak from this repo. Idempotent: safe to re-run.
 # Repo extensions (incl. the dock submodule) are symlinked, so edits in the
 # repo apply after re-login.
+#
+#   install.sh                       GNOME extensions and dconf settings (as the user)
+#   install.sh --system <module> …   a system module: sudo modules/<module>/install.sh …
+#                                    (e.g. --system memguard --dry-run; spec § Module layout)
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ "${1:-}" == --system ]]; then
+    module=${2:-}
+    if [[ -z "$module" || ! -x "$repo/modules/$module/install.sh" ]]; then
+        echo "usage: install.sh --system <module> [args]; no such module: '$module'" >&2
+        exit 2
+    fi
+    shift 2
+    exec sudo "$repo/modules/$module/install.sh" "$@"
+fi
+
 ext_dir="$HOME/.local/share/gnome-shell/extensions"
 mkdir -p "$ext_dir"
 

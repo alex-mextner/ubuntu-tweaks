@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# installed by ubuntu-tweaks/memguard -> /usr/local/libexec/memguard/docker-name
 """memguard display resolver for docker scopes (policy.d `display = { resolver = "exec" }`).
 
 Reads the unit JSON on stdin, takes the container id from the scope name

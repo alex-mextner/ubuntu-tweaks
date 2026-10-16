@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# installed by ubuntu-tweaks/memguard -> /usr/local/lib/memguard/memguard_actions.py
 """memguard actions: what the daemon does once the engine has decided.
 
 Freeze, thaw and kill go through `Cgroup`. A cgroup unit is frozen by writing `1` to its

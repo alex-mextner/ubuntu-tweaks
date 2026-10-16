@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# installed by ubuntu-tweaks/memguard -> /usr/local/lib/memguard/memguard_proto.py
 """memguard socket protocol: the client half the CLI and the dialog share.
 
 The daemon listens on `SOCK` (0660, group memguard). Lines are JSON objects (NDJSON).

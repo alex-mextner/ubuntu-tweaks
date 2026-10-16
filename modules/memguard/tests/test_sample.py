@@ -20,7 +20,7 @@ from memguard_policy import load_policy  # noqa: E402
 from memguard_sample import Sampler, cgroup_footprint, proc_snapshot  # noqa: E402
 
 APP = "user.slice/user-1000.slice/user@1000.service/app.slice/"
-LIMITED = "docker-limited.slice"
+LIMITED = "docker.slice/docker-limited.slice"  # a dashed slice nests under its parent slice
 
 OMP = """
 [[class]]
@@ -147,7 +147,7 @@ class Sampling(unittest.TestCase):
         self.box.add_proc(401, 400, "python3", anon=2 * GB, uid=0)
         self.box.write_procs(parent, [400])
         self.box.write_procs(child, [401])
-        pol = '[[class]]\nname = "docker-slice"\nmatch = { cgroup = "docker-limited.slice" }\n'
+        pol = f'[[class]]\nname = "docker-slice"\nmatch = {{ cgroup = "{LIMITED}" }}\n'
         s = self.sampler(pol).sample(1000.0)
         self.assertEqual(list(s.units), [LIMITED + "/docker-abc.scope"])
         self.assertEqual(s.units[LIMITED + "/docker-abc.scope"].cls.name, "docker-limited")

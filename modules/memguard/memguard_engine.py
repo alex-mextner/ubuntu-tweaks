@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# installed by ubuntu-tweaks/memguard -> /usr/local/lib/memguard/memguard_engine.py
 """memguard engine: the decisions a tick makes from a Sample, with no side effects.
 
 Part 1 (heuristics, cooldowns) and part 2 (`Stages`, the critical/recovered machine and the

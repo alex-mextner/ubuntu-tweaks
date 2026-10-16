@@ -344,7 +344,7 @@ class Shipped(unittest.TestCase):
             "docker",
         )
         self.assertEqual(
-            classify(pol, UnitFacts(cgroup="docker-limited.slice/docker-abc.scope", comms=[], cmdlines=[], uid=0)).name,
+            classify(pol, UnitFacts(cgroup="docker.slice/docker-limited.slice/docker-abc.scope", comms=[], cmdlines=[], uid=0)).name,
             "docker-limited",
         )
         self.assertEqual(self.scope("app-gnome-firefox-123.scope").name, "desktop-app")

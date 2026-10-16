@@ -392,8 +392,10 @@ files. Installed by `modules/hang-capture/install.sh` (root, idempotent):
   - `heavy-lock`: a shared non-blocking `flock` on every `heavy_locks` path (default
     `/tmp/3d-cli-heavy.lock`, the lock agents queue heavy runs with) succeeds. The drain
     holds it until it ends, so a queued `flock /tmp/3d-cli-heavy.lock <cmd>` waits for the
-    drain instead of starting in the middle of it. Lock files are never created (with
-    `fs.protected_regular=2` a root-owned file in `/tmp` would lock the user out) and never
+    drain instead of starting in the middle of it. A lock file missing after a boot is
+    created first, as `user` and never as root (with `fs.protected_regular=2` a root-owned
+    file in `/tmp` would lock the user out), so the drain can hold it; a lock that cannot be
+    created or opened (a symlink, not a regular file) skips the drain. Locks are never
     opened through a symlink. The unit has no `PrivateTmp=`.
   - One exclusive lock `/run/memguard/swap-drain.lock` covers every caller (in the root-owned
     state dir, not sticky `/run/lock`, where any user could pre-create it); a second request

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# installed by ubuntu-tweaks/memguard -> /usr/local/lib/memguard/memguard_config.py
 """memguard daemon config: /etc/memguard/memguard.toml over DEFAULTS, user overrides, rendering.
 
 DEFAULTS is the spec's TOML block (docs/specs/memguard.md, "The memguard daemon") as a dict
@@ -131,7 +132,7 @@ LAYOUT = {
             ("drain_cooldown_min", "since the last drain finished (done or aborted)"),
             ("#", "Shared non-blocking flock on each, held for the whole drain: a heavy run queued with"),
             ("#", "`flock /tmp/3d-cli-heavy.lock <cmd>` waits for the drain instead of starting mid-drain;"),
-            ("#", "a held lock skips the drain (heavy-lock). Missing files are ignored, never created."),
+            ("#", "a held lock skips the drain (heavy-lock). A missing file is created as `user` (never as root)."),
             ("heavy_locks", ""),
             ("#", "Live heavy runners (pytest, bun test, review seats, ...) counted by the heavy-op gate's own"),
             ("#", "scan, run as `user`; at the gate's RIG_HEAVY_OP_MAX_LIVE (or heavy_max_live) the drain skips"),
@@ -147,6 +148,11 @@ LAYOUT = {
             ("abort_avail_pct", "  this % of MemTotal)"),
             ("abort_psi_full_avg10", "PSI full avg10 above this"),
             ("abort_after_min", "the drain has run longer than this"),
+            ("#", ""),
+            ("#", "--- trigger: the daemon starts swap-drain.service between timer runs when the conditions hold ---"),
+            ("trigger", "false = the 10-min swap-drain.timer alone"),
+            ("trigger_stable_s", "the drain conditions held this long without a break"),
+            ("trigger_retry_min", "at most one start per this many minutes"),
         ],
     ),
 }

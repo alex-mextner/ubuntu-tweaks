@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# installed by ubuntu-tweaks/memguard -> /usr/local/lib/memguard/memguard_policy.py
 """memguard policy: policy.d loading and merging, class matching.
 
 Policy is `[[class]]` tables in TOML files (docs/specs/memguard.md, "Policy model"):

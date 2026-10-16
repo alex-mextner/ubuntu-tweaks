@@ -1,0 +1,9 @@
+# modules/memguard/module.toml
+description = "macOS-like memory-pressure guard: warn, freeze, dialog, kill"
+[source]
+kind = "system"                # install.sh run as root, idempotent, prints what it changed
+[system]
+install = "install.sh"         # ubuntu-tweak apply --commit runs: sudo install.sh
+status = "status.sh"           # exit 0 = installed and active, 3 = drift (used by check())
+[deps]
+apt = ["earlyoom", "python3-gi", "gir1.2-adw-1", "systemd-oomd"]

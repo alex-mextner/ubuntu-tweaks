@@ -10,7 +10,8 @@
 #   TMP_REAPER_HOURS  idle threshold, atime+mtime    (default 12)
 #   TMP_REAPER_UID    owner whose entries qualify    (default 1000)
 #   TMP_REAPER_AFTER_SELECT  optional command run after candidate selection, before the in-use
-#                     check and the deletions (test seam: open a file "late" and see it kept)
+#                     check and the deletions (test seam: open a file "late" and see it kept);
+#                     ignored under systemd (JOURNAL_STREAM set): the unit runs nothing but itself
 #
 # An entry directly under ROOT is deleted when ALL hold: owned by UID (every inode in the tree),
 # nothing in the tree accessed or modified within HOURS, name not in the keep list, no mountpoint
@@ -138,7 +139,8 @@ held_now() {
 scan "$TOPS"
 selected=("${idle[@]}")
 
-[ -z "${TMP_REAPER_AFTER_SELECT:-}" ] || "$TMP_REAPER_AFTER_SELECT"
+# the seam is for the tests only: under the unit (JOURNAL_STREAM set) it never runs anything
+[ -z "${TMP_REAPER_AFTER_SELECT:-}" ] || [ -n "${JOURNAL_STREAM:-}" ] || "$TMP_REAPER_AFTER_SELECT"
 
 count=0; total=0
 for (( i = 0; i < ${#selected[@]}; i += BATCH )); do

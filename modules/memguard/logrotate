@@ -1,0 +1,11 @@
+# installed by ubuntu-tweaks/memguard -> /etc/logrotate.d/memguard
+# memguard.log (the daemon) and sentinel.log (moved from /var/log/hang-probe by install.sh).
+# copytruncate: the daemon keeps its fd open and fdatasyncs every line.
+/var/log/memguard/*.log {
+    daily
+    rotate 7
+    compress
+    missingok
+    notifempty
+    copytruncate
+}

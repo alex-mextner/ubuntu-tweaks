@@ -291,6 +291,25 @@ class RealRun(ReaperBox):
         self.assertFalse(os.path.exists(gone))
         self.assertIn("tmp-reaper: deleted 1 entries", r.stdout)
 
+    def test_after_select_seam_is_ignored_under_systemd(self):
+        """The seam ships with the file to /usr/local/sbin: under the unit (JOURNAL_STREAM set)
+        an inherited TMP_REAPER_AFTER_SELECT must run nothing."""
+        self.stale_dir("stale-a")
+        aux = tempfile.mkdtemp(prefix="tmp-reaper-hook-")
+        self.addCleanup(subprocess.run, ["rm", "-rf", "--", aux])
+        marker = os.path.join(aux, "ran")
+        hook = os.path.join(aux, "hook.sh")
+        with open(hook, "w") as fh:
+            fh.write(f'#!/bin/sh\ntouch "{marker}"\n')
+        os.chmod(hook, 0o755)
+        r = self.run_reaper("--dry-run", TMP_REAPER_AFTER_SELECT=hook, JOURNAL_STREAM="9:12345")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(marker), "the seam ran under systemd")
+        self.assertIn("would delete 1 entries", r.stdout)
+        r = self.run_reaper("--dry-run", TMP_REAPER_AFTER_SELECT=hook)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(marker), "the seam is live outside systemd")
+
     def test_summary_journaled_once(self):
         bindir = tempfile.mkdtemp(prefix="tmp-reaper-bin-")
         self.addCleanup(subprocess.run, ["rm", "-rf", "--", bindir])

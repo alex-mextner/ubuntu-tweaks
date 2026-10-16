@@ -47,8 +47,10 @@ import syslog
 import threading
 import time
 
-import memguard_swap
-from memguard_actions import (
+# Side by side in the repo, /usr/local/lib/memguard once installed (entry: /usr/local/sbin/memguard).
+sys.path[:0] = [os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/memguard"]
+import memguard_swap  # noqa: E402
+from memguard_actions import (  # noqa: E402
     Cgroup,
     DesktopEnvCache,
     DisplayCache,
@@ -60,11 +62,20 @@ from memguard_actions import (
     scope_name,
     unit_top,
 )
-from memguard_config import CONFIG_PATH, ConfigError, load_config
-from memguard_engine import Cooldown, Event, Stages, _pid_start, high_keys, is_critical, steer_text, unit_reasons
-from memguard_policy import Action, Match, PolicyClass, PolicyError, load_policy
-from memguard_proto import SOCK
-from memguard_sample import GB, Sampler, read_file
+from memguard_config import CONFIG_PATH, ConfigError, load_config  # noqa: E402
+from memguard_engine import (  # noqa: E402
+    Cooldown,
+    Event,
+    Stages,
+    _pid_start,
+    high_keys,
+    is_critical,
+    steer_text,
+    unit_reasons,
+)
+from memguard_policy import Action, Match, PolicyClass, PolicyError, load_policy  # noqa: E402
+from memguard_proto import SOCK  # noqa: E402
+from memguard_sample import GB, Sampler, read_file  # noqa: E402
 
 STATE_DIR = "/run/memguard"
 POLICY_DIRS = ["/etc/memguard/policy.d"]  # the user's ~/.config/memguard/policy.d is passed by the unit
@@ -827,12 +838,23 @@ class Daemon:
         now = (time.monotonic() if self.now is None else self.now) if now is None else now
         wall = time.time() if wall is None else wall
         m = sample.machine
+        # the drain decision needs PSI some avg60 too (the sampler keeps only full avg10) and the
+        # swap devices: both are one small read, taken only while a trigger is configured
+        try:
+            psi = memguard_swap.parse_psi(memguard_swap.read_text(os.path.join(self.proc_root, "pressure", "memory")))
+        except OSError:
+            psi = {"full": {"avg10": m.psi_full_avg10}}
+        try:
+            devices = memguard_swap.parse_swaps(memguard_swap.read_text(os.path.join(self.proc_root, "swaps")))
+        except OSError:
+            devices = []
         snap = memguard_swap.Snapshot(
             mem_total_kb=m.total // 1024,
             avail_kb=m.avail // 1024,
             swap_total_kb=m.swap_total // 1024,
             swap_free_kb=m.swap_free // 1024,
-            psi={"full": {"avg10": m.psi_full_avg10}},
+            psi=psi,
+            devices=devices,
         )
         state = memguard_swap.read_state(self.state_dir)
         why = self.drain_trigger.update(now, wall, snap, m.fall_gb_per_min, state, m.draining)
@@ -1127,7 +1149,18 @@ class Daemon:
 
 
 # ----------------------------------------------------------------------------- CLI
+def cli_path():
+    """The user CLI next to this daemon: /usr/local/sbin/memguard -> /usr/local/bin/memguard."""
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin", "memguard")
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    # Ubuntu's PATH lists /usr/local/sbin before /usr/local/bin, so a shell's `memguard status`
+    # reaches this daemon. The daemon takes flags only: a leading verb is the user's CLI call.
+    cli = cli_path()
+    if argv and not argv[0].startswith("-") and os.path.exists(cli):
+        os.execv(cli, [cli, *argv])
     p = argparse.ArgumentParser(description="memguard daemon: memory-pressure guard (root)")
     p.add_argument("--config", default=CONFIG_PATH, help="memguard.toml (default: %(default)s)")
     p.add_argument(
