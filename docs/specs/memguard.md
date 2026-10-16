@@ -226,7 +226,7 @@ protect = true                                                 # never frozen or
   ```
 
   While a swap drain is active the daemon sends no warn hook for growth/fall; a hook that
-  still fires (the (a)/(b) gates) carries `"draining": true` and its reasons text ends with
+  still fires (the (a) and (e)-by-footprint gates) carries `"draining": true` and its reasons text ends with
   `"swapoff in progress — not a leak"`.
 
   Rate-limited by `notify_cooldown_s` per unit; a repeat carries `"nth": 2`. Executed as
