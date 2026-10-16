@@ -322,12 +322,14 @@ class Stages:
         f.pids, f.starts = [p for p, _ in survivors], [s for _, s in survivors]
         return bool(survivors)
 
-    def load(self):
+    def load(self, save=True):
         """Read frozen.json into `frozen` (and the operator's `held`, and the uncommitted
         thaws into `pending`): the entries to re-apply, with those whose cgroup (or every
         process) is gone in `.stale` and removed from the file. A missing file is an empty
         set; an unreadable one is an empty set with `.error` set and the file left alone,
-        so the daemon can log it and an operator can still read what was frozen."""
+        so the daemon can log it and an operator can still read what was frozen.
+        `save=False` reads without touching the file (an observing `--once` run next to a
+        live daemon)."""
         error, held, frozen, pending = None, False, [], []
         try:
             with open(self.state_path) as fh:
@@ -347,7 +349,7 @@ class Stages:
         self.frozen = {f.key: f for f in live}
         self.pending = thaw
         self.held = held and bool(live)
-        if stale:
+        if stale and save:
             self.save()
         return Loaded(live, thaw, stale, error)
 
@@ -383,6 +385,22 @@ class Stages:
             self.pending = []
             self.save()
 
+    def restore(self, f, save=True):
+        """A thaw the daemon could not perform (the cgroup write failed): the unit is still
+        stopped, so its record goes back into the frozen set instead of being committed
+        away — the dialog keeps the row, a resume can be retried, the countdown thaws again."""
+        self.pending = [p for p in self.pending if p is not f]
+        self.frozen[f.key] = f
+        if save:
+            self.save()
+
+    def discard(self, key, save=True):
+        """A freeze the daemon could not perform (the cgroup write failed while the cgroup is
+        alive): the unit still runs, so its record leaves the frozen set — nothing to thaw,
+        no memory credited to the projection — and the next critical tick picks it again."""
+        if self.frozen.pop(key, None) is not None and save:
+            self.save()
+
     # ----------------------------------------------------------------- selection
     def projected_avail_pct(self, machine, chosen=()):
         """Avail after the frozen units and `chosen` (Units) stop growing, as % of total."""
@@ -403,6 +421,45 @@ class Stages:
             chosen.append(u.key)
             projected += u.footprint
         return chosen
+
+    def _record(self, now, u, reason):
+        """Put a sampled Unit into the frozen set as a `Frozen` record (not yet saved); None
+        when its cgroup, or every one of a tree's processes, went away since the sample."""
+        cgroup_id = self.cgroup_id(os.path.join(self.cg_root, u.cgroup)) if u.kind == "cgroup" else None
+        if u.kind == "cgroup" and cgroup_id is None:
+            return None
+        pids, starts = list(u.pids), []
+        if u.kind != "cgroup":
+            identified = [(p, self.pid_start(p)) for p in u.pids]
+            pids = [p for p, s in identified if s is not None]
+            starts = [s for _, s in identified if s is not None]
+            if not pids:
+                return None
+        f = Frozen(
+            key=u.key,
+            cgroup=u.cgroup if u.kind == "cgroup" else None,
+            cgroup_id=cgroup_id,
+            pids=pids,
+            starts=starts,
+            cls=getattr(u.cls, "name", ""),
+            bytes=u.footprint,
+            since=now,
+            reason=reason,
+        )
+        self.frozen[u.key] = f
+        return f
+
+    def freeze_unit(self, now, u, reason, save=True):
+        """Freeze one unit outside the critical selection (a `high` unit with no notify
+        channel, spec 2026-10-13; the `test` scope): the `freeze` event to act on, or None
+        when the unit is protected, already frozen, or gone. `save=False` lets a caller
+        freezing several units in one tick write the file once, with `save()`."""
+        if _protected(u) or u.key in self.frozen or self._record(now, u, reason) is None:
+            return None
+        self.unreachable = False
+        if save:
+            self.save()
+        return Event("freeze", key=u.key, reason=reason)
 
     # ----------------------------------------------------------------- the machine
     def step(self, now, machine, units, reasons):
@@ -427,31 +484,10 @@ class Stages:
         chosen = self.freeze_set(units, machine, reasons)
         frozen_now = 0
         for key in chosen:
-            u = units[key]
-            cgroup_id = self.cgroup_id(os.path.join(self.cg_root, u.cgroup)) if u.kind == "cgroup" else None
-            if u.kind == "cgroup" and cgroup_id is None:
-                continue  # the cgroup went away since the sample: nothing to freeze
             reason = reasons[key][0] if reasons.get(key) else "largest"
-            pids, starts = list(u.pids), []
-            if u.kind != "cgroup":
-                identified = [(p, self.pid_start(p)) for p in u.pids]
-                pids = [p for p, s in identified if s is not None]
-                starts = [s for _, s in identified if s is not None]
-                if not pids:
-                    continue  # every process went away since the sample
-            self.frozen[key] = Frozen(
-                key=key,
-                cgroup=u.cgroup if u.kind == "cgroup" else None,
-                cgroup_id=cgroup_id,
-                pids=pids,
-                starts=starts,
-                cls=getattr(u.cls, "name", ""),
-                bytes=u.footprint,
-                since=now,
-                reason=reason,
-            )
-            events.append(Event("freeze", key=key, reason=reason))
-            frozen_now += 1
+            if self._record(now, units[key], reason) is not None:
+                events.append(Event("freeze", key=key, reason=reason))
+                frozen_now += 1
         if frozen_now:
             self.unreachable = False
             self.save()
