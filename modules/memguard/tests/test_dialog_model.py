@@ -215,6 +215,14 @@ class RequesterTest(unittest.TestCase):
         self.assertTrue(
             notice({"req": "kill", "unit": "k"}, {"ok": True, "unit": "k", "pids": []}, None).startswith("k: ")
         )
+        self.assertEqual(
+            notice(
+                {"req": "kill", "unit": "k"},
+                {"ok": False, "unit": "k", "error": "k: a tree is killed from its Frozen record"},
+                None,
+            ),
+            "kill: k: a tree is killed from its Frozen record",
+        )
 
 
 class FeedTest(unittest.TestCase):

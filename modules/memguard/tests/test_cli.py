@@ -330,6 +330,14 @@ class DaemonCommands(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("unknown unit", r.stderr)
 
+    def test_kill_refused_prints_the_reason_and_exits_1(self):
+        # an unfrozen tree has no start times to check: the daemon refuses, not "gone"
+        self.fake({"ok": False, "unit": "pid-100", "error": "pid-100: a tree is killed from its Frozen record"})
+        r = self.memguard("kill", "pid-100")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout, "")
+        self.assertIn("memguard: pid-100: a tree is killed from its Frozen record", r.stderr)
+
     def test_other_daemon_error_exits_1(self):
         self.fake({"ok": False, "error": "not frozen"})
         r = self.memguard("resume", "app.slice/small.scope")

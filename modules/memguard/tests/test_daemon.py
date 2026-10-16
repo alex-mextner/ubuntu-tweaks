@@ -95,6 +95,7 @@ class FakeRunner:
 class FakeCgroup:
     def __init__(self, fail_thaw=(), fail_freeze=()):
         self.calls = []
+        self.killed = []  # the pid list of every kill_unit target (the record's, for a frozen tree)
         self.fail_thaw = set(fail_thaw)  # keys whose thaw raises (an EBUSY/EACCES cgroup write)
         self.fail_freeze = set(fail_freeze)
 
@@ -116,6 +117,7 @@ class FakeCgroup:
 
     def kill_unit(self, unit, procs, protected_pids=frozenset(), starts=None):
         self.calls.append(("kill_unit", unit.key, list(starts or [])))
+        self.killed.append(list(unit.pids))
         return list(unit.pids)
 
 
@@ -181,10 +183,10 @@ class DaemonBase(unittest.TestCase):
                 f.write(text)
         return ([os.path.join(MODULE, "policy.d")] if shipped else []) + [self.pol_dir]
 
-    def daemon(self, *extra, shipped=True, config=None, rc=0, subscribed=True, cgroup=None):
+    def daemon(self, *extra, shipped=True, config=None, rc=0, subscribed=True, cgroup=None, server=None):
         self.runner = FakeRunner(self.log, rc)
         self.cgroup = cgroup or FakeCgroup()
-        self.server = FakeServer(subscribed)
+        self.server = server or FakeServer(subscribed)
         d = memguard.Daemon(
             config or cfg(),
             self.policy_dirs(*extra, shipped=shipped),
@@ -620,6 +622,60 @@ class TickTest(DaemonBase):
             self.assertEqual(memguard.main([]), 2)
         self.assertIn("usage:", err.getvalue())
         self.assertIn("memguard status", err.getvalue())
+
+    def test_lock_refusal_leaves_the_live_daemons_socket_alone(self):
+        # residual: main()'s finally ran Daemon.close() -> Server.close() on the refused
+        # daemon, unlinking the socket the live one serves on
+        sock = os.path.join(self.tmp.name, "live.sock")
+        with open(sock, "w"):
+            pass
+        memguard.Server(sock, group="memguard", handler=lambda req, alive: {"ok": True}).close()
+        self.assertTrue(os.path.exists(sock), "a never-started server unlinked a socket it did not bind")
+        first = self.daemon(server=memguard.Server(sock, group="memguard", handler=lambda req, alive: {"ok": True}))
+        first.start()
+        self.addCleanup(first.close)
+        self.assertTrue(os.path.exists(sock))
+        second = self.daemon(server=memguard.Server(sock, group="memguard", handler=lambda req, alive: {"ok": True}))
+        with self.assertRaises(memguard.DaemonLockHeld):
+            second.start()
+        second.close()
+        self.assertTrue(os.path.exists(sock), "the refused daemon removed the live daemon's socket")
+
+    def test_kill_of_an_unfrozen_tree_is_an_error_not_an_empty_ok(self):
+        # residual: a refused tree kill (no Frozen record, so no start times) must not read
+        # as "its processes are gone"
+        self.box.add_proc(100, 1, "omp", anon=1 * GB, uid=UID)
+        self.box.add_proc(201, 100, "bun", anon=1 * GB, uid=UID)
+        real = act.Cgroup(self.box.cg, kill_min_gb=0.5, proc_root=self.box.proc, pid_start=lambda pid: 5000 + pid)
+        d = self.daemon(FailureOrderTest.OMP, shipped=False, cgroup=real)
+        d.tick(now=1000.0)
+        self.assertIn("pid-100", d.last.units)
+        with mock.patch.object(act.os, "kill") as kill:
+            reply = d.handle({"req": "kill", "unit": "pid-100"})
+        kill.assert_not_called()
+        self.assertFalse(reply["ok"])
+        self.assertIn("pid-100: a tree is killed from its Frozen record", reply["error"])
+
+    def test_frozen_tree_is_killed_from_its_record_not_the_sample(self):
+        # residual: the sampled unit lists the same members in another order (the sampler's
+        # /proc order is not the record's); zipping sample pids with record starts would
+        # check 100 against 201's start time and vice versa — under-kill. The record carries
+        # pids and starts aligned (a changed membership is thawed by the tick's prune anyway)
+        self.box.add_proc(100, 1, "omp", anon=12 * GB, uid=UID)
+        self.box.add_proc(201, 100, "bun", anon=1 * GB, uid=UID)
+        self.box.set_mem(avail=4 * GB, swap_free_pct=50.0)
+        d = self.daemon(FailureOrderTest.OMP, shipped=False)
+        d.stages.pid_start = lambda pid: 5000 + pid
+        d.tick(now=1000.0)
+        record = d.stages.frozen["pid-100"]
+        self.assertEqual((record.pids, record.starts), ([100, 201], [5100, 5201]))
+        unit = d.last.units["pid-100"]
+        unit.pids.reverse()
+        self.assertEqual(unit.pids, [201, 100])
+        reply = d.handle({"req": "kill", "unit": "pid-100"})
+        self.assertEqual(reply, {"ok": True, "unit": "pid-100", "pids": [100, 201]})
+        self.assertEqual(self.cgroup.calls[-1], ("kill_unit", "pid-100", [5100, 5201]))
+        self.assertEqual(self.cgroup.killed[-1], [100, 201])  # the record's list, aligned with its starts
 
     def test_swap_drain_trigger_starts_unit_when_conditions_hold(self):
         """R2: the seam calls DrainTrigger.update with the tick's readings and starts the gated

@@ -451,6 +451,10 @@ class Server:
                 c.close()
 
     def close(self):
+        """Stop serving and remove the socket node — only one this server bound: a server
+        that never started leaves the path alone (it may be another daemon's live socket)."""
+        if self.thread is None:
+            return
         sock, self.sock = self.sock, None  # the accept thread keeps its own reference until it exits
         if sock is not None:
             try:
@@ -718,22 +722,26 @@ class Daemon:
 
     def _kill_unit(self, u):
         """A user's Quit / `memguard kill <unit>`: the whole unit through `Cgroup.kill_unit`
-        (a frozen tree from its record's start times). The pids covered."""
+        — a frozen tree from its `Frozen` record (pids and start times aligned, as `_thaw`
+        does; the sample's pid list may differ by now). `(pids, error)`: the pids covered,
+        or why the kill was refused."""
         record = self.stages.frozen.get(u.key)
-        starts = record.starts if record is not None and record.cgroup is None else None
+        target, starts = u, None
+        if record is not None and record.cgroup is None:
+            target, starts = record, record.starts
         try:
-            pids = self.cgroup.kill_unit(u, self.last.procs, self.last.protected_pids, starts=starts)
+            pids = self.cgroup.kill_unit(target, self.last.procs, self.last.protected_pids, starts=starts)
         except ProtectedUnit:
             self.log(f"kill {u.key}: protected, refused", syslog.LOG_WARNING)
-            return []
+            return [], f"{u.key}: protected, refused"
         except (OSError, ValueError) as e:
             self.log(f"kill {u.key}: {e}", syslog.LOG_ERR)
-            return []
+            return [], str(e)
         if pids:
             self.log(f"kill {u.key} class={u.cls.name} pids={pids} reason=requested (whole unit)", syslog.LOG_WARNING)
         else:
             self.log(f"kill {u.key}: nothing of it left to kill (requested)")
-        return pids
+        return pids, None
 
     # -- events -------------------------------------------------------------------------
     def _act(self, events, sample, reasons):
@@ -1075,7 +1083,10 @@ class Daemon:
             u = units.get(key)
             if u is None:
                 return {"ok": False, "error": "unknown unit"}
-            return {"ok": True, "unit": key, "pids": self._kill_unit(u)}
+            pids, error = self._kill_unit(u)
+            if error is not None:
+                return {"ok": False, "unit": key, "error": error}
+            return {"ok": True, "unit": key, "pids": pids}
         if kind == "cancel-countdown":
             cancelled = self.stages.cancel_countdown()
             if cancelled:
@@ -1185,7 +1196,8 @@ class Daemon:
 
     def close(self):
         self.stop.set()
-        if self.server is not None:
+        if self.server is not None and self.lock_fd is not None:
+            # without the lock this daemon never bound the socket: it is another daemon's
             self.server.close()
         if self.watch is not None:
             self.watch.close()
