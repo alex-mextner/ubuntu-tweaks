@@ -796,7 +796,7 @@ class Daemon:
         uids.discard(0)  # root has no desktop, and notify-send may not run as root
         body = (
             f"Memory was recovered by pausing: {', '.join(names)}. " if names else "Nothing could be paused. "
-        ) + "Run `memguard resume` to continue them."
+        ) + "Run `memguard resume all` to continue them."
         for uid in sorted(uids):
             pids = [p for u in units.values() if u.uid == uid for p in u.pids]
             env = self.desktop_env.get(uid, pids, self.now)

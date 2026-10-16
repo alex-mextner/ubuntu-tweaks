@@ -27,7 +27,7 @@ fi
 python3 -B - "$here" <<'EOF'
 import ast, sys
 here = sys.argv[1]
-for name in ("memguard_swap.py", "swap-drain", "memguard"):
+for name in ("memguard_swap.py", "memguard_proto.py", "swap-drain", "memguard"):
     with open(f"{here}/{name}") as f:
         ast.parse(f.read(), name)
 sys.path.insert(0, here)
@@ -40,6 +40,7 @@ getent passwd "$user" >/dev/null || { echo "memguard.toml: user '$user' does not
 # source : target : mode
 files=(
   "memguard_swap.py:/usr/local/lib/memguard/memguard_swap.py:644"
+  "memguard_proto.py:/usr/local/lib/memguard/memguard_proto.py:644"
   "swap-drain:/usr/local/sbin/swap-drain:755"
   "memguard:/usr/local/bin/memguard:755"
   "memguard.toml:/etc/memguard/memguard.toml:644"

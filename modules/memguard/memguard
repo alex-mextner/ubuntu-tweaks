@@ -2,7 +2,16 @@
 # installed by ubuntu-tweaks/memguard -> /usr/local/bin/memguard
 """memguard: desktop-user CLI of the memguard module.
 
+  memguard status | frozen | resume <unit>|all | kill <unit> | test
   memguard swap-drain [--dry-run] [--wait]
+
+The daemon commands talk to memguard.service over /run/memguard/sock (group memguard);
+the daemon does the freezing, thawing and killing, the CLI only asks. status prints the
+machine line and every sampled unit largest first; frozen only the frozen ones with their
+age and the resume countdown; resume thaws one unit (or all); kill asks the daemon to
+SIGKILL the unit's processes below the leader and prints the pids it signalled; test runs
+the synthetic freeze (docs/specs/memguard.md § Dialog). Exit codes: 0 ok, 1 error or
+daemon unreachable, 2 usage or unknown unit.
 
 swap-drain starts swap-drain.service (a polkit rule lets the desktop user start/stop exactly
 that unit, so no sudo and no password) and prints the drain's decision; --wait also waits for
@@ -18,6 +27,7 @@ import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path[:0] = [HERE, "/usr/local/lib/memguard"]
+import memguard_proto as proto  # noqa: E402
 import memguard_swap as ms  # noqa: E402
 
 UNIT = "swap-drain.service"
@@ -109,15 +119,104 @@ def swap_drain(args, extra):
         time.sleep(1)
 
 
+def pct(part, whole):
+    return round(100 * part / whole) if whole else 0
+
+
+def machine_line(state):
+    m = state.get("machine") or {}
+    line = (f"avail {(m.get('avail') or 0) / proto.GB:.1f} GB ({pct(m.get('avail') or 0, m.get('total') or 0)}%)  "
+            f"swap free {pct(m.get('swap_free') or 0, m.get('swap_total') or 0)}%  "
+            f"psi full10 {m.get('psi_full_avg10') or 0:.1f}  "
+            f"fall {m.get('fall_gb_per_min') or 0:.1f} GB/min  stage {state.get('stage') or '?'}")
+    if m.get("draining"):
+        line += "  swapoff in progress"
+    return line
+
+
+def key_tag(u):
+    """The key resume/kill take, after the display name `unit_line` shows instead."""
+    return f"  [{u.get('key', '?')}]"
+
+
+def frozen_line(u, countdown):
+    line = f"{proto.unit_line(u)}  age {int(u.get('frozen_age') or 0)}s"
+    if countdown is not None:
+        line += f"  countdown {int(countdown)}s"
+    return line + key_tag(u)
+
+
+def ask(args, req):
+    """The reply, or an exit code once the error is printed: 1 unreachable or refused,
+    2 unknown unit."""
+    try:
+        reply = proto.request(req, args.sock)
+    except ConnectionError:
+        print(f"memguard: daemon unreachable at {args.sock} "
+              "(is memguard.service active? are you in group memguard?)", file=sys.stderr)
+        return 1
+    if reply.get("ok"):
+        return reply
+    error = reply.get("error") or "unknown error"
+    print(f"memguard: {error}", file=sys.stderr)
+    return 2 if error == "unknown unit" else 1
+
+
+def daemon_command(args):
+    if args.command == "resume":
+        req = {"req": "resume-all"} if args.unit == "all" else {"req": "resume", "unit": args.unit}
+    elif args.command == "kill":
+        req = {"req": "kill", "unit": args.unit}
+    elif args.command == "test":
+        req = {"req": "test"}
+    else:
+        req = {"req": "status"}
+    reply = ask(args, req)
+    if isinstance(reply, int):
+        return reply
+    units = sorted(reply.get("units") or [], key=lambda u: -(u.get("bytes") or 0)) if "machine" in reply else []
+    if args.command == "status":
+        print(machine_line(reply))
+        for u in units:
+            print(proto.unit_line(u) + key_tag(u))
+    elif args.command == "frozen":
+        for u in units:
+            if u.get("frozen"):
+                print(frozen_line(u, reply.get("countdown_remaining")))
+    elif args.command == "resume":
+        thawed = reply.get("units") if args.unit == "all" else [reply.get("unit")]
+        print(f"resumed {', '.join(thawed)}" if thawed else "nothing frozen")
+    elif args.command == "kill":
+        pids = reply.get("pids") or []
+        print(f"killed {' '.join(str(p) for p in pids)}" if pids else "nothing to kill below the leader")
+    else:
+        print(f"test unit {reply.get('unit')} frozen; see memguard frozen, resume with memguard resume all")
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="memguard", description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
+    for name, help_ in (("status", "the machine line and every sampled unit, largest first"),
+                        ("frozen", "the frozen units, their age and the resume countdown"),
+                        ("resume", "thaw a frozen unit (or all)"),
+                        ("kill", "ask the daemon to kill a unit's processes below the leader"),
+                        ("test", "freeze a synthetic 64 MB scope to try the dialog")):
+        sp = sub.add_parser(name, help=help_)
+        if name in ("resume", "kill"):
+            sp.add_argument("unit", help="unit key as shown by status" + (", or all" if name == "resume" else ""))
+        sp.add_argument("--sock", default=proto.SOCK, help=argparse.SUPPRESS)   # tests
     sd = sub.add_parser("swap-drain", help="drain stale swap back into RAM if it is safe now")
     sd.add_argument("--dry-run", action="store_true", help="print the decision, execute nothing")
     sd.add_argument("--wait", action="store_true", help="wait for the drain to finish")
     sd.add_argument("--state-dir", default=ms.STATE_DIR, help=argparse.SUPPRESS)   # tests
     args, extra = p.parse_known_args(argv)
+    if args.command != "swap-drain":
+        if extra:
+            print(f"memguard: unexpected arguments {' '.join(extra)}", file=sys.stderr)
+            return 2
+        return daemon_command(args)
     return swap_drain(args, extra)
 
 

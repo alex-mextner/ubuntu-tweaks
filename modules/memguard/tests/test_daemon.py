@@ -328,7 +328,7 @@ class TickTest(DaemonBase):
         self.assertEqual(argv[:3], ["runuser", "-u", USER])
         i = argv.index("notify-send")
         self.assertEqual(argv[i : i + 3], ["notify-send", "-u", "critical"])
-        self.assertIn("memguard resume", argv[-1])
+        self.assertIn("memguard resume all", argv[-1])
 
     def test_critical_tick_with_nothing_to_freeze_is_still_reported(self):
         """A PSI-only critical with projected avail above the target freezes nothing: the
