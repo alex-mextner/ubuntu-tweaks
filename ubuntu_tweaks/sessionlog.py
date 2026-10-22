@@ -194,6 +194,7 @@ class _Sink:
         answer = "***" if self._typing_secret else self._typing
         prompt, self._typing = self._typing_prompt, None
         self.feed("stdout", f"> {prompt}{answer}\n")
+        self._last_secretive = False  # the echo line above is not a question: it must not mask the next answer
 
     def _take(self, stream: str) -> str:
         """The unfinished line of ``stream``, which is then empty."""

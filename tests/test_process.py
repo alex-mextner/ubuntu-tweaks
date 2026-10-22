@@ -149,6 +149,14 @@ class StreamedOutputTests(unittest.TestCase):
 
         self.assertLess(time.monotonic() - started, 10)
 
+    def test_a_daemon_holding_stdout_does_not_cut_off_the_tail_of_stderr(self) -> None:
+        script = "(sleep 1 >&1 2>/dev/null &) ; sleep 0.3; echo tail-of-stderr >&2"
+
+        with mock.patch.object(process_module, "_DRAIN_GRACE", 0.1):
+            _, err = self.shown(lambda: Process().execute(["sh", "-c", script]))
+
+        self.assertEqual(err, "tail-of-stderr\n")
+
     def test_an_abandoned_pipe_is_drained_without_writing_to_the_terminal_any_more(self) -> None:
         with mock.patch.object(process_module, "_DRAIN_GRACE", 0.1):
             out, _ = self.shown(lambda: Process().execute(["sh", "-c", "(sleep 0.5; echo late) & echo now"]))
@@ -158,11 +166,11 @@ class StreamedOutputTests(unittest.TestCase):
 
     def test_ctrl_c_gives_the_child_a_moment_then_stops_it_and_propagates(self) -> None:
         real_wait = subprocess.Popen.wait
-        interrupted: list[bool] = []
+        interrupted: list[subprocess.Popen[bytes]] = []
 
         def wait(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
             if not interrupted:
-                interrupted.append(True)
+                interrupted.append(process)
                 raise KeyboardInterrupt
             return real_wait(process, timeout)
 
@@ -172,6 +180,8 @@ class StreamedOutputTests(unittest.TestCase):
             self.assertRaises(KeyboardInterrupt),
         ):
             Process().execute(["sleep", "5"])
+
+        self.assertIsNotNone(interrupted[0].poll())  # the child did not outlive the interrupt
 
     def test_a_character_the_terminal_cannot_encode_is_replaced_not_dropped_with_the_rest(self) -> None:
         raw = io.BytesIO()

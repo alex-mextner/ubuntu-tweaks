@@ -1614,7 +1614,7 @@ place a dry run may write.
   `secret` (`--token X` and `--token=X`; the value may start with `-`) is `***` too, and so is what is typed at a
   prompt that, or the line before it, or an unfinished stderr line (where `getpass` writes), contains one of those
   words (a secret need not look like one). A line is held back until its newline arrives; one of more than 256 KiB
-  is logged in pieces, cut after a space so a token is never split. A PEM block whose `END` never comes is masked
+  is logged in pieces, cut after a space where there is one so a token is not split. A PEM block whose `END` never comes is masked
   for at most 200 lines.
 - **Never breaks the command.** When the log cannot be created (no writable state directory, no `$HOME`) or a
   write fails (disk full, permissions), logging is switched off for the rest of the run and one warning line goes

@@ -164,14 +164,14 @@ def run_streamed(
         stderr=subprocess.PIPE,
         env=environment,
     )
-    abandoned = threading.Event()
     readers = [
-        (threading.Thread(target=_pump, args=(pipe, name, abandoned), daemon=True), pipe)
+        (threading.Thread(target=_pump, args=(pipe, name, abandoned), daemon=True), pipe, abandoned)
         for pipe, name in ((process.stdout, "stdout"), (process.stderr, "stderr"))
         if pipe is not None
+        for abandoned in (threading.Event(),)
     ]
     try:
-        for reader, _ in readers:
+        for reader, _, _ in readers:
             reader.start()
         if input_text is not None and process.stdin is not None:
             threading.Thread(target=_feed, args=(process.stdin, input_text.encode()), daemon=True).start()
@@ -192,11 +192,14 @@ def run_streamed(
         raise
     finally:
         deadline = time.monotonic() + _DRAIN_GRACE
-        for reader, pipe in readers:
+        for reader, pipe, abandoned in readers:
             if reader.ident is None:  # never started
                 pipe.close()
                 continue
-            reader.join(max(0.0, deadline - time.monotonic()))
+            reader.join(max(0.05, deadline - time.monotonic()))  # the floor: a pump at EOF needs a moment to finish
+        for reader, pipe, abandoned in readers:  # decided after every join: one slow pipe must not cut the other's tail
+            if reader.ident is None:
+                continue
             if reader.is_alive():  # a grandchild still holds the pipe open
                 abandoned.set()  # its pump stops writing to the terminal: it may outlive the interpreter's streams
                 _abandoned.append(pipe)

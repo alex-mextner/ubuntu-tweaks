@@ -539,6 +539,19 @@ class PromptTests(LogCase):
 
         self.assertIn("\n> Name: alice\n> bob\n> carol\n", log)
 
+    def test_a_masked_answer_does_not_mask_the_next_ordinary_one(self) -> None:
+        answers: list[str] = []
+
+        def command() -> int:
+            input("Password: ")
+            answers.append(input("Name: "))
+            return 0
+
+        _, log = self.run_with_input("hunter2\nalice\n", command)
+
+        self.assertIn("> Password: ***", log)
+        self.assertIn("> Name: alice", log)
+
     def test_a_secret_asked_for_on_the_line_before_the_prompt_is_masked(self) -> None:
         def command() -> int:
             print("Enter your GitHub token:")
