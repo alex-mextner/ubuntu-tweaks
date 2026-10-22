@@ -5,8 +5,9 @@ take a ``Process`` (default: the real one) so their checks and installs are test
 touching the machine.
 
 Assumptions: ``query`` is for read-only checks (captured output, a timeout, never raises for a
-missing binary); ``execute`` is for mutations (inherits the terminal so ``sudo`` can ask for a
-password and ``apt`` can show progress) and raises ``CommandError`` on a non-zero exit.
+missing binary); ``execute`` is for mutations (stdin stays the terminal so a child can read an answer and ``sudo`` can
+open ``/dev/tty`` for its password; stdout and stderr are pipes copied to ``sys.stdout`` / ``sys.stderr`` as they
+arrive, so the session log sees what the child shows) and raises ``CommandError`` on a non-zero exit.
 
 Public API:
 
@@ -20,7 +21,9 @@ Public API:
 - Module-level ``elevate(argv)`` (the same logic, for callers without a ``Process``),
   ``use_root_prefix(prefix)`` / ``root_prefix()`` (the session's prefix; ``None`` outside a session) and
   ``run(argv, *, cwd=None, capture=False, timeout=None) -> str`` (raises ``CommandError``; the
-  helper behind ``git``/``apt``/``glib-compile-schemas`` calls in the commands and submodule planners).
+  helper behind ``git``/``apt``/``glib-compile-schemas`` calls in the commands and submodule planners) and
+  ``run_streamed(argv, *, cwd=None, input_text=None, timeout=None) -> int`` (the child's exit status; its output
+  is copied through the pipes described above; ``OSError`` when it cannot start, ``TimeoutExpired``).
 - ``FakeProcess(responses, effects)``: records ``queries`` and ``executed``; ``responses`` maps an
   argv tuple to a ``CommandResult`` (anything else answers 127); ``effects`` is called with
   ``(argv, input_text)`` on every ``execute`` so a test can change the fake machine state.
@@ -28,14 +31,34 @@ Public API:
 
 from __future__ import annotations
 
+import atexit
+import codecs
+import contextlib
 import os
 import shutil
 import subprocess
+import sys
+import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 from ubuntu_tweaks.errors import UbuntuTweakError
+
+_CHUNK = 65536
+_DRAIN_GRACE = 2.0  # seconds to wait for output left in the pipes once the child has exited
+_INTERRUPT_GRACE = 0.25  # seconds a child gets to react to the Ctrl-C it received too, before it is stopped
+_abandoned: list[IO[bytes]] = []  # pipes whose reader is still blocked: closing them would let the fd be reused
+
+
+def _close_abandoned() -> None:
+    for pipe in _abandoned:
+        pipe.close()
+
+
+atexit.register(_close_abandoned)  # at exit no fd can be reused any more
 
 
 @dataclass(frozen=True)
@@ -85,21 +108,115 @@ def elevate(argv: Sequence[str]) -> list[str]:
     raise CommandError("root is required but neither sudo nor pkexec is installed")
 
 
+def _pump(pipe: IO[bytes], stream_name: str) -> None:
+    """Copy ``pipe`` to ``sys.<stream_name>`` chunk by chunk (not by line, so a prompt without a newline shows)."""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    fd = pipe.fileno()
+    shown = True
+    while True:
+        try:
+            chunk = os.read(fd, _CHUNK)
+        except OSError:
+            break
+        text = decoder.decode(chunk, final=not chunk)
+        if text and shown:
+            stream = getattr(sys, stream_name)
+            try:
+                try:
+                    stream.write(text)
+                except UnicodeEncodeError:  # a character the terminal's encoding lacks: show a replacement, not silence
+                    encoding = getattr(stream, "encoding", None) or "ascii"
+                    stream.write(text.encode(encoding, "replace").decode(encoding))
+                stream.flush()
+            except (OSError, ValueError):  # the terminal or pipe we write to is gone: keep draining the child
+                shown = False
+        if not chunk:
+            break
+
+
+def _feed(pipe: IO[bytes], data: bytes) -> None:
+    with contextlib.suppress(OSError):  # the child exited without reading its input
+        pipe.write(data)
+    with contextlib.suppress(OSError):
+        pipe.close()
+
+
+def run_streamed(
+    argv: Sequence[str], *, cwd: Path | None = None, input_text: str | None = None, timeout: float | None = None
+) -> int:
+    """Run ``argv`` (never through a shell) and return its exit status, showing its output as it arrives.
+
+    stdout and stderr are pipes that reader threads copy to ``sys.stdout`` / ``sys.stderr`` (which may be the
+    session log's tees); stdin is the terminal, or ``input_text`` when given. ``OSError`` when the program cannot
+    start and ``subprocess.TimeoutExpired`` (the child is stopped first) propagate as ``subprocess.run`` raises them.
+    """
+    # A Python child on a pipe would hold its prompts back and mix its two streams: ask it not to buffer.
+    environment = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    process = subprocess.Popen(
+        list(argv),
+        cwd=cwd,
+        stdin=subprocess.PIPE if input_text is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=environment,
+    )
+    readers = [
+        (threading.Thread(target=_pump, args=(pipe, name), daemon=True), pipe)
+        for pipe, name in ((process.stdout, "stdout"), (process.stderr, "stderr"))
+        if pipe is not None
+    ]
+    try:
+        for reader, _ in readers:
+            reader.start()
+        if input_text is not None and process.stdin is not None:
+            threading.Thread(target=_feed, args=(process.stdin, input_text.encode()), daemon=True).start()
+        returncode = process.wait(timeout)
+    except SystemExit:  # SIGTERM to us: do not kill the child (it may die of SIGPIPE on its next write)
+        raise
+    except BaseException as error:
+        if isinstance(error, KeyboardInterrupt):  # the child got the same Ctrl-C: let it wind down first
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(_INTERRUPT_GRACE)
+        if process.poll() is None:
+            with contextlib.suppress(PermissionError):  # a root child (sudo) cannot be signalled by us
+                process.kill()
+                process.wait()
+        raise
+    finally:
+        deadline = time.monotonic() + _DRAIN_GRACE
+        for reader, pipe in readers:
+            if reader.ident is None:  # never started
+                pipe.close()
+                continue
+            reader.join(max(0.0, deadline - time.monotonic()))
+            if reader.is_alive():  # a grandchild still holds the pipe open
+                _abandoned.append(pipe)
+            else:
+                pipe.close()
+    return returncode
+
+
 def run(argv: Sequence[str], *, cwd: Path | None = None, capture: bool = False, timeout: float | None = None) -> str:
     """Run ``argv`` (never through a shell); return its stdout when ``capture`` else ``""``.
 
     Failures (missing binary, timeout, non-zero exit) raise ``CommandError`` carrying the command
-    line and the last stderr line. Output of a non-captured command goes to the terminal.
+    line and, for a captured command, the last stderr line. Output of a non-captured command is shown through
+    ``sys.stdout`` / ``sys.stderr`` (``run_streamed``).
     """
     line = " ".join(argv)
     try:
+        if not capture:
+            returncode = run_streamed(argv, cwd=cwd, timeout=timeout)
+            if returncode != 0:
+                raise CommandError(f"`{line}` failed with exit code {returncode}", returncode)
+            return ""
         result = subprocess.run(
             list(argv),
             cwd=cwd,
             check=True,
             text=True,
-            stdout=subprocess.PIPE if capture else None,
-            stderr=subprocess.PIPE if capture else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             timeout=timeout,
         )
     except FileNotFoundError as error:
@@ -135,13 +252,13 @@ class Process:
 
     def execute(self, argv: Sequence[str], *, input_text: str | None = None, cwd: Path | None = None) -> None:
         try:
-            completed = subprocess.run(list(argv), cwd=cwd, input=input_text, text=True, check=False)
+            returncode = run_streamed(argv, cwd=cwd, input_text=input_text)
         except FileNotFoundError as error:
             raise CommandError(f"{argv[0]}: command not found") from error
         except OSError as error:
             raise CommandError(f"{argv[0]}: cannot run: {error.strerror or error}") from error
-        if completed.returncode != 0:
-            raise CommandError(f"{' '.join(argv)}: exited with status {completed.returncode}", completed.returncode)
+        if returncode != 0:
+            raise CommandError(f"{' '.join(argv)}: exited with status {returncode}", returncode)
 
     def elevate(self, argv: Sequence[str]) -> list[str]:
         return elevate(argv)

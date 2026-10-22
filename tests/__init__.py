@@ -5,9 +5,15 @@ language" for every test: the renderers choose the explained or the compact layo
 developer running the suite in a terminal (or with ``CLICOLOR_FORCE`` / ``UBUNTU_TWEAK_LANG`` exported) must get
 the same bytes as CI. A test that wants a terminal passes a stream with ``fake_tty = True``
 (``tests.test_ui.Tty``) or selects the layout with ``ui.configure(color="always")``.
+
+Also points the session log of ``cli.main`` at a temporary directory (``UBUNTU_TWEAK_LOG_DIR``): every ``main`` call
+writes a log, and none may land in the developer's real ``~/.local/state``.
 """
 
+import atexit
 import os
+import shutil
+import tempfile
 from typing import TextIO
 
 from ubuntu_tweaks import ui
@@ -20,3 +26,8 @@ def _only_fake_ttys(stream: TextIO) -> bool:
 ui._is_tty = _only_fake_ttys
 for _name in ("CLICOLOR_FORCE", "NO_COLOR", "UBUNTU_TWEAK_LANG"):
     os.environ.pop(_name, None)
+
+_LOG_DIR = tempfile.mkdtemp(prefix="ubuntu-tweak-test-logs-")
+os.environ["UBUNTU_TWEAK_LOG_DIR"] = _LOG_DIR
+os.environ.pop("UBUNTU_TWEAK_SESSION_LOG", None)
+atexit.register(shutil.rmtree, _LOG_DIR, ignore_errors=True)
