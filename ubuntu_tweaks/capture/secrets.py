@@ -132,24 +132,30 @@ def _replacement(kind: str, match: re.Match[str]) -> str:
     return MASK if _is_secret_match(kind, matched) else matched
 
 
+_MAX_PEM_LINES = 200  # a 4096-bit RSA key is about 55 lines; a BEGIN that never ends must not hide a whole run
+
+
 class SecretMasker:
-    """Masks text one line at a time; ``in_pem`` carries a PEM block that began on an earlier line."""
+    """Masks text one line at a time; ``_in_pem`` carries a PEM block that began on an earlier line."""
 
     def __init__(self) -> None:
         self._in_pem = False
+        self._pem_lines = 0
 
     def line(self, text: str) -> str:
         """``text`` (no newline) with every secret replaced by ``***``."""
         if self._in_pem:
+            self._pem_lines += 1
             end = _PEM_END.search(text)
-            if end is None:
+            if end is None and self._pem_lines <= _MAX_PEM_LINES:
                 return MASK
             self._in_pem = False
-            text = MASK + text[end.end() :]
+            text = MASK + text[end.end() :] if end is not None else text
         begin = _PATTERN_BY_KIND["pem-block"].search(text)
         if begin is not None:
             end = _PEM_END.search(text, begin.end())
             self._in_pem = end is None
+            self._pem_lines = 0
             text = text[: begin.start()] + MASK + ("" if end is None else text[end.end() :])
         for kind in _MASKED_KINDS:
             if kind == "url-credentials" and "://" not in text:  # skip the scan for the common line

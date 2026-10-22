@@ -143,8 +143,35 @@ class StreamedOutputTests(unittest.TestCase):
             def write(self, text: str) -> int:
                 raise BrokenPipeError
 
+        started = time.monotonic()
         with contextlib.redirect_stdout(Closed()):
             Process().execute([sys.executable, "-c", "print('x' * 200000)"])
+
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_an_abandoned_pipe_is_drained_without_writing_to_the_terminal_any_more(self) -> None:
+        with mock.patch.object(process_module, "_DRAIN_GRACE", 0.1):
+            out, _ = self.shown(lambda: Process().execute(["sh", "-c", "(sleep 0.5; echo late) & echo now"]))
+            time.sleep(1.0)
+
+        self.assertEqual(out, "now\n")
+
+    def test_ctrl_c_gives_the_child_a_moment_then_stops_it_and_propagates(self) -> None:
+        real_wait = subprocess.Popen.wait
+        interrupted: list[bool] = []
+
+        def wait(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+            if not interrupted:
+                interrupted.append(True)
+                raise KeyboardInterrupt
+            return real_wait(process, timeout)
+
+        with (
+            mock.patch.object(process_module, "_INTERRUPT_GRACE", 0.05),
+            mock.patch.object(subprocess.Popen, "wait", wait),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            Process().execute(["sleep", "5"])
 
     def test_a_character_the_terminal_cannot_encode_is_replaced_not_dropped_with_the_rest(self) -> None:
         raw = io.BytesIO()

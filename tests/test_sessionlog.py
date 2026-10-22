@@ -69,6 +69,11 @@ class MaskSecretsTests(unittest.TestCase):
             ["apply", "--token", "***", "--api-password=***", "--only", "x", "--secret", "--commit"],
         )
 
+    def test_a_value_that_starts_with_a_dash_is_masked_too(self) -> None:
+        argv = ["--password", "-hunter2", "--commit"]
+
+        self.assertEqual(sessionlog.masked_argv(argv), ["--password", "***", "--commit"])
+
 
 class LogCase(TempDirCase):
     """Runs things inside ``run_logged`` against a log directory under the test's temp dir."""
@@ -195,6 +200,14 @@ class SessionTextTests(LogCase):
         self.assertNotIn("MIIEvQ", log)
         self.assertNotIn("c2VjcmV0", log)
 
+    def test_a_pem_begin_that_never_ends_stops_hiding_lines_after_a_bound(self) -> None:
+        lines = [PEM_BEGIN, *(f"body {number}" for number in range(300)), "visible again"]
+
+        masked = mask_secrets("\n".join(lines)).splitlines()
+
+        self.assertEqual(masked[1], "***")
+        self.assertEqual(masked[-1], "visible again")
+
     def test_one_endless_line_is_cut_into_pieces_instead_of_recopied_on_every_write(self) -> None:
         def command() -> int:
             for _ in range(5):
@@ -206,6 +219,17 @@ class SessionTextTests(LogCase):
         pieces = [line for line in log.splitlines() if line.startswith("a")]
         self.assertGreater(len(pieces), 1)
         self.assertEqual(sum(len(piece) for piece in pieces), 1000000)
+
+    def test_the_cut_of_an_endless_line_never_splits_a_token(self) -> None:
+        def command() -> int:
+            sys.stdout.write("b" * 262140 + " " + TOKEN[:20])
+            sys.stdout.write(TOKEN[20:] + "\n")
+            return 0
+
+        log = self.logged(command)[3]
+
+        self.assertNotIn(TOKEN[:20], log)
+        self.assertNotIn(TOKEN[20:], log)
 
     def test_many_threads_writing_at_once_keep_every_line_whole(self) -> None:
         def command() -> int:
@@ -514,6 +538,38 @@ class PromptTests(LogCase):
         _, log = self.run_with_input("alice\nbob\ncarol\n", command)
 
         self.assertIn("\n> Name: alice\n> bob\n> carol\n", log)
+
+    def test_a_secret_asked_for_on_the_line_before_the_prompt_is_masked(self) -> None:
+        def command() -> int:
+            print("Enter your GitHub token:")
+            input("> ")
+            return 0
+
+        _, log = self.run_with_input("hunter2\n", command)
+
+        self.assertNotIn("hunter2", log)
+
+    def test_a_getpass_style_prompt_on_stderr_is_masked(self) -> None:
+        def command() -> int:
+            sys.stderr.write("Password: ")
+            sys.stdin.readline()
+            return 0
+
+        _, log = self.run_with_input("hunter2\n", command)
+
+        self.assertNotIn("hunter2", log)
+
+    def test_characters_read_one_at_a_time_become_one_line(self) -> None:
+        def command() -> int:
+            sys.stdout.write("Continue? ")
+            while sys.stdin.read(1) != "\n":
+                pass
+            return 0
+
+        _, log = self.run_with_input("yes\n", command)
+
+        self.assertIn("\n> Continue? yes\n", log)
+        self.assertNotIn("\n> y\n", log)
 
     def test_the_answer_to_a_password_or_secret_prompt_is_masked_whatever_it_looks_like(self) -> None:
         _, log = self.run_with_input("hunter2\n", lambda: (input("Wi-Fi password: "), 0)[1])

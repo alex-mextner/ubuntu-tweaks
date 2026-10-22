@@ -60,7 +60,7 @@ _ANSI = re.compile(
     r"|\x1b[@-Z\\-_=>]"  # two-byte sequences
 )
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")  # what is left after the escapes: BEL, backspace, a lone ESC
-_SECRET_FLAG = re.compile(r"token|password|secret", re.IGNORECASE)
+_SECRET_WORD = re.compile(r"token|password|secret", re.IGNORECASE)
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
 
 
@@ -93,14 +93,14 @@ def masked_argv(argv: Iterable[str]) -> list[str]:
     shown: list[str] = []
     hide_next = False
     for element in argv:
-        if hide_next and not element.startswith("-"):
+        if hide_next and not element.startswith("--"):  # a value may start with "-": argparse reads it as a flag
             shown.append("***")
             hide_next = False
             continue
         hide_next = False
         if element.startswith("-"):
             name, equals, _ = element.partition("=")
-            if _SECRET_FLAG.search(name):
+            if _SECRET_WORD.search(name):
                 if equals:
                     element = f"{name}=***"
                 else:
@@ -135,6 +135,10 @@ class _Sink:
         self._held = {"stdout": 0, "stderr": 0}
         self._maskers = {"stdout": SecretMasker(), "stderr": SecretMasker()}  # a PEM block never spans two streams
         self._broken = False
+        self._last_secretive = False  # the line before the answer asked for a secret
+        self._typing: str | None = None  # the answer being typed, once its first character was read
+        self._typing_prompt = ""
+        self._typing_secret = False
 
     def feed(self, stream: str, text: str) -> None:
         """Log ``text`` just written to ``stream``; the caller holds ``lock``."""
@@ -151,7 +155,13 @@ class _Sink:
             self._held[stream] += len(text)
             if self._held[stream] <= _MAX_PENDING:
                 return
-            complete = [self._take(stream)]  # one endless line (a minified file): log it in pieces
+            # One endless line (a minified file): log it in pieces, cut after a space so no token is split.
+            whole = self._take(stream)
+            cut = whole.rfind(" ") + 1 or len(whole)
+            complete = [whole[:cut]]
+            if cut < len(whole):
+                self._pending[stream].append(whole[cut:])
+                self._held[stream] = len(whole) - cut
         try:
             for raw in complete:
                 self._line(stream, raw)
@@ -160,15 +170,30 @@ class _Sink:
             self.fail(error)
 
     def typed(self, text: str) -> None:
-        """Log what was read from stdin: one ``> `` line per line, the prompt before it (the unfinished stdout
-        line, e.g. ``Q? ``) kept in front of the first. The answer to a prompt that asks for a token, password or
-        secret is logged as ``***``: what the user types there need not look like a secret to be one."""
+        """Log what was read from stdin as ``> <prompt><typed text>`` lines, the prompt being the unfinished stdout
+        line (``Q? ``); characters read one at a time are joined until the newline. An answer to a question that
+        mentions a token, password or secret (on the prompt line, the line before it or an unfinished stderr line,
+        where ``getpass`` writes) is logged as ``***``: what the user types there need not look like a secret."""
         with self.lock:
-            for line in text.splitlines():
-                prompt = self._take("stdout")
-                if _SECRET_FLAG.search(prompt):
-                    line = "***"
-                self.feed("stdout", f"> {prompt}{line}\n")
+            for piece in text.splitlines(keepends=True):
+                if self._typing is None:
+                    self._typing_prompt = self._take("stdout")
+                    self._typing_secret = bool(
+                        _SECRET_WORD.search(self._typing_prompt)
+                        or self._last_secretive
+                        or _SECRET_WORD.search("".join(self._pending["stderr"]))
+                    )
+                    self._typing = ""
+                self._typing += piece.rstrip("\r\n")
+                if piece.endswith("\n"):
+                    self._log_typed()
+
+    def _log_typed(self) -> None:
+        if self._typing is None:
+            return
+        answer = "***" if self._typing_secret else self._typing
+        prompt, self._typing = self._typing_prompt, None
+        self.feed("stdout", f"> {prompt}{answer}\n")
 
     def _take(self, stream: str) -> str:
         """The unfinished line of ``stream``, which is then empty."""
@@ -195,6 +220,7 @@ class _Sink:
     def footer(self, started: datetime, began: float, exit_code: int, outcome: str | None) -> None:
         """Flush the unfinished lines, then the end marker; the outcome line says how the run did not end normally."""
         with self.lock:
+            self._log_typed()
             for stream in ("stdout", "stderr"):
                 rest = self._take(stream)
                 if rest and not self._broken:
@@ -236,6 +262,7 @@ class _Sink:
         line = strip_terminal_text(raw)
         if not line and raw.strip("\r"):  # a redraw that erased itself (spinner cleanup): not a blank line
             return
+        self._last_secretive = bool(_SECRET_WORD.search(raw))
         prefix = ERROR_PREFIX if stream == "stderr" else ""
         self._file.write(f"{prefix}{self._maskers[stream].line(line)}\n")
 
@@ -289,14 +316,10 @@ class _Tee(_Delegating):
         self._name = name
 
     def write(self, text: str) -> int:
+        written = self._real.write(text)  # outside the lock: a stalled terminal must not stall the other stream
         with self._sink.lock:
-            written = self._real.write(text)
             self._sink.feed(self._name, text)
         return written
-
-    def writelines(self, lines: Iterable[str]) -> None:
-        for line in lines:
-            self.write(line)
 
     def flush(self) -> None:
         self._real.flush()
@@ -439,7 +462,7 @@ def set_command(name: str) -> None:
     sink = _active
     if sink is None:
         return
-    safe = _UNSAFE_NAME.sub("_", name) or "none"
+    safe = _UNSAFE_NAME.sub("_", str(name or "none")) or "none"  # never fail the command over a name
     with sink.lock:
         stamp = sink.path.name.split("-", 1)[0]
         for path in _unique_name(sink.directory, stamp, safe):
@@ -468,7 +491,7 @@ def note(key: str, value: str) -> None:
     """Add ``# key: value`` to the footer of this run's log (the profile directory, the machine...)."""
     if _active is not None:
         with _active.lock:
-            _active.notes[key] = " ".join(value.splitlines())  # a newline in a path must not forge footer lines
+            _active.notes[key] = " ".join(str(value).splitlines())  # a newline in a path must not forge footer lines
 
 
 def _exit_status(code: object) -> int:
@@ -495,7 +518,7 @@ def run_logged(argv: Sequence[str], command: Callable[[], int]) -> int:
     sys.stderr = cast(TextIO, _Tee(real_err, "stderr", sink))
     if real_in is not None:
         sys.stdin = cast(TextIO, _StdinTee(real_in, sink))
-    _active = sink
+    previous_active, _active = _active, sink
     sigterm_installed = _install_sigterm()
     exit_code = 1
     outcome: str | None = None
@@ -519,7 +542,7 @@ def run_logged(argv: Sequence[str], command: Callable[[], int]) -> int:
     finally:
         if sigterm_installed:
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        _active = None
+        _active = previous_active
         sys.stdout, sys.stderr, sys.stdin = real_out, real_err, real_in
         if previous_env is None:
             os.environ.pop(SESSION_ENV, None)

@@ -1611,9 +1611,11 @@ place a dry run may write.
   runs and replaces each match by `***`. E-mail addresses, LAN IP addresses and 40-hex git object ids are **not**
   masked: they are not credentials, and the log exists to be analyzed (a commit id or a host in an error message
   is the evidence). In the `argv` header the value after a flag whose name contains `token`, `password` or
-  `secret` (`--token X` and `--token=X`) is `***` too, and so is what is typed at a prompt whose text contains one
-  of those words (a secret need not look like one). A line is held back until its newline arrives; a line of more
-  than 256 KiB is logged in pieces.
+  `secret` (`--token X` and `--token=X`; the value may start with `-`) is `***` too, and so is what is typed at a
+  prompt that, or the line before it, or an unfinished stderr line (where `getpass` writes), contains one of those
+  words (a secret need not look like one). A line is held back until its newline arrives; one of more than 256 KiB
+  is logged in pieces, cut after a space so a token is never split. A PEM block whose `END` never comes is masked
+  for at most 200 lines.
 - **Never breaks the command.** When the log cannot be created (no writable state directory, no `$HOME`) or a
   write fails (disk full, permissions), logging is switched off for the rest of the run and one warning line goes
   to stderr once; the command carries on and keeps its exit code.

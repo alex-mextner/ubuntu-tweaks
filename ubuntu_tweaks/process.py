@@ -108,8 +108,11 @@ def elevate(argv: Sequence[str]) -> list[str]:
     raise CommandError("root is required but neither sudo nor pkexec is installed")
 
 
-def _pump(pipe: IO[bytes], stream_name: str) -> None:
-    """Copy ``pipe`` to ``sys.<stream_name>`` chunk by chunk (not by line, so a prompt without a newline shows)."""
+def _pump(pipe: IO[bytes], stream_name: str, abandoned: threading.Event) -> None:
+    """Copy ``pipe`` to ``sys.<stream_name>`` chunk by chunk (not by line, so a prompt without a newline shows).
+
+    Once ``abandoned`` is set the caller has stopped waiting: the thread only drains, so it never writes to a
+    stream the interpreter is about to tear down."""
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     fd = pipe.fileno()
     shown = True
@@ -119,7 +122,7 @@ def _pump(pipe: IO[bytes], stream_name: str) -> None:
         except OSError:
             break
         text = decoder.decode(chunk, final=not chunk)
-        if text and shown:
+        if text and shown and not abandoned.is_set():
             stream = getattr(sys, stream_name)
             try:
                 try:
@@ -132,6 +135,7 @@ def _pump(pipe: IO[bytes], stream_name: str) -> None:
                 shown = False
         if not chunk:
             break
+    pipe.close()  # an abandoned pipe is released as soon as the last writer lets go of it
 
 
 def _feed(pipe: IO[bytes], data: bytes) -> None:
@@ -160,8 +164,9 @@ def run_streamed(
         stderr=subprocess.PIPE,
         env=environment,
     )
+    abandoned = threading.Event()
     readers = [
-        (threading.Thread(target=_pump, args=(pipe, name), daemon=True), pipe)
+        (threading.Thread(target=_pump, args=(pipe, name, abandoned), daemon=True), pipe)
         for pipe, name in ((process.stdout, "stdout"), (process.stderr, "stderr"))
         if pipe is not None
     ]
@@ -178,8 +183,11 @@ def run_streamed(
             with contextlib.suppress(subprocess.TimeoutExpired):
                 process.wait(_INTERRUPT_GRACE)
         if process.poll() is None:
-            with contextlib.suppress(PermissionError):  # a root child (sudo) cannot be signalled by us
+            try:
                 process.kill()
+            except PermissionError:  # a root child (sudo) cannot be signalled by us
+                pass
+            else:
                 process.wait()
         raise
     finally:
@@ -190,6 +198,7 @@ def run_streamed(
                 continue
             reader.join(max(0.0, deadline - time.monotonic()))
             if reader.is_alive():  # a grandchild still holds the pipe open
+                abandoned.set()  # its pump stops writing to the terminal: it may outlive the interpreter's streams
                 _abandoned.append(pipe)
             else:
                 pipe.close()
