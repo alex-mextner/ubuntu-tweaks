@@ -1,3 +1,4 @@
+# installed by ubuntu-tweaks/memguard -> /usr/local/lib/memguard/memguard_swap.py
 """memguard swap hygiene: config, readers, the drain decision and the drain state file.
 
 One definition shared by `swap-drain` (the root oneshot that drains, started by
@@ -63,38 +64,54 @@ DEFAULTS = {
     "abort_avail_pct": 12.0,
     "abort_psi_full_avg10": 5.0,
     "abort_after_min": 15,  # a drain running longer than this is aborted
+    # trigger: the memguard daemon starts swap-drain.service between timer runs (seam
+    # `swap_drain_trigger`) once the drain conditions have held without a break
+    "trigger": True,
+    "trigger_stable_s": 300,  # the drain conditions must hold this long without a break
+    "trigger_retry_min": 10,  # at most one start per this many minutes
 }
 
 
+def same_type(default, value):
+    """True when `value` may replace `default`: bools only for bools, int/float for numbers
+    (never a bool), lists of str for lists, str otherwise. memguard_config judges the
+    daemon's sections with the same rule."""
+    if isinstance(default, bool):
+        return isinstance(value, bool)
+    if isinstance(default, (int, float)):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(default, list):
+        return isinstance(value, list) and all(isinstance(v, str) for v in value)
+    return isinstance(value, str)
+
+
+def apply_section(defaults, table, where, name="swap", base=None):
+    """`table` (a parsed TOML table) over `base` (default: `defaults`), every key known to
+    `defaults` and of its type (same_type). Raises ValueError naming the first offending key;
+    memguard_config applies the same rule to the daemon's sections."""
+    if not isinstance(table, dict):
+        raise ValueError(f"{where}: [{name}] must be a table, got {type(table).__name__}")
+    cfg = dict(defaults if base is None else base)
+    for key, value in table.items():
+        if key not in defaults:
+            raise ValueError(f"{where}: unknown [{name}] key {key!r}")
+        if not same_type(defaults[key], value):
+            raise ValueError(f"{where}: [{name}] {key} = {value!r} has the wrong type")
+        cfg[key] = value
+    return cfg
+
+
 def load_config(path=None):
-    """[swap] of memguard.toml over DEFAULTS. A missing file means defaults; a key of the
-    wrong type is an error (a typo must not silently disable a safety threshold)."""
+    """[swap] of memguard.toml over DEFAULTS. A missing file means defaults; an unknown key
+    or one of the wrong type is an error (a typo must not silently disable a safety
+    threshold)."""
     path = path or CONFIG_PATH
-    cfg = dict(DEFAULTS)
     try:
         with open(path, "rb") as f:
             data = tomllib.load(f)
     except FileNotFoundError:
-        return cfg
-    swap = data.get("swap", {})
-    if not isinstance(swap, dict):
-        raise ValueError(f"{path}: [swap] must be a table, got {type(swap).__name__}")
-    for key, value in swap.items():
-        if key not in DEFAULTS:
-            raise ValueError(f"{path}: unknown [swap] key {key!r}")
-        default = DEFAULTS[key]
-        if isinstance(default, bool):
-            ok = isinstance(value, bool)
-        elif isinstance(default, (int, float)):
-            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
-        elif isinstance(default, list):
-            ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
-        else:
-            ok = isinstance(value, str)
-        if not ok:
-            raise ValueError(f"{path}: [swap] {key} = {value!r} has the wrong type")
-        cfg[key] = value
-    return cfg
+        return dict(DEFAULTS)
+    return apply_section(DEFAULTS, data.get("swap", {}), path)
 
 
 # ----------------------------------------------------------------------------- readers
@@ -268,6 +285,38 @@ def watchdog_trip(snap, cfg, elapsed_s):
     if elapsed_s > cfg["abort_after_min"] * 60:
         return f"running {elapsed_s / 60:.0f} min > {cfg['abort_after_min']:g} min"
     return None
+
+
+class DrainTrigger:
+    """The daemon's event-driven trigger: fire once the drain conditions have held for
+    trigger_stable_s without a break (a spike, pressure or a fall resets the clock), no drain
+    runs, the drain's cooldown is over and the last start is trigger_retry_min old.
+    `now` is monotonic (stability), `wall` epoch (the state file's cooldown)."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.ok_since = None
+        self.last_fire = None
+
+    def update(self, now, wall, snap, fall_gb_per_min, state, draining):
+        cfg = self.cfg
+        if not cfg["trigger"] or draining:
+            self.ok_since = None
+            return None
+        devices, skip = memory_decision(snap, cfg, fall_gb_per_min, state, wall)
+        if skip:
+            self.ok_since = None
+            return None
+        if self.ok_since is None:
+            self.ok_since = now
+        if now - self.ok_since < cfg["trigger_stable_s"]:
+            return None
+        if self.last_fire is not None and now - self.last_fire < cfg["trigger_retry_min"] * 60:
+            return None
+        self.last_fire = now
+        return f"conditions held {now - self.ok_since:.0f} s: {describe(snap)}, would drain " + ", ".join(
+            f"{d.name} {mb(d.used_kb)}" for d in devices
+        )
 
 
 # ----------------------------------------------------------------------------- state file

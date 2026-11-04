@@ -1,0 +1,14 @@
+# installed by ubuntu-tweaks/memguard -> /etc/systemd/system/docker-limited.slice
+# Cap for all containers: install.sh sets "cgroup-parent": "docker-limited.slice" in
+# /etc/docker/daemon.json (docker is not restarted by the installer, that would stop the
+# containers; status.sh reports the pending restart). 6 testcontainers took 26 GB in 2 min
+# on 2026-10-10.
+[Unit]
+Description=memguard: memory cap for docker containers
+Documentation=https://github.com/alex-mextner/ubuntu-tweaks/blob/main/docs/specs/memguard.md
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=6G
+MemoryMax=8G
+MemorySwapMax=1G
