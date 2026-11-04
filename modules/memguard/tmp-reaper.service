@@ -1,0 +1,12 @@
+# installed by ubuntu-tweaks/memguard -> /etc/systemd/system/tmp-reaper.service
+# Started by tmp-reaper.timer (30 min after activation, then every 6 h). Deletes idle
+# uid-1000 scratch under /tmp (tmpfs) so its pages stop cycling through swap; never signals.
+[Unit]
+Description=Delete idle uid-1000 scratch under /tmp (tmpfs) so it stops cycling through swap
+Documentation=https://github.com/alex-mextner/ubuntu-tweaks/blob/main/docs/specs/memguard.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tmp-reaper
+Nice=10
+IOSchedulingClass=idle

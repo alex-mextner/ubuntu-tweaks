@@ -1,0 +1,16 @@
+# installed by ubuntu-tweaks/memguard -> /etc/systemd/user/memguard-dialog.service
+# The out-of-memory dialog: one per graphical session, talks to memguard.service over
+# /run/memguard/sock (the user must be in group memguard). It stays running with its window
+# hidden and shows it on the daemon's next freeze; docs/specs/memguard.md § Dialog.
+[Unit]
+Description=memguard out-of-memory dialog
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/libexec/memguard/dialog
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

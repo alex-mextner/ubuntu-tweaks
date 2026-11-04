@@ -60,8 +60,8 @@ paused and the user picks what to quit. That is the behavior requested here.
   dialog, kill as a last resort, capture hangs, keep swap usable. It is public and generic.
 - No agent knowledge lives here. Nothing in this repo knows what `omp`, `omp-steer`,
   `tg-ctl` or a "session" is. Agent-specific behavior arrives through the policy extension
-  point (`policy.d`) and is owned by rig; agent CLIs are owned by agent-tools (see *Cross-repo
-  split*).
+  point (`policy.d`): the policy file and agent CLIs are agent-tools', rig provisions them
+  (see *Cross-repo split*).
 - Hardware-specific fixes are not tweaks; they are a per-machine profile (`machines/`).
 - Not covered: the kernel panic/GPU investigation itself (OPEN-ISSUES #2, #5), shutdown
   debugging (#4).
@@ -74,7 +74,7 @@ Five layers, each useful alone; any one would have shortened the 10-11 incident.
 |---|---|---|
 | L1 admission | pre-command hooks refuse heavy local runs | agent-tools |
 | L2 containment | per-session scopes with `MemoryHigh/Max`, `docker-limited.slice` | rig (sessions), here (docker) |
-| L3 steer/freeze | `memguard` daemon: warn → freeze → dialog → auto-resume | here |
+| L3 steer/freeze | `memguard` daemon: warn → freeze → dialog → auto-resume; on Linux the single memory-steer channel (agent steers leave through `policy.d` hooks) | here |
 | L4 kill | systemd-oomd swap/pressure kill, earlyoom | here |
 | L5 forensics | hang-capture: lockup → panic → kdump, watchdog, probe, after-hang | here |
 
@@ -83,9 +83,20 @@ Five layers, each useful alone; any one would have shortened the 10-11 incident.
 `/usr/local/sbin/memguard`, python3 stdlib only, root, unit `memguard.service`
 (`Nice=-10`, `OOMScoreAdjust=-900`, `MemoryMin=256M`, `LimitMEMLOCK=infinity` with
 `mlockall`, `CPUWeight=500`, `IOWeight=500`, `Restart=always`): it must keep sampling while
-everything else thrashes. 2 s tick; one pass over `/proc` plus `memory.current` of every
+everything else thrashes. One daemon per state directory: `start` takes a non-blocking
+`flock` on `/run/memguard/daemon.lock`; a second daemon exits 1 with `memguard: another
+daemon holds <lock>`. A bare `memguard` with no verb from a non-root shell prints the usage
+and exits 2 instead of trying to be a daemon. 2 s tick; one pass over `/proc` plus `memory.stat`/`memory.swap.current` of every
 accounted cgroup; `/proc/meminfo` and `/proc/pressure/memory` each tick. The baseline is
-today's `mem-sentinel.py`; its heuristics and defaults carry over unchanged, renamed from
+agent-tools `ops/mem-sentinel/mem_sentinel.py` at 0fe9f4a (PR #888), not the earlier
+hand-rolled copy. Its corrections carry over: a unit's footprint is `anon + shmem` from
+`memory.stat` plus `memory.swap.current`, never `memory.current`, which counts reclaimable
+page cache. Per-unit warnings fire only while the machine is short (avail < `low_avail_pct`
+or falling at `fall_gb_per_min`). (d) blames the unit holding the most swap. Kill advice
+never names a unit's leader or a protected pid. A repeat waits out a cooldown and re-checks
+its reason. The open agent-tools #889 items carry over too: per-process `VmSwap` for trees,
+bounded hook output, log fsync off the sampling thread. The unit is `Type=notify` with
+`WatchdogSec=30` and pings once per tick. Heuristics and defaults are renamed from
 `MEM_SENTINEL_*` env vars to `/etc/memguard/memguard.toml`:
 
 ```toml
@@ -102,9 +113,14 @@ top_abs_gb = 8
 growth_gb = 4                 # (b) class grew ≥ 4 GB within growth_window_s
 growth_window_s = 30
 fall_gb_per_min = 6           # (c) MemAvailable falling ≥ 6 GB/min → fastest-growing class
-swapfree_pct = 30             # (d) SwapFree < 30 % → largest class
+swapfree_pct = 30             # (d) SwapFree < 30 % → the class holding the most swap (≥ swap_blame_gb)
+swap_blame_gb = 0.5           #     (d) names only a class that itself holds this much swap: on a full
+                              #     swap the largest class is often not the one swapped out
 class_max_gb = 16             # (e) one class ≥ 16 GB
 notify_cooldown_s = 180       # per class and per notify target
+repeat_cooldown_s = 900       # a notify with the same reasons and the same footprint (± repeat_delta_gb)
+repeat_delta_gb = 1           # as the last one to that class says nothing new: hold it this long
+kill_min_gb = 0.5             # a child below this anon RSS is not worth naming as the process to kill
 
 [critical]                    # heuristic f
 avail_pct = 10                # avail < 10 % (~1 min above earlyoom's 4 %)
@@ -119,15 +135,15 @@ install step renders the merged file. `memguard-dialog` reads the same file for 
 
 #### Units of accounting
 
-A **unit** is a cgroup under `/sys/fs/cgroup`; memory is `memory.current`, membership is
+A **unit** is a cgroup under `/sys/fs/cgroup`; memory is its footprint (`anon + shmem` from `memory.stat` plus `memory.swap.current`), membership is
 `cgroup.procs`. Enumerated each tick, deepest leaf wins, every pid counted once:
 
 - user session: `user.slice/user-<uid>.slice/user@<uid>.service/app.slice/app-*.scope`
   (GNOME launches every app in one: `app-gnome-<app-id>-<pid>.scope`, flatpak
   `app-flatpak-<app-id>-<pid>.scope`, snap `snap.<name>.*.scope`) and any scope under a slice
   a policy class matches (e.g. rig's `omp.slice/omp-*.scope`);
-- system: `system.slice/docker-*.scope` (and `docker-limited.slice/*`), `system.slice/*.service`
-  only when a class names it;
+- system: `system.slice/docker-*.scope` (and `docker.slice/docker-limited.slice/docker-*.scope`
+  — a hyphenated slice nests under its parent), `system.slice/*.service` only when a class names it;
 - legacy fallback: a pid named by a class (`comm`/`cmdline` regex) that sits in no matched
   scope is accounted as a process tree (pid + descendants not already inside a matched
   scope). This is mem-sentinel's "legacy omp pid" path and stays for sessions started
@@ -145,19 +161,37 @@ a `[[class]]` with the same `name` replaces the earlier one (later/user wins). P
 ```toml
 [[class]]
 name = "desktop-app"
-match = { cgroup = "user.slice/*/app.slice/app-*.scope" }     # glob on the cgroup path
+match = { cgroup = "user.slice/*/*/app.slice/app-*.scope" }     # glob on the cgroup path
 display = { resolver = "desktop-app" }                         # icon + name from .desktop
-[[class.actions]]
-stage = "warn";     do = "notify"                              # desktop notification
-[[class.actions]]
-stage = "critical"; do = "freeze"
+actions = [
+  { stage = "warn",     do = "notify" },                       # desktop notification
+  { stage = "critical", do = "freeze" },
+]
+
+[[class]]
+name = "snap-app"                                              # snap.<name>.*.scope; app-* must
+match = { cgroup = "user.slice/*/*/app.slice/snap.*.scope" }    # not widen to *.scope (terminal
+display = { resolver = "desktop-app" }                         # spawn scopes would be frozen)
+actions = [
+  { stage = "warn",     do = "notify" },
+  { stage = "critical", do = "freeze" },
+]
 
 [[class]]
 name = "docker"
 match = { cgroup = "system.slice/docker-*.scope" }
 display = { resolver = "exec", exec = "/usr/local/libexec/memguard/docker-name" }
-[[class.actions]]
-stage = "critical"; do = "freeze"
+actions = [
+  { stage = "critical", do = "freeze" },
+]
+
+[[class]]
+name = "docker-limited"                                        # cgroup-parent set by install
+match = { cgroup = "docker.slice/docker-limited.slice/docker-*.scope" }   # a hyphenated slice nests under docker.slice/
+display = { resolver = "exec", exec = "/usr/local/libexec/memguard/docker-name" }
+actions = [
+  { stage = "critical", do = "freeze" },
+]
 
 [[class]]
 name = "protected"
@@ -165,10 +199,20 @@ match = { comm = "^(gnome-shell|pipewire|wireplumber|sshd|tailscaled|systemd.*|d
 protect = true                                                 # never frozen or killed
 ```
 
-- `match`: any of `cgroup` (glob, relative to `/sys/fs/cgroup`), `comm` (regex on
+- `match`: any of `cgroup` (glob, relative to `/sys/fs/cgroup`, `glob.glob(recursive=True)`
+  semantics: `*` stays within one path segment, `**` spans segments, so `app-*.scope` never
+  matches a `vte-spawn-*.scope` nested in `app-org.gnome.Terminal.slice`), `comm` (regex on
   `/proc/<pid>/comm`), `cmdline` (regex on the joined cmdline), `uid`. All given keys must
   match. First matching class in merged order wins for a unit; `protect = true` classes are
-  evaluated first and remove their pids and cgroups from every other class.
+  evaluated first and remove their pids and cgroups from every other class. Precisely:
+  classify evaluates protect classes first, then ignore classes, then the remaining classes
+  in merged order (first match wins). A `cgroup` pattern may not contain a `..` segment or
+  otherwise leave the cgroup root (policy error): the root daemon writes `cgroup.freeze` /
+  `cgroup.kill` under the matched paths, so the sampler also drops a match whose real path is
+  outside the root and the writer never follows a symlink. Each class carries its `tier`
+  (`system` for `/etc/memguard/policy.d`, `user` for the per-user directory) and the owner
+  uid of its file: a user-tier class's `exec` (notify hook or display resolver) runs only as
+  that owner — it may match another user's unit, but never acts as that user.
 - `display`: how the dialog names a unit. Builtin `desktop-app` resolves the app id from the
   scope name (`app-gnome-<id>-…`, `app-flatpak-<id>-…`, `snap.<name>`) to its `.desktop` name
   and icon; builtin `cgroup-name` shows the scope name; `exec` runs the command with the
@@ -177,27 +221,39 @@ protect = true                                                 # never frozen or
 - `[[class.actions]]`: ordered by stage `warn | high | critical`; `do = notify | freeze |
   kill`. `warn` fires on heuristics a–e for that unit; `high` fires when the unit alone
   exceeds `class_max_gb` *and* avail < `low_avail_pct`; `critical` is machine-wide (f).
-  `notify` takes `exec = "<cmd>"` (default: the desktop notification via the dialog
-  service). The JSON on stdin is the extension point:
+  `notify` takes `exec = "<cmd>"` (default: `notify-send` with the desktop env borrowed from a
+  user process, as mem-sentinel does). The JSON on stdin is the extension point:
 
   ```json
-  {"stage": "warn", "class": "agents", "unit": "omp.slice/omp-4242-1760181234.scope",
+  {"schema": 1, "stage": "warn", "class": "agents", "unit": "omp.slice/omp-4242-1760181234.scope",
    "cgroup": "/sys/fs/cgroup/user.slice/…/omp-4242-1760181234.scope",
-   "pids": [4242, 4310], "rss": 9123456789, "growth_30s": 4521000000,
-   "top": [{"pid": 4310, "comm": "node", "rss": 3100000000}],
+   "pids": [4242, 4310], "leader": 4242, "footprint": 9123456789, "growth_30s": 4521000000,
+   "top": [{"pid": 4310, "comm": "node", "anon": 3100000000}],
    "machine": {"total": 51539607552, "avail": 9000000000, "fall_per_min": 6800000000,
-               "swap_free_pct": 12, "psi_full_avg10": 4.0}, "reasons": ["(b) grew 4.2 GB in 30 s"]}
+               "swap_free_pct": 12, "psi_full_avg10": 4.0}, "draining": false,
+   "reasons": ["(b) grew 4.2 GB in 30 s"]}
   ```
+
+  `reasons` is a JSON list of strings, one per heuristic that fired, each starting with its
+  `(a)`…`(e)` code. While a swap drain is active the daemon sends no warn hook for growth/fall; a hook that
+  still fires (the (a) and (e)-by-footprint gates) carries `"draining": true` and its last
+  reasons entry is `"swapoff in progress — not a leak"`.
 
   Rate-limited by `notify_cooldown_s` per unit; a repeat carries `"nth": 2`. Executed as
   the unit's uid (`runuser -u <user>` with the user's `PATH`/`HOME`, as mem-sentinel does),
-  off-thread, 40 s timeout, result logged.
-- `kill` sends `SIGKILL` to the cgroup (`cgroup.kill`) or the tree. No shipped policy uses
-  it; it exists so a user policy can make a class fail fast instead of freezing.
+  off-thread, 40 s timeout, result logged. This JSON is a public interface for private
+  consumers (agent-tools): `schema` is bumped on any incompatible change. A hook that does
+  not know the version exits non-zero, and that counts as "no channel" (see the 2026-10-13
+  requirement below).
+- `kill` (the automatic action, R4) sends `SIGKILL` to the unit's heaviest non-leader,
+  non-protected child; `cgroup.kill` only for an orphan scope (no leader started from outside,
+  no protected pid). No shipped policy uses it; it exists so a user policy can make a class
+  fail fast instead of freezing.
 
-How rig plugs in (owned by rig, documented here as the reference use of the extension
-point): `~/.config/memguard/policy.d/50-agents.toml` matches
-`cgroup = "user.slice/*/omp.slice/omp-*.scope"`, `display.exec = "tg-ctl omp-live status
+How the agent side plugs in (content and CLIs owned by agent-tools, dropped by `rig apply`;
+documented here as the reference use of the extension point):
+`~/.config/memguard/policy.d/50-agents.toml` matches
+`cgroup = "user.slice/*/*/omp.slice/omp-*.scope"`, `display.exec = "tg-ctl omp-live status
 --memguard"` (name "agent session: CRYPT", detail = cwd/title), `warn → notify.exec =
 "omp-steer --memguard"` (delivers mem-sentinel's steer text into the owning session),
 `critical → freeze`. The daemon never sees those names.
@@ -208,7 +264,7 @@ point): `~/.config/memguard/policy.d/50-agents.toml` matches
 |---|---|---|
 | warn | a–e on a unit | the unit's `warn` actions (notify); status line in the log |
 | high | unit ≥ `class_max_gb` and avail < `low_avail_pct` | the unit's `high` actions; default policy: notify again with `nth` |
-| critical | avail < 10 % or PSI full avg10 > 20 | freeze non-protected units largest-first until projected avail ≥ 30 % (frozen units' `memory.current` is subtracted from "used" — freezing does not free memory, it stops the growth and the thrash); open the dialog; `logger -p user.crit`; GNOME notification if no dialog |
+| critical | avail < 10 % or PSI full avg10 > 20 | freeze non-protected units largest-first until projected avail ≥ 30 % (frozen units' footprint is subtracted from "used" — freezing does not free memory, it stops the growth and the thrash); open the dialog; `logger -p user.crit`; GNOME notification if no dialog |
 | recovered | avail ≥ 30 % for one full tick while units are frozen | start the countdown (30 s); on expiry `cgroup.freeze = 0` largest-last; a new critical cancels the countdown |
 
 Freeze = `echo 1 > <cgroup>/cgroup.freeze`; trees = `SIGSTOP` all pids. The daemon keeps
@@ -216,13 +272,21 @@ the frozen set in `/run/memguard/frozen.json` and re-applies it on restart, so a
 dialog crash never silently thaws a hog. Freezes and thaws are logged with unit, class,
 bytes and reason, and emitted on the socket.
 
-Kill layers below the daemon, unchanged from `mem-guard.sh`:
+Kill layers below the daemon, from `mem-guard.sh` (the swap-kill now gated on `/tmp`):
 
-- **systemd-oomd**: `/etc/systemd/system/-.slice.d/90-memguard.conf` `ManagedOOMSwap=kill`;
-  `/etc/systemd/oomd.conf.d/90-memguard.conf` `SwapUsedLimit=80%`,
+- **systemd-oomd**: `/etc/systemd/system/-.slice.d/90-memguard.conf` `ManagedOOMSwap=kill`
+  while `/tmp` is on disk, `ManagedOOMSwap=auto` (swap layer off for the root slice, pressure
+  layer untouched) while `/tmp` is a tmpfs holding > 2 GB — `install.sh` renders the drop-in
+  from `findmnt -bno FSTYPE,USED --target /tmp` and prints the reason, `status.sh` prints it
+  and reports a drop-in rendered for the other state as drift (see *Prerequisite: /tmp on
+  disk + zswap*); `/etc/systemd/oomd.conf.d/90-memguard.conf` `SwapUsedLimit=80%`,
   `DefaultMemoryPressureDurationSec=10s`. `ManagedOOMMemoryPressure=kill` is set per slice by
   whoever owns the slice (rig's `omp.slice` at 40 %); the policy may list slices under
-  `[oomd] pressure_kill = ["…"]` and the install step writes the drop-ins.
+  `[oomd] pressure_kill = ["…"]` and the install step writes the drop-ins. A name must be a
+  plain `*.slice` unit name (`[A-Za-z0-9_.:@-]+.slice`; anything else is a policy error, since
+  the name becomes a root-written path); a slice the system manager does not know
+  (`systemctl show -p LoadState` ≠ `loaded`: a user manager's, like `omp.slice`) gets no
+  system drop-in, only a warning — its owner carries the setting.
 - **docker-limited.slice**: `MemoryHigh=6G`, `MemoryMax=8G`, `MemorySwapMax=1G`;
   `/etc/docker/daemon.json` `cgroup-parent` merged in (other keys kept); docker is never
   restarted by the installer (it would stop containers) — `status` reports the pending restart.
@@ -258,7 +322,11 @@ The window (like macOS "Your system has run out of application memory"):
 ```
 
 - Rows are the frozen units largest first, name and detail from the class `display`.
-  `Quit` = `kill <unit>` (confirmation only for `protect`-less classes whose display says it
+  `Quit` = `kill <unit>`: the user's decision, so the whole unit goes — `cgroup.kill` after the
+  same membership/identity re-checks as the orphan path (a unit holding a protected pid is
+  never `cgroup.kill`ed: every other member is `SIGKILL`ed by literal pid; a tree is `SIGKILL`ed
+  per pid with the record's start-time check) — unlike the automatic `critical → kill`, which
+  spares the leader. (Confirmation only for `protect`-less classes whose display says it
   has unsaved state: not in v1 — one click, as macOS). `Resume` thaws that unit even while
   avail < 30 %; the daemon may refreeze it on the next critical tick (logged, row returns).
 - The footer bar is live from `state` events; the countdown shows once recovered; `Cancel
@@ -281,7 +349,7 @@ The window (like macOS "Your system has run out of application memory"):
 | `status` | machine line (avail, swap free, PSI, fall rate) + units ranked by bytes with class and stage |
 | `frozen` | frozen units with age and countdown |
 | `resume <unit>` / `resume all` | thaw |
-| `kill <unit>` | `SIGKILL` the cgroup/tree |
+| `kill <unit>` | `SIGKILL` the whole unit — every process, leader included (`cgroup.kill`, or per pid when a protected pid lives inside / for a tree); prints the pids covered, or `nothing to kill: the unit's processes are gone` |
 | `test` | asks the daemon to run the dialog path on a synthetic unit (a 64 MB scope the daemon creates, freezes and lists) — no memory pressure needed |
 
 Exit codes: 0 ok, 1 daemon unreachable, 2 unknown unit.
@@ -349,8 +417,10 @@ files. Installed by `modules/hang-capture/install.sh` (root, idempotent):
   - `heavy-lock`: a shared non-blocking `flock` on every `heavy_locks` path (default none;
     the lock files heavy runs are queued with) succeeds. The drain
     holds it until it ends, so a queued `flock <lockfile> <cmd>` waits for the
-    drain instead of starting in the middle of it. Lock files are never created (with
-    `fs.protected_regular=2` a root-owned file in `/tmp` would lock the user out) and never
+    drain instead of starting in the middle of it. A lock file missing after a boot is
+    created first, as `user` and never as root (with `fs.protected_regular=2` a root-owned
+    file in `/tmp` would lock the user out), so the drain can hold it; a lock that cannot be
+    created or opened (a symlink, not a regular file) skips the drain. Locks are never
     opened through a symlink. The unit has no `PrivateTmp=`.
   - One exclusive lock `/run/memguard/swap-drain.lock` covers every caller (in the root-owned
     state dir, not sticky `/run/lock`, where any user could pre-create it); a second request
@@ -466,6 +536,42 @@ files. Installed by `modules/hang-capture/install.sh` (root, idempotent):
   - `journalctl -t swap-drain` has one line per decision (`skip <reason>: …` or
     `drain start: …`, then `drain done|aborted in Ns …`).
 
+The daemon exposes one seam for the gated drain: `Daemon.swap_drain_trigger(sample) -> bool`,
+called once per tick after the stage step; it feeds `memguard_swap.DrainTrigger` when that
+class is importable (ported from 67b165d) and starts `swap-drain.service` through
+`memguard_swap`'s state-file contract; it returns False when the class is absent. The daemon
+reads `/run/memguard/swap-drain.json` every tick: an active drain (`active_drain`) marks the
+sample `draining`.
+
+#### Swap hygiene v2 (2026-10-15 refill cycle)
+
+Swap was 100 % full again (≈15.4 GB user-1000 + 1.8 GB system.slice) with ~25 GB free and
+no cgroup `memory.high`/`memory.max` forcing it: the biggest omp scope sat at 2.7 GB of 12 GB,
+the parent slices are unlimited. Cause: short spikes (allocstall ≈30k, PSI memory some
+avg300 > 0, kswapd scanning ≈4.6k pages/s) start global reclaim — helped by
+`vm.watermark_boost_factor=15000` and MGLRU — which swaps out idle anon heaps and `/tmp`
+tmpfs pages (Shmem ≈5.3 GB resident, ≈2 GB of tmpfs already in swap; `/tmp` is a 24 GB
+tmpfs with >19k agent scratch entries). `swap-drain` only moves those pages back into RAM;
+nothing is freed, so the next spike pushes them out again (503 GB out / 464 GB in over 4 days
+of uptime). Installer: `modules/memguard/install.sh` (Task 11a); `root-fixes/swap-hygiene2.sh`
+was the hand-run original.
+
+- `/etc/sysctl.d/93-memguard-reclaim.conf`: `vm.watermark_boost_factor = 0`. Boost reclaim
+  raised kswapd's target after fragmentation events and reclaimed with 25 GB free; the
+  normal min/low/high watermarks still apply.
+- `/usr/local/sbin/tmp-reaper` + `tmp-reaper.service` (oneshot, `Nice=10`, idle I/O) +
+  `tmp-reaper.timer` (`OnActiveSec=30min`, `OnUnitActiveSec=6h`). Deletes entries directly
+  under `/tmp` owned by uid 1000 whose whole tree is idle for > `TMP_REAPER_HOURS` (12 h,
+  mtime, plus atime for non-directories — directory atime is refreshed by the scan itself),
+  skipping names matching
+  `^(\.X11-unix|\.ICE-unix|\.font-unix|systemd-|snap-|tmux-|ssh-|dbus-|\.omp|omp-|hp-|h546|hang-|memguard)`,
+  mountpoints, trees containing inodes of another uid, and anything a process holds via an
+  fd, cwd or mmap (`/proc/*/{fd,cwd,map_files}` scan). One summary line (count, bytes) to the
+  journal; `--dry-run` lists candidates. `OnActiveSec` rather than `OnBootSec`: a monotonic
+  `OnBootSec` already elapsed on a days-old boot fires the moment the timer is enabled, i.e.
+  inside the installer; the installer only prints `tmp-reaper --dry-run | tail -15` so the
+  first real deletion happens 30 min later at the timer.
+
 ### Real-root verification of the system installers (ticket #26)
 
 Tests run both installers against a fake root and never as root:
@@ -541,6 +647,11 @@ Requirements of this laptop, each a file in the profile and a check in its `stat
   (+ `.timer`, script `/usr/local/sbin/gnome-shell-leak-guard`),
   `/etc/default/grub.d/kdump-tools.cfg`. `90-usb-stability.rules` is *not* on disk: it was
   never applied.
+- **`/tmp` on disk and zswap** (modules `tmp-on-disk` and `zswap`, finding 2026-10-17, see
+  *Prerequisite: /tmp on disk + zswap*): on this laptop both are part of the profile — the
+  44 GB box ran a 23 GB tmpfs `/tmp` full of agent scratch with no compression. `status.sh`
+  of each module is the check; memguard's swap-kill layer stays `auto` until `tmp-on-disk`
+  has taken effect.
 
 ### `apple-hid-battery` — Magic Keyboard / Trackpad battery livepatch
 
@@ -608,9 +719,11 @@ is the same step by hand.
 
 | Module | Files → target |
 |---|---|
-| `modules/memguard/` | `memguard.py` → `/usr/local/sbin/memguard`; `memguard.service` → `/etc/systemd/system/`; `memguard.toml` → `/etc/memguard/memguard.toml`; `policy.d/10-desktop.toml`, `20-docker.toml`, `00-protected.toml` → `/etc/memguard/policy.d/`; `memguard-dialog.py` → `/usr/local/libexec/memguard/dialog`; `memguard-dialog.service` → `/etc/systemd/user/`; `memguard` (CLI) → `/usr/local/bin/memguard`; `docker-name` → `/usr/local/libexec/memguard/`; `earlyoom.default` → `/etc/default/earlyoom`; `oomd/-.slice.conf` → `/etc/systemd/system/-.slice.d/90-memguard.conf`; `oomd/oomd.conf` → `/etc/systemd/oomd.conf.d/90-memguard.conf`; `docker-limited.slice` → `/etc/systemd/system/`; `92-memguard.sysctl.conf` → `/etc/sysctl.d/92-memguard.conf`; `swap-drain` → `/usr/local/sbin/`, `swap-drain.service` → `/etc/systemd/system/` (no timer); `memguard_swap.py` → `/usr/local/lib/memguard/`; `50-memguard-swap-drain.rules` → `/etc/polkit-1/rules.d/`; `mem-sentinel`, `mem-sentinel.service` → `/usr/local/sbin/`, `/etc/systemd/system/` (until the daemon replaces it); `logrotate` → `/etc/logrotate.d/memguard` |
+| `modules/memguard/` | `memguard.py` → `/usr/local/sbin/memguard`; `memguard_{config,policy,sample,engine,actions,proto}.py` → `/usr/local/lib/memguard/`; `memguard_swap.py` → `/usr/local/lib/memguard/`; `memguard.service` → `/etc/systemd/system/`; `memguard.toml` → `/etc/memguard/memguard.toml`; `policy.d/10-desktop.toml`, `20-docker.toml`, `00-protected.toml` → `/etc/memguard/policy.d/`; `memguard-dialog.py` → `/usr/local/libexec/memguard/dialog`; `memguard-dialog.service` → `/etc/systemd/user/`; `memguard` → `/usr/local/bin/memguard`; `memguard-test.slice` nothing to install (transient); `docker-name` → `/usr/local/libexec/memguard/`; `earlyoom.default` → `/etc/default/earlyoom`; `oomd/-.slice.conf` → `/etc/systemd/system/-.slice.d/90-memguard.conf`; `oomd/oomd.conf` → `/etc/systemd/oomd.conf.d/90-memguard.conf`; `docker-limited.slice` → `/etc/systemd/system/`; `92-memguard.sysctl.conf` → `/etc/sysctl.d/92-memguard.conf`; `swap-drain{,.service,.timer}` → `/usr/local/sbin/`, `/etc/systemd/system/`; `tmp-reaper{,.service,.timer}` → `/usr/local/sbin/`, `/etc/systemd/system/`; `93-memguard-reclaim.sysctl.conf` → `/etc/sysctl.d/93-memguard-reclaim.conf`; `50-memguard-swap-drain.rules` → `/etc/polkit-1/rules.d/`; `logrotate` → `/etc/logrotate.d/memguard` |
 | `modules/hang-capture/` | `90-lockup-capture.conf`, `90-dirty-writeback.conf`, `91-hang-evidence.conf` → `/etc/sysctl.d/`; `hw-watchdog.service` → `/etc/systemd/system/`; `90-hw-watchdog.conf` → `/etc/systemd/system.conf.d/`; `90-hang.conf` → `/etc/systemd/journald.conf.d/`; `hang-probe.sh` → `/usr/local/sbin/hang-probe`; `hang-probe.service` → `/etc/systemd/system/`; `after-hang.sh` → `/usr/local/sbin/after-hang`; `logrotate` → `/etc/logrotate.d/hang-probe` |
 | `modules/apple-hid-battery/` | `livepatch_hid_battery_offset.c`, `Makefile` (source, in repo); `install.sh` builds the `.ko` per kernel with headers and installs it → `/lib/modules/<k>/updates/livepatch_hid_battery_offset.ko`, `/etc/modules-load.d/livepatch-hid-battery-offset.conf`; `install.sh --check` |
+| `modules/tmp-on-disk/` | `tmp-on-disk.conf` → `/etc/tmpfiles.d/tmp-on-disk.conf` (`q /tmp 1777 root root 10d`); `install.sh` masks `tmp.mount` (takes effect at the next boot; the running tmpfs is never unmounted); `status.sh` exit 0 once the file and the mask are in place, `! /tmp is still tmpfs: reboot required` informational |
+| `modules/zswap/` | rendered per kernel: `/etc/tmpfiles.d/zswap.conf` (`w` lines: `compressor zstd`, `zpool zsmalloc` only where `/sys/module/zswap/parameters/zpool` exists, `max_pool_percent 25`, `shrinker_enabled Y`, `enabled Y` last), `/etc/modules-load.d/zswap-deps.conf` with the backends (`zstd`, `zsmalloc`) that are loadable modules (`modinfo -F filename` ≠ `(builtin)`; no file when none is); `install.sh` applies the parameters live in that order; `status.sh` compares files and live values, prints them with `zswpout`/`zswpin` from `/proc/vmstat` |
 | `machines/msi-pulse-gl66/` | per-machine profile, applied only when `dmidecode -s system-product-name` matches `profile.toml` `match`: `90-usb-stability.rules` → `/etc/udev/rules.d/` (keep hubs, JMS578 bridge, both xHCI awake; never applied so far); `usb-storage-quirks.modprobe.conf`, `nvidia-runtime-pm.modprobe.conf` → `/etc/modprobe.d/` + `update-initramfs -u -k all`; `kernel-15.sh` (applied, current state: pins 7.0.0-15); `BIOS.md`; `inventory/` (see *Per-machine profile*) |
 
 Every installed file carries a header `# installed by ubuntu-tweaks/<module>`; `status.sh`
@@ -626,14 +739,17 @@ compares each with `cmp -s` (drift = modified) and checks units active/enabled.
 | Apple Magic Keyboard / Trackpad battery livepatch | ubuntu-tweaks | `modules/apple-hid-battery/` |
 | omp cgroup wrapper: `harness_wrappers` `cgroup:` option — scope `omp-<N>` in `omp.slice`, `MemoryHigh=12G`, `MemoryMax=20G`, `MemorySwapMax=2G`, `REVIEW_MAX_CONCURRENCY=2` env (`~/.config/environment.d/50-omp.conf`), `PI_INSTALL_DIR` redirect, in-scope re-exec guard, throwaway-scope probe | rig | replaces `~/.local/bin/omp` |
 | user unit `omp.slice` (`MemoryAccounting=yes`, `ManagedOOMMemoryPressure=kill`, `ManagedOOMMemoryPressureLimit=40%`) | rig | `~/.config/systemd/user/omp.slice` on `rig apply` |
-| `~/.config/memguard/policy.d/50-agents.toml` (match `omp.slice/omp-*.scope`, display via `tg-ctl omp-live status`, warn → `omp-steer`, critical → freeze) | rig | dropped on `rig apply` |
-| `omp-steer`, `who-ran`, `omp-supervisor` (`watch.sh`), `WATCHDOG.md`, hooks `runpod-offload-gate` and `heavy-op-memory-gate` (thresholds relative to MemTotal, machine-wide heavy-runner count) | agent-tools | CLIs and hooks |
+| `50-agents.toml` content (match `omp.slice/omp-*.scope`, display via `tg-ctl omp-live status --memguard`, warn → `omp-steer --memguard`, critical → freeze, `ignore` for short-lived dev daemons) | agent-tools | catalog file; dropped into `~/.config/memguard/policy.d/` by `rig apply` |
+| `omp-steer` (with `--memguard`: hook JSON on stdin, exit ≠ 0 when the session has no channel), `who-ran`, `omp-supervisor` (`watch.sh`), `WATCHDOG.md`, hooks `runpod-offload-gate` and `heavy-op-memory-gate` (thresholds relative to MemTotal, machine-wide heavy-runner count) | agent-tools | CLIs and hooks |
+| `tg-ctl omp-live status --memguard` (display hook) | tg-cli | CLI flag |
+| `sysmon`, the cross-platform dev resource monitor (macOS LaunchAgent, Linux `systemd --user`) | rig | exists (rig-cli#622); on a Linux host with memguard installed it sends no session memory steers of its own |
+| `ops/mem-sentinel`, the interim per-session sentinel | agent-tools | installed until memguard with the #888 port is installed, then deleted (agent-tools#892) |
 
 ### Testing
 
 - Unit (`python3 -m unittest`, TDD): policy merge (two dirs, later/user wins by `name`),
   class matching (cgroup glob, comm/cmdline regex, uid, protect precedence, first-match),
-  heuristics a–f on recorded `meminfo`/`memory.current` sequences, the stage machine
+  heuristics a–f on recorded `meminfo`/`memory.stat` sequences, the stage machine
   (warn → critical → freeze set largest-first until projected 30 % → recovered → countdown
   → thaw; critical during countdown cancels it), countdown cancel/resume over the socket
   protocol with a fake daemon, display resolvers with a fake `.desktop` dir.
@@ -666,7 +782,13 @@ Once `ubuntu-tweak apply --commit --only memguard,hang-capture` (or
 - `~/.local/bin/omp`, `~/.config/systemd/user/omp.slice`,
   `~/.config/environment.d/50-omp.conf` are replaced by rig's wrapper and units;
 - on disk: `mem-sentinel.service` disabled and removed, `/usr/local/sbin/mem-sentinel`
-  removed, `/etc/sysctl.d/92-mem-guard.conf` → `92-memguard.conf`,
+  removed (agent-tools then deletes `ops/mem-sentinel/`, agent-tools#892) — only once
+  `memguard.service` is active, its socket answers `memguard status`, *and* the owner's
+  `~/.config/memguard/policy.d` contributes at least one class (the agent policy mem-sentinel
+  stood in for); until then `install.sh` prints `mem-sentinel kept: no user policy class yet
+  (install the agent policy, then run install.sh again)` and exits 0, `status.sh` reports
+  `mem-sentinel: kept (no user policy)` as information, not drift,
+  `/etc/sysctl.d/92-mem-guard.conf` → `92-memguard.conf`,
   `/etc/systemd/system/-.slice.d/90-oomd-swap.conf` and `/etc/systemd/oomd.conf.d/90-mem-guard.conf`
   → the `90-memguard.conf` pair, `/var/log/hang-probe/sentinel.log` → `/var/log/memguard/`;
   the `install.sh` of each module performs these renames (idempotent) so nothing is lost on
@@ -674,6 +796,14 @@ Once `ubuntu-tweak apply --commit --only memguard,hang-capture` (or
 
 ## Decisions
 
+- **Placement (2026-10-15)**: the owner's rule is "rig/agent-tools = development; ubuntu-tweaks
+  = only Ubuntu; OS-level but applicable to macOS = maybe rig". Every mechanism here is
+  Linux- or GNOME-only (cgroup v2, `cgroup.freeze`, PSI, `swapoff`, polkit, oomd, earlyoom,
+  GTK4), and macOS has the same behavior built in, so the daemon stays here. The macOS-
+  applicable part, watching memory and nudging agents, is rig `sysmon`. Agent policy and CLIs
+  are agent-tools'. No component writes `/usr/local/sbin/mem-sentinel` except agent-tools'
+  installer, until memguard replaces it. Details, alternatives and the quorum:
+  [`2026-10-15-memory-pressure-split-design.md`](2026-10-15-memory-pressure-split-design.md).
 - **Freeze, not kill, at critical**: freezing stops growth and the thrash instantly and is
   reversible; the user decides what dies, as on macOS. Kill layers stay armed below it for
   the case where the daemon itself cannot run.
@@ -716,8 +846,8 @@ Once `ubuntu-tweak apply --commit --only memguard,hang-capture` (or
 
 - 19:5x: "WARNING #2, still growing" was sent with growth +0.0 GB, tree shrinking 9.8 -> 7.5 GB, avail 36.6 GB (79 %). Escalation (`nth`) MUST re-check the triggering reason on the current tick; a repeat notify without a live reason is a bug.
 - `fall_per_min` showed 6.8 GB/min while avail moved 36.4 -> 36.6 GB: compute the slope over the 60 s ring, report 0 when |delta avail| < 256 MB.
-- Tree accounting by RSS double-counts shared pages of omp + its subagents (7.5 GB for a tree whose top-3 sum to 0.7 GB): use PSS (`/proc/<pid>/smaps_rollup`) for process trees; cgroups already use `memory.current`.
-- The 2.4 GB spike was `tasklib.classify_server` (task-cli local model, on-demand, lives ~minutes): policy needs `ignore = { comm = "..." }` entries for known short-lived daemons; rig ships one for classify_server in `50-agents.toml`.
+- Tree accounting by RSS double-counts shared pages of omp + its subagents (7.5 GB for a tree whose top-3 sum to 0.7 GB): use PSS (`/proc/<pid>/smaps_rollup`) for process trees; cgroups use the `memory.stat` footprint (not `memory.current`, agent-tools#884).
+- The 2.4 GB spike was `tasklib.classify_server` (task-cli local model, on-demand, lives ~minutes): policy needs `ignore = { comm = "..." }` entries for known short-lived daemons; agent-tools' `50-agents.toml` (dropped by rig) carries one for classify_server; in this policy format that is a class with `ignore = true`: its pids and cgroups are removed from accounting the same way `protect` removes them from actions.
 
 ### 2026-10-13 22:04 critical: headless sessions are unreachable by steer
 
@@ -733,3 +863,33 @@ Once `ubuntu-tweak apply --commit --only memguard,hang-capture` (or
   `50-agents.toml` must treat a failed `notify.exec` as "unreachable".
 - The sentinel did fire at 40 % free (on 10-11 nothing fired at all): the heuristics work; the
   delivery channel was the gap.
+
+## Prerequisite: /tmp on disk + zswap (2026-10-17 finding)
+
+- Facts: Ubuntu 26.04 mounts `/tmp` as a 23 GB tmpfs (static `tmp.mount`); it held 19 GB of agent
+  scratch → Shmem 9.8 GB resident, the rest swapped out of the 16 GB swapfile → swap permanently
+  95-100 % used by *file* pages, not process pages. zswap off, no zram: zero compression. The
+  mem-guard.sh oomd layer (`-.slice ManagedOOMSwap=kill`, `SwapUsedLimit=80%`) therefore fired at
+  20:02:13 and swap-killed an agent session scope (omp-2247002) with 14 GB of RAM free.
+- Measure 1 (now, no reboot): `~/.cache/omp-supervisor/root-fixes/memory-now.sh` enables zswap
+  (zstd, 25 % pool, persisted via `/etc/tmpfiles.d/zswap.conf` + `/etc/modules-load.d/zswap-deps.conf`),
+  sets the `-.slice` drop-in to `ManagedOOMSwap=auto`, and runs the safe `tmp-reaper` (6 h).
+  Permanent form: `modules/zswap/` (same parameters, rendered per kernel — `zpool` only where
+  the parameter exists, modules-load only for backends that are loadable modules; live apply
+  in the order compressor → zpool → max_pool_percent → shrinker → enabled; `status.sh`
+  prints the live parameters and `zswpout`/`zswpin`). Its `install.sh` overwrites the
+  memory-now.sh files with the module's rendering (same content, `# installed by` header).
+- Measure 2 (next reboot): `systemctl mask tmp.mount` → `/tmp` is a plain 1777 directory on the
+  root fs; `/etc/tmpfiles.d/tmp-on-disk.conf` (`q /tmp 1777 root root 10d`) age-cleans it.
+  Permanent form: `modules/tmp-on-disk/` (`install.sh` masks the unit and installs the file;
+  the running tmpfs is never unmounted — `status.sh` says `reboot required` while `/tmp` is
+  still tmpfs, as information, not drift).
+- Rule for the memguard installer (implemented in `modules/memguard/files.sh`
+  `swap_kill_mode`): while `/tmp` is a tmpfs holding > 2 GB (`findmnt -bno FSTYPE,USED
+  --target /tmp`), render `ManagedOOMSwap=auto` (never `kill`) for `-.slice` and print the
+  reason; render `kill` when `/tmp` is on disk (any non-tmpfs filesystem) or a tmpfs holding
+  ≤ 2 GB. memory-now.sh's `90-oomd-swap.conf` is renamed to `90-memguard.conf` by the
+  existing migration step and then brought to the rendered content. After the reboot the
+  installed `auto` drop-in is drift for `status.sh`; re-running `install.sh` switches it to
+  `kill` and restarts systemd-oomd. Swap-kill on a swap full of tmpfs kills the wrong thing
+  by construction.

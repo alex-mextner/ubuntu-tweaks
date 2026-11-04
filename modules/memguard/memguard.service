@@ -1,0 +1,38 @@
+# installed by ubuntu-tweaks/memguard -> /etc/systemd/system/memguard.service
+# The memory-pressure guard (docs/specs/memguard.md § The memguard daemon). It must keep
+# sampling while everything else thrashes: high CPU/IO weight, protected from the kernel
+# OOM killer, 256M of memory guaranteed, mlockall allowed. Type=notify: READY=1 after the
+# first tick and WATCHDOG=1 once per tick, so a hung daemon is restarted. No After= on
+# multi-user.target: that would be a boot-ordering cycle with the WantedBy below.
+# install.sh renders the desktop user (SUDO_USER) into ExecStart: that user's
+# ~/.config/memguard/policy.d is the second policy directory. /run/memguard holds the socket
+# and the swap-drain state file: 0750 with group memguard so CLI users (in the group) reach
+# both; preserved across restarts because frozen.json (two-phase thaw) and swap-drain.json
+# must survive one.
+[Unit]
+Description=memguard: memory-pressure guard (warn, freeze, dialog, kill)
+Documentation=https://github.com/alex-mextner/ubuntu-tweaks/blob/main/docs/specs/memguard.md
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
+ExecStartPre=/usr/bin/chgrp memguard /run/memguard
+ExecStart=/usr/bin/python3 -u /usr/local/sbin/memguard --policy-dir /etc/memguard/policy.d --policy-dir /home/@USER@/.config/memguard/policy.d
+Environment=PYTHONUNBUFFERED=1
+RuntimeDirectory=memguard
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+Nice=-10
+OOMScoreAdjust=-900
+MemoryMin=256M
+LimitMEMLOCK=infinity
+CPUWeight=500
+IOWeight=500
+Restart=always
+RestartSec=5
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -203,16 +203,33 @@ class DryRunDecisions(Case):
 
     def test_heavy_lock_held_skips(self):
         lock = self.put("heavy.lock", "")
-        self.config(heavy_gate="", heavy_locks=[lock, self.path("absent.lock")])
+        self.config(heavy_gate="", heavy_locks=[lock])
         self.fixtures(avail_mb=27974, used_mb=15869)
-        self.assertEqual(self.run_drain().returncode, 0)  # free (and a missing file is fine)
+        self.assertEqual(self.run_drain().returncode, 0)  # free
         fd = os.open(lock, os.O_RDONLY)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)  # what `flock lock <cmd>` takes
         r = self.run_drain()
         self.assertEqual(r.returncode, 10)
         self.assertIn(f"skip heavy-lock: {lock} is held by a heavy run", r.stdout)
-        self.assertFalse(os.path.exists(self.path("absent.lock")), "heavy locks must never be created")
+
+    def test_missing_heavy_lock_is_provisioned_and_held(self):
+        """A lock file absent after boot is created as the configured user (0644; never a
+        root-owned file in sticky /tmp) so a heavy run queued after the drain started waits
+        for it instead of starting mid-drain; a path that cannot be created skips."""
+        absent = self.path("absent.lock")
+        self.config(heavy_gate="", heavy_locks=[absent], user=pwd.getpwuid(os.getuid()).pw_name)
+        self.fixtures(avail_mb=27974, used_mb=15869)
+        r = self.run_drain()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(os.path.isfile(absent), "the missing heavy lock is provisioned")
+        self.assertEqual(os.stat(absent).st_mode & 0o777, 0o644)
+        self.assertEqual(os.stat(absent).st_uid, os.getuid())
+        self.config(heavy_gate="", heavy_locks=[self.path("no-such-dir/x.lock")])
+        r = self.run_drain()
+        self.assertEqual(r.returncode, 10, r.stdout + r.stderr)
+        self.assertIn("skip heavy-lock:", r.stdout)
+        self.assertIn("cannot be created", r.stdout)
 
     def test_unopenable_heavy_lock_skips(self):
         self.fixtures(avail_mb=27974, used_mb=15869)
@@ -384,6 +401,39 @@ class Watchdog(Case):
         self.assertIn("stop requested (SIGTERM)", out)
         self.assertIn("TERM", self.calls())
 
+    def test_sigterm_during_decision_records_a_skip(self):
+        """SIGTERM while the decision is still running (heavy scan here; fall sampling on a
+        live run) after the cheap checks passed: the state file must say `skip stopped`, not
+        `drain` with no `last` to wait for, or `memguard swap-drain --wait` hangs."""
+        self.fixtures(avail_mb=27974, used_mb=15869)
+        slow_gate = self.put(
+            "slow_gate.py",
+            textwrap.dedent(f"""\
+            import time
+            from collections import namedtuple
+            R = namedtuple("R", "pid label")
+            def scan_live_runners():
+                open({self.path("scanning")!r}, "w").close()
+                time.sleep(5)
+                return []
+            def _max_live():
+                return 2
+            """),
+        )
+        self.config(heavy_gate=slow_gate, heavy_locks=[])
+        stub = self.stubs("exit 0")
+        proc = subprocess.Popen(self.drain_argv(*stub), stdout=subprocess.PIPE, text=True)
+        deadline = time.time() + 10
+        while not os.path.exists(self.path("scanning")) and time.time() < deadline:
+            time.sleep(0.05)
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=20)
+        self.assertEqual(proc.returncode, 10, out)
+        self.assertIn("stop requested (SIGTERM) before the drain started", out)
+        decision = self.state()["last_decision"]
+        self.assertEqual((decision["action"], decision["reason"]), ("skip", "stopped"))
+        self.assertFalse(os.path.exists(self.path("calls.log")), "no swapoff ran")
+
     def test_swapoff_error_is_not_done(self):
         self.fixtures(avail_mb=27974, used_mb=15869)
         stub = self.stubs("echo 'swapoff: /swap_new.img: swapoff failed: Invalid argument'; exit 255")
@@ -476,6 +526,69 @@ class Config(unittest.TestCase):
 
     def test_missing_file_is_defaults(self):
         self.assertEqual(ms.load_config("/nonexistent/memguard.toml"), ms.DEFAULTS)
+
+
+class Trigger(unittest.TestCase):
+    """DrainTrigger: the daemon's event-driven start of swap-drain.service (seam
+    `swap_drain_trigger`): the drain conditions must hold trigger_stable_s without a break."""
+
+    def snap(self, avail_mb=27974, used_mb=15869, full10=0.0):
+        return ms.Snapshot(
+            MEM_TOTAL_KB,
+            avail_mb * 1024,
+            SWAP_KB,
+            SWAP_KB - used_mb * 1024,
+            ms.parse_psi(psi(full10=full10)),
+            ms.parse_swaps(swaps(used_mb)),
+        )
+
+    def test_trigger_fires_after_stable_window(self):
+        t = ms.DrainTrigger(ms.DEFAULTS)
+        wall = 1_800_000_000
+        self.assertIsNone(t.update(0, wall, self.snap(), 0.0, {}, False))
+        self.assertIsNone(t.update(299, wall, self.snap(), 0.0, {}, False))
+        why = t.update(300, wall, self.snap(), 0.0, {}, False)
+        self.assertIn("conditions held 300 s", why)
+        self.assertIn("would drain /swap_new.img 15869M", why)
+
+    def test_trigger_resets_on_skip_or_drain(self):
+        wall = 1_800_000_000
+        t = ms.DrainTrigger(ms.DEFAULTS)
+        t.update(0, wall, self.snap(), 0.0, {}, False)
+        t.update(200, wall, self.snap(full10=3.0), 0.0, {}, False)  # pressure spike
+        self.assertIsNone(t.update(300, wall, self.snap(), 0.0, {}, False))
+        self.assertIsNone(t.update(499, wall, self.snap(), 0.0, {}, False))
+        self.assertIsNotNone(t.update(600, wall, self.snap(), 0.0, {}, False))
+        # never while a drain runs, MemAvailable falls or the drain's cooldown is on
+        for kwargs in ({"draining": True}, {"fall": 2.0}, {"state": {"last_drain_finished": wall - 300}}):
+            t = ms.DrainTrigger(ms.DEFAULTS)
+            for now in (0, 400, 800):
+                self.assertIsNone(
+                    t.update(
+                        now,
+                        wall,
+                        self.snap(),
+                        kwargs.get("fall", 0.0),
+                        kwargs.get("state", {}),
+                        kwargs.get("draining", False),
+                    ),
+                    kwargs,
+                )
+
+    def test_trigger_rate_limited(self):
+        t = ms.DrainTrigger(ms.DEFAULTS)
+        wall = 1_800_000_000
+        for now in (0, 299):
+            t.update(now, wall, self.snap(), 0.0, {}, False)
+        self.assertIsNotNone(t.update(300, wall, self.snap(), 0.0, {}, False))
+        self.assertIsNone(t.update(302, wall, self.snap(), 0.0, {}, False))  # retry interval
+        self.assertIsNone(t.update(300 + 599, wall, self.snap(), 0.0, {}, False))
+        self.assertIsNotNone(t.update(300 + 600, wall, self.snap(), 0.0, {}, False))
+
+    def test_trigger_off_switch(self):
+        t = ms.DrainTrigger({**ms.DEFAULTS, "trigger": False})
+        for now in (0, 400, 800):
+            self.assertIsNone(t.update(now, 0, self.snap(), 0.0, {}, False))
 
 
 class StateContract(unittest.TestCase):

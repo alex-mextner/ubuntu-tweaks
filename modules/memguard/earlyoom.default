@@ -1,0 +1,6 @@
+# installed by ubuntu-tweaks/memguard -> /etc/default/earlyoom
+# Kill layer below the daemon (spec § Stages, kill layers): earlyoom acts on MemAvailable
+# alone, i.e. in the thrash case where pressure-based oomd stalls. -m 4: below 4 % available,
+# -s 10: or below 10 % swap free; -r 60: report every minute; -n: notify. --prefer the usual
+# runaway dev processes, --avoid the session and memguard itself (the 00-protected.toml comm list).
+EARLYOOM_ARGS="-m 4 -s 10 -r 60 -n --prefer '(^|/)(pytest|python3?|node|bun|cc1plus|chrome|chromium|WebKitWebProcess)$' --avoid '(^|/)(gnome-shell|pipewire|wireplumber|sshd|tailscaled|systemd.*|dbus-.*|Xwayland|ptyxis|memguard.*)$'"

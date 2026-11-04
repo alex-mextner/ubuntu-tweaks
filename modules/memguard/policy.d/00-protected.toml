@@ -1,0 +1,5 @@
+# installed by ubuntu-tweaks/memguard -> /etc/memguard/policy.d/00-protected.toml
+[[class]]
+name = "protected"
+match = { comm = "^(gnome-shell|pipewire|wireplumber|sshd|tailscaled|systemd.*|dbus-.*|Xwayland|ptyxis|memguard.*)$" }
+protect = true                                                 # never frozen or killed
