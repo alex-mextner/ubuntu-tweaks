@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# installed by ubuntu-tweaks/memguard -> /usr/local/sbin/tmp-reaper (run by tmp-reaper.service)
+# tmp-reaper: delete stale uid-1000 scratch under /tmp (a 24 GB tmpfs) so its pages stop
+# cycling through swap. 2026-10-15: >19k agent scratch entries in /tmp; ~5 GB Shmem resident
+# and ~2 GB of tmpfs already in swap. Global reclaim swaps the idle tmpfs pages out, the hourly
+# swap-drain pulls them back, repeat. Nothing frees them except deleting the files.
+#
+#   tmp-reaper [--dry-run]        any other argument is a usage error (exit 2), never a sweep
+#   TMP_REAPER_ROOT   directory to sweep            (default /tmp)
+#   TMP_REAPER_HOURS  idle threshold, atime+mtime    (default 12)
+#   TMP_REAPER_UID    owner whose entries qualify    (default 1000)
+#   TMP_REAPER_AFTER_SELECT  optional command run after candidate selection, before the in-use
+#                     check and the deletions (test seam: open a file "late" and see it kept);
+#                     ignored under systemd (JOURNAL_STREAM set): the unit runs nothing but itself
+#
+# An entry directly under ROOT is deleted when ALL hold: owned by UID (every inode in the tree),
+# nothing in the tree accessed or modified within HOURS, name not in the keep list, no mountpoint
+# at or below it, every directory in it readable (else we cannot judge it), and no process has
+# an fd / cwd / mmap on anything inside it. It deletes files only; it never signals a process.
+#
+# Cost: no per-entry forks — one find over ROOT's top level, one find + bash loop per inode for
+# the selection, then per batch of 1000 candidates one rescan of the batch and one /proc pass
+# (~0.4 s), both taken right before that batch's rm, so a file opened or written after the
+# selection is still seen; 20k stale entries sweep in ~15 s.
+set -euo pipefail
+
+usage() { echo "usage: tmp-reaper [--dry-run]" >&2; exit 2; }
+DRY=0
+[ $# -le 1 ] || usage
+case "${1:-}" in
+  '') ;;
+  --dry-run) DRY=1 ;;
+  *) usage ;;
+esac
+
+ROOT=${TMP_REAPER_ROOT:-/tmp}
+while [ "${#ROOT}" -gt 1 ] && [ "${ROOT%/}" != "$ROOT" ]; do ROOT=${ROOT%/}; done  # "/tmp/" -> "/tmp"
+HOURS=${TMP_REAPER_HOURS:-12}
+UID_KEEP=${TMP_REAPER_UID:-1000}
+[[ $HOURS =~ ^[0-9]+$ && $UID_KEEP =~ ^[0-9]+$ ]] || { echo "tmp-reaper: TMP_REAPER_HOURS/TMP_REAPER_UID must be integers" >&2; exit 2; }
+[ -d "$ROOT" ] || { echo "tmp-reaper: $ROOT is not a directory" >&2; exit 2; }
+# Sockets of X/ICE/fonts/systemd/snap/tmux/ssh/dbus, our own supervisor/probe state, and lock
+# files: flock() never touches timestamps, so swap-drain's /tmp/3d-cli-heavy.lock and the
+# heavy-op gate's heavy-run.lock look idle while they coordinate; a re-created lock is a
+# different inode and the coordination silently breaks.
+KEEP_RE='^(\.X11-unix|\.ICE-unix|\.font-unix|systemd-|snap-|tmux-|ssh-|dbus-|\.omp|omp-|hp-|h546|hang-|memguard)|\.lock$'
+BATCH=1000
+CUTOFF=$(( $(date +%s) - HOURS * 3600 ))
+ROOTDEV=$(stat -c %d -- "$ROOT")
+ME=$(id -u)
+# -files0-from needs findutils >= 4.9 (Ubuntu >= 24.04); without it the scan would silently
+# select nothing. Fail loudly instead.
+# shellcheck disable=SC2185  # -files0-from supplies the starting points; a path here is an error
+find -files0-from /dev/null 2>/dev/null || { echo "tmp-reaper: find lacks -files0-from (findutils >= 4.9 required)" >&2; exit 2; }
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+TOPS=$WORK/tops      # NUL-separated starting points for the tree scan
+CAND=$WORK/cand      # newline-separated candidates of the current batch
+
+# Pass 1: entries directly under ROOT owned by UID, minus the keep list. Names containing a
+# newline or a tab are kept: the /proc paths below are newline-separated and the scan records
+# are tab-separated, so such a name cannot be matched reliably.
+while IFS= read -r -d '' name; do
+  [[ $name =~ $KEEP_RE ]] && continue
+  [[ $name == *[$'\n\t']* ]] && continue
+  printf '%s\0' "$ROOT/$name"
+done < <(find "$ROOT" -mindepth 1 -maxdepth 1 -uid "$UID_KEEP" -printf '%P\0' 2>/dev/null) > "$TOPS"
+
+# Every mountpoint below ROOT marks its top entry kept. The mount table, not device numbers:
+# a bind mount from the same filesystem keeps the source's device, so -xdev and the %D check
+# below cannot see it, yet rm -rf would delete through it into the source. Re-read by every
+# scan, so a mount made after the selection is seen by the batch rescan before its rm.
+declare -A mounted=()
+read_mounts() {
+  local mp rest
+  mounted=()
+  while read -r _ mp _; do
+    printf -v mp '%b' "${mp//\\/\\0}"    # /proc/self/mounts escapes space, tab, newline, \ as \0NNN
+    case $mp in "$ROOT"/*) rest=${mp#"$ROOT"/}; mounted["$ROOT/${rest%%/*}"]=1 ;; esac
+  done < /proc/self/mounts
+}
+
+# scan <nul-list of entries>: one find over every entry, one record per inode; bash aggregates
+# per entry into idle[] (the entries whose whole tree qualifies, in list order) and bytes[].
+# Symlinks are not followed (find -P). -xdev stops at a foreign-filesystem submount but still
+# prints the mountpoint itself with the foreign device number (second line of defence).
+# Directory atime is ignored: listing a directory (this very scan, du, ls) refreshes it under
+# relatime. A directory the scan cannot read (owner bits, only possible when not root) is kept.
+declare -a idle=()
+declare -A bytes=()
+scan() {
+  local -a tops=()
+  local -A bad=()
+  local dev uid ty mt at sz depth mode p t cur=''
+  read_mounts
+  # shellcheck disable=SC2185  # -files0-from supplies the starting points; a path here is an error
+  while IFS=$'\t' read -r -d '' dev uid ty mt at sz depth mode p; do
+    if [ "$depth" = 0 ]; then
+      cur=$p; tops+=("$cur"); bytes[$cur]=0
+      [ -z "${mounted[$cur]:-}" ] || bad[$cur]=mount
+    fi
+    [ "$dev" = "$ROOTDEV" ] || bad[$cur]=mount
+    [ "$uid" = "$UID_KEEP" ] || bad[$cur]=uid
+    [ "${mt%.*}" -le "$CUTOFF" ] || bad[$cur]=mtime
+    if [ "$ty" = d ]; then
+      [ "$ME" = 0 ] || [[ ${mode:1:3} == r?[xs] ]] || bad[$cur]=unreadable
+    else
+      [ "${at%.*}" -le "$CUTOFF" ] || bad[$cur]=atime
+      bytes[$cur]=$(( ${bytes[$cur]} + sz ))   # apparent size of files (what deleting frees on tmpfs); directories not counted
+    fi
+  done < <(find -files0-from "$1" -xdev -printf '%D\t%U\t%y\t%T@\t%A@\t%s\t%d\t%M\t%p\0' 2>/dev/null)
+  idle=()
+  for t in "${tops[@]}"; do
+    [ -n "${bad[$t]:-}" ] || idle+=("$t")
+  done
+}
+
+# One pass over /proc for every path a process holds open: fds, cwd, and mapped files (tmpfs
+# files that are mmap'd but closed still have no fd). As root this sees all processes; as a
+# plain user only its own, which is exactly the set that owns these files anyway. Each open
+# path is walked up to ROOT and matched exactly against the batch, so /var/tmp/build/x does not
+# keep /tmp/build. Prints the candidates of $CAND that are held.
+held_now() {
+  find /proc/[0-9]*/fd /proc/[0-9]*/cwd /proc/[0-9]*/map_files -maxdepth 1 -type l -printf '%l\n' 2>/dev/null \
+    | awk -v cf="$CAND" -v rootlen="${#ROOT}" '
+        BEGIN { while ((getline l < cf) > 0) cand[l] = 1; close(cf) }
+        { p = $0; sub(/ \(deleted\)$/, "", p)
+          while (length(p) > rootlen) {
+            if (p in cand) { held[p] = 1; break }
+            if (!sub(/\/[^\/]*$/, "", p)) break
+          } }
+        END { for (c in held) print c }' || true
+}
+
+# Pass 2: select over the whole root, then per batch of BATCH candidates: rescan the batch (a
+# file written and closed since the selection shows as a fresh mtime), one fresh /proc pass,
+# then delete. Both checks are therefore at most one batch old when rm runs.
+scan "$TOPS"
+selected=("${idle[@]}")
+
+# the seam is for the tests only: under the unit (JOURNAL_STREAM set) it never runs anything
+[ -z "${TMP_REAPER_AFTER_SELECT:-}" ] || [ -n "${JOURNAL_STREAM:-}" ] || "$TMP_REAPER_AFTER_SELECT"
+
+count=0; total=0
+for (( i = 0; i < ${#selected[@]}; i += BATCH )); do
+  printf '%s\0' "${selected[@]:i:BATCH}" > "$WORK/batch"
+  scan "$WORK/batch"
+  [ "${#idle[@]}" -gt 0 ] || continue
+  printf '%s\n' "${idle[@]}" > "$CAND"
+  declare -A held=()
+  while IFS= read -r h; do held[$h]=1; done < <(held_now)
+  for entry in "${idle[@]}"; do
+    [ -n "${held[$entry]:-}" ] && continue
+    count=$((count + 1))
+    total=$(( total + ${bytes[$entry]} ))
+    if [ "$DRY" = 1 ]; then
+      printf '%12s  %s\n' "${bytes[$entry]}" "$entry"
+    else
+      rm -rf --one-file-system -- "$entry"
+    fi
+  done
+  unset held
+done
+
+summary="$([ "$DRY" = 1 ] && echo 'dry-run: would delete' || echo 'deleted') $count entries, $total bytes (idle > ${HOURS}h) under $ROOT"
+[ "$DRY" = 1 ] || [ -n "${JOURNAL_STREAM:-}" ] || logger -t tmp-reaper -- "$summary" || true
+echo "tmp-reaper: $summary"

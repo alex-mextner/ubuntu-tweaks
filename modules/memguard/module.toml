@@ -1,7 +1,13 @@
-description = "macOS-like memory-pressure guard: gated swap-drain, memguard CLI, polkit rule"
+description = "macOS-like memory-pressure guard: daemon, warn/freeze dialog, kill layers, gated swap-drain, memguard CLI, tmp-reaper"
 enabled = true
 
+# Options ([modules.memguard] in profile.toml / machine.toml): one table per section of memguard.toml
+# (daemon, warn, critical, swap), each key replacing the shipped value (docs/specs/memguard.md,
+# modules/memguard/README.md).
 [source]
 kind = "system"
 install = "install.sh"
 check = "install.sh --check"
+
+[deps]
+apt = ["earlyoom", "python3-gi", "gir1.2-adw-1", "systemd-oomd"]

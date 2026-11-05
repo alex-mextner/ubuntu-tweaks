@@ -1,6 +1,36 @@
 # installed by ubuntu-tweaks/memguard -> /etc/memguard/memguard.toml
-# Every key below is shown with its default (memguard_swap.DEFAULTS); a missing key or file
-# means the default. Re-run modules/memguard/install.sh after editing the repo copy.
+# Every key below is shown with its default (memguard_config.DEFAULTS); a missing key or file
+# means the default. The profile's [modules.memguard] options override per section and key
+# (ubuntu-tweak apply re-renders this file).
+
+[daemon]
+interval_s = 2
+ring_s = 60                   # per-cgroup history window
+heartbeat_s = 30              # status line cadence in the log (0 = off)
+log = "/var/log/memguard/memguard.log"
+
+[warn]                        # heuristics a–e of mem-sentinel, per class
+low_avail_pct = 25            # (a) avail < 25 % and the largest class holds
+top_share_pct = 30            #     ≥ 30 % of used memory or ≥ 8 GB
+top_abs_gb = 8
+growth_gb = 4                 # (b) class grew ≥ 4 GB within growth_window_s
+growth_window_s = 30
+fall_gb_per_min = 6           # (c) MemAvailable falling ≥ 6 GB/min → fastest-growing class
+swapfree_pct = 30             # (d) SwapFree < 30 % → the class holding the most swap (≥ swap_blame_gb)
+swap_blame_gb = 0.5           #     (d) names only a class that itself holds this much swap: on a full
+                              #     swap the largest class is often not the one swapped out
+class_max_gb = 16             # (e) one class ≥ 16 GB
+notify_cooldown_s = 180       # per class and per notify target
+repeat_cooldown_s = 900       # a notify with the same reasons and the same footprint (± repeat_delta_gb)
+repeat_delta_gb = 1           # as the last one to that class says nothing new: hold it this long
+kill_min_gb = 0.5             # a child below this anon RSS is not worth naming as the process to kill
+
+[critical]                    # heuristic f
+avail_pct = 10                # avail < 10 % (~1 min above earlyoom's 4 %)
+psi_full_avg10 = 20           # or PSI memory full avg10 > 20 % (thrash has begun)
+freeze_until_avail_pct = 30   # freeze biggest classes until avail ≥ 30 %
+resume_countdown_s = 30       # auto-resume countdown once recovered; dialog can cancel
+cooldown_s = 180              # broadcast / notify rate limit at critical
 
 [swap]
 # --- drain conditions: swap-drain runs only when all hold; each skip logs the failing one ---
@@ -15,7 +45,7 @@ fall_window_s = 15
 drain_cooldown_min = 20          # since the last drain finished (done or aborted)
 # Shared non-blocking flock on each, held for the whole drain: a heavy run queued with
 # `flock <lockfile> <cmd>` waits for the drain instead of starting mid-drain; a held lock
-# skips the drain (heavy-lock). Missing files are ignored, never created. [] = none.
+# skips the drain (heavy-lock). A missing file is created as `user` (never as root). [] = none.
 heavy_locks = []
 # Live heavy runners (test suites, builds, ...) counted by a heavy-operation gate's own scan
 # (a script with scan_live_runners() and _max_live()), run as `user`; at its limit (or
@@ -34,3 +64,8 @@ abort_avail_gb = 6.0             # MemAvailable below max(this GB,
 abort_avail_pct = 12.0           #   this % of MemTotal)
 abort_psi_full_avg10 = 5.0       # PSI full avg10 above this
 abort_after_min = 15             # the drain has run longer than this
+
+# --- trigger: the daemon starts swap-drain.service between timer runs when the conditions hold ---
+trigger = true                   # false = the 10-min swap-drain.timer alone
+trigger_stable_s = 300           # the drain conditions held this long without a break
+trigger_retry_min = 10           # at most one start per this many minutes
