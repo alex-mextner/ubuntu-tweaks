@@ -1,0 +1,9 @@
+description = "zswap: zstd-compressed swap cache in RAM in front of the swapfile (macOS-like compressed memory)"
+enabled = false   # opt in: [modules.zswap] enabled = true in profile.toml or machines/<host>/machine.toml
+
+# install.sh runs as root and is idempotent; status.sh needs no root, exits 0 when the files are in place and the live
+# parameters match, 3 on drift.
+[source]
+kind = "system"
+install = "install.sh"
+check = "status.sh"
