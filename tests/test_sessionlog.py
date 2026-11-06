@@ -254,6 +254,31 @@ class SessionTextTests(LogCase):
         self.assertNotIn(TOKEN[:20], log)
         self.assertNotIn(TOKEN[20:], log)
 
+    def test_the_cut_of_an_endless_line_without_a_space_never_splits_a_credential(self) -> None:
+        # ticket 148: nothing to cut after, so the cut falls at the cap, inside the URL
+        def command() -> int:
+            sys.stdout.write("a" * 262130 + "https://alice:hun")
+            sys.stdout.write("ter2-secret@example.com/x\n")
+            return 0
+
+        log = self.logged(command)[3]
+
+        self.assertNotIn("hunter2", log)
+        self.assertNotIn("ter2-secret", log)
+
+    def test_the_cut_of_an_endless_line_falls_after_a_character_no_credential_contains(self) -> None:
+        # ticket 148, review round: the cut must not land inside a credential that arrived in the same chunk
+        def command() -> int:
+            sys.stdout.write('{"k":"' + "a" * 262130 + '","u":"https://alice:hun')
+            sys.stdout.write('ter2-secret@example.com/x"}\n')
+            return 0
+
+        log = self.logged(command)[3]
+
+        self.assertNotIn("hunter2", log)
+        self.assertNotIn("ter2-secret", log)
+        self.assertNotIn("alice:hun", log)
+
     def test_many_threads_writing_at_once_keep_every_line_whole(self) -> None:
         def command() -> int:
             def spam(number: int) -> None:

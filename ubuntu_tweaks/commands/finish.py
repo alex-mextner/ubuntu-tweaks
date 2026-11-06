@@ -10,7 +10,7 @@ run in order (machine part, then the part that needs you, then the check again),
 the spec's *Finish*. ``--step ID`` limits the walk to one step and the steps it requires (``--only`` is refused: a module filter would
 drop the ``apply`` step that others require); ``--yes`` does not pause between steps and leaves optional steps
 alone. Without a terminal on stdin nothing is run. Exit 0: every required
-step is done; 3: one is not.
+step is done; 3: one is not; the exit code of a profile that became invalid after an attempt (2).
 
 Public API: ``register(subparsers)``, ``run(ctx, args)``, ``collect_steps(ctx, ...) -> list[Step]``.
 
@@ -212,4 +212,6 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
             journal.journal_path().with_name("finish-state.json"), f"{ctx.profile.root}|{ctx.profile.machine}"
         ),
     )
+    if walked.error is not None:
+        return int(walked.error.exit_code)
     return finish.exit_code(walked.steps, walked.statuses)

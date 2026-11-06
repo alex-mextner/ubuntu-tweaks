@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -460,6 +461,106 @@ class JournalTests(unittest.TestCase):
         self.assertEqual([step.done for step in steps], [True, False, False])
         result = Plan(tuple(steps)).execute(policy=quick()[0])
         self.assertEqual((result.changed, [step.done for step in steps]), (2, [True, True, True]))
+
+    def test_the_journal_records_the_module_filter_of_the_run(self) -> None:
+        full = journal.RunJournal(self.path, "apply --commit")
+        full.begin([Step("a")])
+        earlier = journal.previous(self.path)
+        assert earlier is not None
+        self.assertEqual(earlier.only, [])
+        filtered = journal.RunJournal(self.path, "apply --commit", only=frozenset({"b", "a"}))
+        filtered.begin([Step("a")])
+        later = journal.previous(self.path)
+        assert later is not None
+        self.assertEqual(later.only, ["a", "b"])
+
+    def test_a_journal_written_before_the_filter_was_recorded_reads_as_a_full_run(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        document = {
+            "id": "1",
+            "command": "apply --commit",
+            "started": 0.0,
+            "finished": True,
+            "exit_code": 0,
+            "entries": [],
+        }
+        self.path.write_text(json.dumps(document))
+        last = journal.previous(self.path)
+        assert last is not None
+        self.assertEqual(last.only, [])
+
+    def test_a_filtered_run_keeps_the_full_run_before_it_and_folds_its_own_items_in(self) -> None:
+        one, two, other = Step("one"), Step("two"), Step("other")
+        full = journal.RunJournal(self.path, "apply --commit")
+        full.begin([one, two, other])
+        full.record(one, "done")
+        full.record(two, "failed", "boom")
+        full.record(other, "manual", "key")
+        full.finish(7)
+
+        retry = journal.RunJournal(self.path, "apply --commit", only=frozenset({"two"}))
+        retry.begin([two])
+        retry.record(two, "done")
+        retry.finish(0)
+
+        last, kept = journal.previous(self.path), journal.previous_full(self.path)
+        assert last is not None and kept is not None
+        self.assertEqual([entry.text for entry in last.entries], ["do two"])
+        self.assertEqual(
+            [(entry.text, entry.status) for entry in kept.entries],
+            [("do one", "done"), ("do two", "done"), ("do other", "manual")],
+        )
+        self.assertEqual((kept.only, kept.finished, kept.exit_code), ([], True, 7))
+
+    def test_two_filtered_runs_in_a_row_both_fold_into_the_same_full_run(self) -> None:
+        one, two = Step("one"), Step("two")
+        full = journal.RunJournal(self.path, "apply --commit")
+        full.begin([one, two])
+        full.record(one, "failed", "boom")
+        full.record(two, "failed", "boom")
+        full.finish(7)
+        for step in (one, two):
+            retry = journal.RunJournal(self.path, "apply --commit", only=frozenset({step.name}))
+            retry.begin([step])
+            retry.record(step, "done")
+            retry.finish(0)
+        kept = journal.previous_full(self.path)
+        assert kept is not None
+        self.assertEqual([entry.status for entry in kept.entries], ["done", "done"])
+
+    def test_an_interrupted_filtered_run_leaves_the_full_runs_judgement_alone(self) -> None:
+        one = Step("one")
+        full = journal.RunJournal(self.path, "apply --commit")
+        full.begin([one])
+        full.record(one, "failed", "boom")
+        full.finish(7)
+        retry = journal.RunJournal(self.path, "apply --commit", only=frozenset({"one"}))
+        retry.begin([one])
+        retry.record(one, "running")  # then the process dies: no finish
+        kept = journal.previous_full(self.path)
+        assert kept is not None
+        self.assertEqual([entry.status for entry in kept.entries], ["failed"])
+
+    def test_without_a_full_run_there_is_none(self) -> None:
+        retry = journal.RunJournal(self.path, "apply --commit", only=frozenset({"one"}))
+        retry.begin([Step("one")])
+        retry.finish(0)
+        self.assertIsNone(journal.previous_full(self.path))
+
+    def test_a_newer_full_run_replaces_the_older_one_as_the_full_run(self) -> None:
+        step = Step("one")
+        first = journal.RunJournal(self.path, "apply --commit")
+        first.begin([step])
+        first.record(step, "failed", "boom")
+        first.finish(7)
+        journal.RunJournal(self.path, "apply --commit", only=frozenset({"one"})).begin([step])
+        second = journal.RunJournal(self.path, "apply --commit")
+        second.begin([step])
+        second.record(step, "done")
+        second.finish(0)
+        kept = journal.previous_full(self.path)
+        assert kept is not None
+        self.assertEqual([entry.status for entry in kept.entries], ["done"])
 
     def test_an_unreadable_journal_is_none_and_a_write_failure_never_stops_a_run(self) -> None:
         self.path.parent.mkdir(parents=True)

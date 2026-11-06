@@ -544,7 +544,40 @@ class AptSources(Module):
                     )
                 continue
             found.append(Duplicate(path, owners, clash_text(clashes)))
+        self._foreign_files_that_stay(files, enabled, result)
         return found
+
+    def _foreign_files_that_stay(self, files: list[Path], enabled: list[Source], result: Inspection) -> None:
+        """A foreign file with a managed source's name is replaced when that source is written, so it is not a
+        duplicate. When the source is blocked nothing replaces it: the file stays next to the managed files of the
+        other sources, so a ``Signed-By`` that differs from theirs holds them too. A block it adds can block more
+        sources, hence the loop."""
+        checked: set[Path] = set()
+        while True:
+            staying = [
+                path
+                for path in files
+                if path not in checked
+                and any(
+                    source.sources_name == path.name and (not source.enabled or source.name in result.blocked)
+                    for source in self._sources
+                )
+            ]
+            if not staying:
+                return
+            for path in staying:
+                checked.add(path)
+                text = read_text_or_none(path) or ""
+                if text.startswith(MARKER):
+                    continue
+                declared = [declaration for declaration in declarations(path, text) if declaration.active]
+                clashes = [  # a file never conflicts with the source it carries the name of: that one replaces it
+                    (source, declaration)
+                    for source, declaration in self._clashes(declared, enabled)
+                    if source.sources_name != path.name
+                ]
+                if clashes:
+                    self._block(path, clashes, result)
 
     @staticmethod
     def _clashes(declared: list[Declaration], enabled: list[Source]) -> list[tuple[Source, Declaration]]:

@@ -1066,6 +1066,22 @@ class ExtensionsTests(AdapterCase):
         self.machine()
         self.assertEqual(extensions.owned(self.ctx), {"extension:dock@me": "module dock"})
 
+    def test_an_enabled_builtin_module_owns_the_extensions_it_enables_and_a_disabled_one_none(self) -> None:
+        # ticket 101: gsconnect's code comes from the Ubuntu package, only its [extension] enable list names it
+        self.module(
+            "gsconnect",
+            '[source]\nkind = "builtin"\n[extension]\nenable = ["gsconnect@andyholmes.github.io"]\n',
+        )
+        self.module("dock", '[source]\nkind = "local"\npath = "ext/dock"\n')
+        write(self.repo / "ext/dock/metadata.json", '{"uuid": "dock@me"}')
+        self.machine()
+        self.assertEqual(
+            extensions.owned(self.ctx),
+            {"extension:gsconnect@andyholmes.github.io": "module gsconnect", "extension:dock@me": "module dock"},
+        )
+        write(self.profile_root / "profile.toml", "[modules.gsconnect]\nenabled = false\n")
+        self.assertEqual(extensions.owned(self.ctx), {"extension:dock@me": "module dock"})
+
 
 def md5(text: str) -> str:
     return hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()

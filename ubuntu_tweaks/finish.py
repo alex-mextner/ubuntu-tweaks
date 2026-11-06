@@ -18,35 +18,40 @@ Public API:
   nothing left that only another run could do): a failed module does not block the steps that are independent of it.
   ``ExitReport(text, problem)`` is what ``explain_exit(code)`` returns for a non-zero exit of ``run`` (``None``: the
   generic text): ``text`` is printed right after the run, ``problem`` is why the step is shown as not done.
-- ``evaluate(steps, failed=None, reopened=None) -> dict[str, Status]``: the state of every step. ``Status.gate`` is
-  ``None`` without a gate, else a ``Gate``. ``failed`` maps a step id to why its last attempt did not take; ``reopened``
-  maps the id of a done step to why it has to run again.
+- ``evaluate(steps, failed=None, reopened=None, memo=None, stale=None) -> dict[str, Status]``: the state of every step.
+  ``Status.gate`` is ``None`` without a gate, else a ``Gate``. ``failed`` maps a step id to why its last attempt did not
+  take; ``reopened`` maps the id of a done step to why it has to run again. With a ``Memo`` and the ids in ``stale``
+  only those steps (and steps the memo has not seen) are checked again; ``affected(steps, changed)`` is the set an
+  event on ``changed`` can change (the steps and everything that requires them).
 - ``walk(steps, *, out, ask, interactive, assume_yes, dry_run=False, command=..., obligations=None) -> Walked``: print the
   checklist and, when ``interactive``, run the pending steps (prepare, run, check again, at most ``MAX_TRIES`` times
   each); ``steps`` may be a function that returns the current list (it is called again after every attempt: running
   ``apply`` can clone the profile that holds more steps); a step with neither ``prepare`` nor ``run`` is only listed
-  (you do it yourself); ``dry_run`` only lists. ``Walked(steps, statuses)`` is the last list the walk looked at and
-  the state of each step. ``obligations`` (``MemoryObligations`` / ``FileObligations``) keeps the ids of done steps that
+  (you do it yourself); ``dry_run`` only lists. ``Walked(steps, statuses, error)`` is the last list the walk looked at, the state of each step and the
+  error of a profile that became invalid after an attempt (``None`` otherwise). ``obligations`` (``MemoryObligations`` / ``FileObligations``) keeps the ids of done steps that
   have to run again across runs: a ``reapply`` step that is done leaves one for ``apply`` until ``apply`` ran.
 - ``exit_code(steps, statuses) -> int``: 0 when every required step is done, else 3.
 - ``validate(steps)``: a step that requires itself or sits in a requirement cycle is a ``ConfigError``;
   ``requirements(steps, step_id)`` and ``closure(steps, step_id)`` walk the requirement graph.
 - ``Shell`` / ``SubprocessShell`` / ``Output``: the one place a command is started (a seam for tests). ``stream`` (a
   machine part) copies the output through ``sys.stdout``, so the session log has it (stderr is merged into it), and returns
-  its last non-blank line, secrets masked, as ``Output.out``; ``interactive`` (the part that needs you) inherits the terminal and is not logged.
+  its last non-blank line, secrets masked, as ``Output.out``; ``interactive`` (the part that needs you) keeps the terminal for input and gives the child a pseudo-terminal for output
+  (pipes without a terminal), copying the output through ``sys.stdout`` too, so the log has it; its last line comes back in
+  ``last_line``.
 - ``command_step(spec, *, directory, env, shell) -> Step`` for a manifest's ``[[finish]]``; ``ApplySettings`` /
-  ``apply_settings(config)`` / ``apply_step(...)`` / ``apply_probe(actions, last_run)`` for the built-in step.
+  ``apply_settings(config)`` / ``apply_step(...)`` / ``apply_probe(actions, last_run, full_run=None)`` for the built-in step.
 """
 
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import signal
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -167,7 +172,9 @@ class Shell(Protocol):
 
     def stream(self, argv: Sequence[str], *, cwd: Path, env: Mapping[str, str]) -> Output: ...
 
-    def interactive(self, argv: Sequence[str], *, cwd: Path, env: Mapping[str, str]) -> int: ...
+    def interactive(
+        self, argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], last_line: list[str] | None = None
+    ) -> int: ...
 
 
 def _exit_for(error: OSError) -> int:
@@ -224,10 +231,17 @@ class SubprocessShell:
             return Output(_exit_for(error), out=message)
         return Output(code, out="".join(last))
 
-    def interactive(self, argv: Sequence[str], *, cwd: Path, env: Mapping[str, str]) -> int:
+    def interactive(
+        self, argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], last_line: list[str] | None = None
+    ) -> int:
+        # On a terminal the child gets a pseudo-terminal for its output and keeps ours for its input: it still sees a
+        # terminal, and what it prints goes through our streams, so the session log has it (secrets masked).
+        on_terminal = sys.stdin.isatty() and sys.stdout.isatty()
         try:
             with child_owns_ctrl_c():
-                return subprocess.run(list(argv), cwd=cwd, env=dict(env), check=False).returncode
+                return run_streamed(
+                    argv, cwd=cwd, env=env, last_line=[] if last_line is None else last_line, tty=on_terminal
+                )
         except OSError as error:
             print(f"{argv[0]}: cannot run: {error.strerror or error}", file=sys.stderr)
             return _exit_for(error)
@@ -266,6 +280,8 @@ def command_step(spec: FinishStep, *, directory: Path, env: Mapping[str, str], s
 
     prepare: Callable[[], Probe] | None = None
     run: Callable[[], int] | None = None
+    explain_exit: Callable[[int], ExitReport | None] | None = None
+    last: list[str] = []  # the last line the run command printed: next to its exit code when it fails
     if spec.prepare:
 
         def prepare() -> Probe:
@@ -275,7 +291,13 @@ def command_step(spec: FinishStep, *, directory: Path, env: Mapping[str, str], s
     if spec.run:
 
         def run() -> int:
-            return shell.interactive(_argv(directory, spec.run), cwd=directory, env=env)
+            last.clear()
+            return shell.interactive(_argv(directory, spec.run), cwd=directory, env=env, last_line=last)
+
+        def explain(code: int) -> ExitReport | None:
+            return ExitReport("", ui.t("finish.run_failed_last", code=code, detail=last[0])) if last else None
+
+        explain_exit = explain
 
     return Step(
         id=spec.id,
@@ -289,6 +311,7 @@ def command_step(spec: FinishStep, *, directory: Path, env: Mapping[str, str], s
         requires=spec.requires,
         optional=spec.optional,
         reapply=spec.reapply,
+        explain_exit=explain_exit,
     )
 
 
@@ -323,33 +346,41 @@ def apply_settings(config: Config) -> ApplySettings:
     return ApplySettings(tuple(gate), Text(texts["gate_why"], texts["gate_why_ru"]))
 
 
-def apply_probe(actions: Sequence[Action], last: Run | None) -> Probe:
-    """Done when no root action is left that apply could still do and the last finished run did not fail or defer
-    anything. A root action the last run reported as ``manual`` waits for a person (another finish step says what to
+def apply_probe(actions: Sequence[Action], last: Run | None, full: Run | None = None) -> Probe:
+    """Done when no action is left that apply could still do (root or user-level) and the last finished run did not
+    fail or defer anything. An action the last run reported as ``manual`` waits for a person (another finish step says what to
     do), so it does not keep ``apply`` pending: otherwise a root module that waits for the AMO key would keep the step
     that has to come first pending for ever. A step that unblocks root work says ``reapply``.
 
     Not done can still be *settled*: the last run finished and every root action left in the plan is one it reported
     (failed, blocked or manual), so no run has anything more to try and the steps that ``require`` apply may go on.
     A ``deferred`` action (root was not obtained) is work a run with root still has to do, so it never settles: an
-    interrupted run, deferred root work, or root work no run reported is not settled."""
+    interrupted run, deferred root work, or root work no run reported is not settled.
+
+    A run limited by ``--only`` lists its modules' items alone, so it cannot judge the whole plan: when ``last`` was
+    one, ``full`` (the last unfiltered run with the filtered runs folded in, ``journal.previous_full``) is judged
+    instead; without it the filtered run is all there is."""
     from ubuntu_tweaks.journal import action_key
 
+    if last is not None and last.only and full is not None:
+        last = full
     if last is not None and not last.finished:
         return Probe(False, ui.t("finish.apply.interrupted"))
     entries = last.entries if last is not None else []
     waiting = {entry.key for entry in entries if entry.status == WAITING_FOR_A_PERSON}
     reported = {entry.key for entry in entries if entry.status in ("failed", "blocked", WAITING_FOR_A_PERSON)}
     root_keys = [action_key(action) for action in actions if action.needs_root]
+    user_keys = [action_key(action) for action in actions if not action.needs_root]
     root_left = sum(1 for key in root_keys if key not in waiting)
+    user_left = sum(1 for key in user_keys if key not in waiting)  # a freshly enabled user-level module is work too
     problems = sum(1 for entry in entries if entry.status in APPLY_PROBLEMS)
-    if not (root_left or problems):
+    if not (root_left or user_left or problems):
         return Probe(True)
     deferred = any(entry.status == "deferred" for entry in entries)  # root work no run has done, whatever the plan says
-    if last is not None and not deferred and all(key in reported for key in root_keys):
+    if last is not None and not deferred and all(key in reported for key in (*root_keys, *user_keys)):
         shown = sum(1 for entry in entries if entry.status in ("failed", "blocked"))
         return Probe(False, ui.t("finish.apply.reported", n=shown), settled=True)
-    return Probe(False, ui.t("finish.apply.left", root=root_left, problems=problems))
+    return Probe(False, ui.t("finish.apply.left", root=root_left, user=user_left, problems=problems))
 
 
 def plan_probe(ctx: Context) -> Probe:
@@ -361,7 +392,8 @@ def plan_probe(ctx: Context) -> Probe:
         plan = reconcile.build_plan(ctx, backend)
     except UbuntuTweakError as error:  # a module whose check cannot run: the step stays pending and says why
         return Probe(False, ui.t("finish.apply.plan_error", detail=_first_line(str(error))))
-    return apply_probe(plan.actions, journal.previous(journal.journal_path()))
+    path = journal.journal_path()
+    return apply_probe(plan.actions, journal.previous(path), journal.previous_full(path))
 
 
 def apply_step(
@@ -400,15 +432,41 @@ def apply_step(
 # States
 
 
+@dataclass
+class Memo:
+    """What ``evaluate`` learned, so that the next call can leave steps it knows are unaffected alone: a check runs
+    ``systemctl``, ``apt-cache`` or a whole apply plan, and a walk of N steps would run them N times each."""
+
+    probes: dict[str, Probe] = field(default_factory=dict)
+    gates: dict[str, str] = field(default_factory=dict)
+    statuses: dict[str, Status] = field(default_factory=dict)
+
+
 def evaluate(
-    steps: Sequence[Step], failed: Mapping[str, str] | None = None, reopened: Mapping[str, str] | None = None
+    steps: Sequence[Step],
+    failed: Mapping[str, str] | None = None,
+    reopened: Mapping[str, str] | None = None,
+    memo: Memo | None = None,
+    stale: Collection[str] | None = None,
 ) -> dict[str, Status]:
+    """The state of every step. With ``memo`` and ``stale`` only the stale steps (and steps the memo has not seen) are
+    checked again; the others keep the status the memo holds. ``stale`` must contain every step whose answer an event
+    can have changed, dependants included (``affected``); ``None`` checks everything."""
     failed = failed or {}
     reopened = reopened or {}
-    probes = {step.id: Probe(False, reopened[step.id]) if step.id in reopened else step.check() for step in steps}
+    memo = memo if memo is not None else Memo()
+
+    def again(step: Step) -> bool:
+        return stale is None or step.id in stale or step.id not in memo.statuses
+
+    for step in steps:
+        if again(step):
+            memo.gates.pop(step.id, None)
+            memo.probes[step.id] = Probe(False, reopened[step.id]) if step.id in reopened else step.check()
+    probes = memo.probes
     known = {step.id: step for step in steps}
     statuses: dict[str, Status] = {}
-    gates: dict[str, str] = {}  # a gate runs at most once per evaluation
+    gates = memo.gates  # a gate runs at most once per check of its step
 
     def gate_reason(step: Step) -> str:
         if step.gate is None:
@@ -424,6 +482,9 @@ def evaluate(
         return probe.ok or (probe.settled and not gate_reason(need))
 
     for step in steps:
+        if not again(step):
+            statuses[step.id] = memo.statuses[step.id]
+            continue
         probe = probes[step.id]
         if probe.ok:
             statuses[step.id] = Status(State.DONE)
@@ -440,7 +501,24 @@ def evaluate(
             statuses[step.id] = Status(State.FAILED, failed[step.id], gate)
         else:
             statuses[step.id] = Status(State.PENDING, probe.detail, gate)
+    memo.statuses = dict(statuses)
+    memo.probes = {step.id: probes[step.id] for step in steps}
+    memo.gates = {key: value for key, value in gates.items() if key in known}
     return statuses
+
+
+def affected(steps: Sequence[Step], changed: Collection[str]) -> set[str]:
+    """The steps an event on ``changed`` can change the answer of: those steps and everything that, directly or
+    through other steps, ``requires`` one of them."""
+    hit = set(changed)
+    grown = True
+    while grown:
+        grown = False
+        for step in steps:
+            if step.id not in hit and hit.intersection(step.requires):
+                hit.add(step.id)
+                grown = True
+    return hit
 
 
 def requirements(steps: Sequence[Step], step_id: str) -> set[str]:
@@ -621,6 +699,7 @@ class Walked(NamedTuple):
 
     steps: list[Step]
     statuses: dict[str, Status]
+    error: UbuntuTweakError | None = None  # the profile became invalid after an attempt: the exit code says so
 
 
 class Obligations(Protocol):
@@ -664,14 +743,30 @@ class FileObligations:
     def load(self) -> dict[str, str]:
         return self._read().get(self._scope, {})
 
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Two finish runs at once (the launcher and a terminal) read, change and write the whole file: without an
+        exclusive lock around that the second writer drops the first one's scope."""
+        lock = self._path.with_name(self._path.name + ".lock")
+        try:
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            handle = lock.open("a")
+        except OSError:  # no place for a lock file: the write below fails or works as it did before
+            yield
+            return
+        with handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield  # the lock goes with the closed handle
+
     def save(self, owed: Mapping[str, str]) -> None:
-        scopes = self._read()
-        if owed:
-            scopes[self._scope] = dict(owed)
-        else:
-            scopes.pop(self._scope, None)
-        document = json.dumps({"scopes": scopes}, ensure_ascii=False, indent=1) + "\n"
-        atomic_write(self._path, document.encode("utf-8"))
+        with self._locked():
+            scopes = self._read()
+            if owed:
+                scopes[self._scope] = dict(owed)
+            else:
+                scopes.pop(self._scope, None)
+            document = json.dumps({"scopes": scopes}, ensure_ascii=False, indent=1) + "\n"
+            atomic_write(self._path, document.encode("utf-8"))
 
 
 @dataclass
@@ -682,6 +777,7 @@ class _Progress:
     skipped: set[str] = field(default_factory=set)
     failed: dict[str, str] = field(default_factory=dict)
     owed: dict[str, str] = field(default_factory=dict)
+    memo: Memo = field(default_factory=Memo)
 
 
 def _next_step(
@@ -697,6 +793,15 @@ def _next_step(
     return None
 
 
+def _stale_after(steps: Sequence[Step], step: Step) -> set[str] | None:
+    """What an attempt of ``step`` can change: itself and what requires it; a step that ``reapply`` s also the apply
+    debt; ``apply`` itself (it can clone the profile and change what any check sees) everything (``None``)."""
+    if step.id == APPLY_ID:
+        return None
+    changed = {step.id, APPLY_ID} if step.reapply else {step.id}
+    return affected(steps, changed)
+
+
 def _after_attempt(
     out: TextIO, step: Step, problem: str, progress: _Progress, steps: Sequence[Step], obligations: Obligations
 ) -> dict[str, Status]:
@@ -709,15 +814,18 @@ def _after_attempt(
         progress.failed.pop(step.id, None)
         if progress.owed.pop(step.id, None) is not None:  # an owed run that went well is paid; a failed one stays owed
             obligations.save(progress.owed)
-        if step.reapply and APPLY_ID not in progress.owed:
-            created = True
-            # written before the slow re-check: a Ctrl-C or a closed terminal after this point cannot lose it
-            progress.owed[APPLY_ID] = ui.t("finish.reapply", title=title)
-            obligations.save(progress.owed)
-            progress.tries[APPLY_ID] = 0
-            progress.skipped.discard(APPLY_ID)
+    # An interrupted or failed command may have done its work before it stopped (the key is stored, the exit code is
+    # not 0): then ``apply`` has more to do all the same, so the debt does not depend on how the command ended.
+    if step.reapply and APPLY_ID not in progress.owed and (not problem or step.check().ok):
+        created = True
+        # written before the slow re-check: a Ctrl-C or a closed terminal after this point cannot lose it
+        progress.owed[APPLY_ID] = ui.t("finish.reapply", title=title)
+        obligations.save(progress.owed)
+        progress.tries[APPLY_ID] = 0
+        progress.skipped.discard(APPLY_ID)
     _announce(out, "info", ui.t("finish.checking"))
-    statuses = evaluate(steps, progress.failed, progress.owed)
+    stale = _stale_after(steps, step)
+    statuses = evaluate(steps, progress.failed, progress.owed, progress.memo, stale)
     after = statuses.get(step.id)
     if after is None:  # the step is gone (a step's command changed the profile): nothing more to say about it
         return statuses
@@ -728,10 +836,11 @@ def _after_attempt(
     if created:  # it did not take: nothing is unlocked, so the debt this attempt added is taken back
         del progress.owed[APPLY_ID]
         obligations.save(progress.owed)
-        statuses = evaluate(steps, progress.failed, progress.owed)
+        statuses = evaluate(steps, progress.failed, progress.owed, progress.memo, affected(steps, {APPLY_ID}))
     if after.state is State.PENDING:  # it was tried and did not take: shown as failed, not as untouched
         progress.failed.setdefault(step.id, after.detail)
         statuses = {**statuses, step.id: Status(State.FAILED, progress.failed[step.id], after.gate)}
+        progress.memo.statuses[step.id] = statuses[step.id]  # a later partial re-check must keep it failed
     _announce(
         out, "error", ui.t("finish.step_not_done", title=title, detail=progress.failed.get(step.id, after.detail))
     )
@@ -757,17 +866,18 @@ def walk(
     _say(out, [ui.heading(ui.t("finish.title")), *ui.wrap(ui.t("finish.intro")), ""])
     _announce(out, "info", ui.t("finish.checking"))
     progress = _Progress(owed=ledger.load())
-    statuses = evaluate(current, reopened=progress.owed)
+    statuses = evaluate(current, reopened=progress.owed, memo=progress.memo)
+    error: UbuntuTweakError | None = None
     walking = interactive and not dry_run
     offered = frozenset(s.id for s in current if _offerable(s, statuses[s.id], assume_yes=assume_yes))
     _say(out, ["", *_checklist(current, statuses, titles_only=offered if walking else frozenset()), ""])
     if dry_run or not offered:
         _say(out, _summary(current, statuses, command))
-        return Walked(current, statuses)
+        return Walked(current, statuses, error)
     if not interactive:
         _announce(out, "manual", ui.t("finish.needs_terminal", command=command))
         _say(out, _summary(current, statuses, command))
-        return Walked(current, statuses)
+        return Walked(current, statuses, error)
 
     while (found := _next_step(current, statuses, progress, assume_yes=assume_yes)) is not None:
         number, step = found
@@ -783,8 +893,10 @@ def walk(
         problem = _attempt(step, out)
         try:
             current = list(source())  # running a step (apply clones the profile) may have added steps
-        except UbuntuTweakError as error:  # the new profile is invalid: say so and finish with what is known
-            _announce(out, "error", str(error))
+            error = None
+        except UbuntuTweakError as broken:  # the new profile is invalid: say so and finish with what is known
+            error = broken
+            _announce(out, "error", str(broken))
         statuses = _after_attempt(out, step, problem, progress, current, ledger)
     _say(
         out,
@@ -796,4 +908,4 @@ def walk(
         ],
     )
     _say(out, _summary(current, statuses, command))
-    return Walked(current, statuses)
+    return Walked(current, statuses, error)

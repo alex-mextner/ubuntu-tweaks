@@ -4,6 +4,7 @@ import io
 import signal
 import sys
 import unittest
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from dataclasses import replace
 from unittest import mock
 
 from tests.util import TempDirCase
-from ubuntu_tweaks import finish, ui
+from ubuntu_tweaks import finish, process, ui
 from ubuntu_tweaks.errors import ConfigError
 from ubuntu_tweaks.finish import ExitReport, Output, Probe, State, Step, SubprocessShell, Text, evaluate
 from ubuntu_tweaks.manifest import FinishStep
@@ -325,10 +326,121 @@ class WalkTests(unittest.TestCase):
 
         steps = [
             step("apply", done=apply_done, run=apply_run),
-            step("key", done=lambda: state["key"], requires=("apply",), run=self.doing("key", state)),
+            replace(
+                step("key", done=lambda: state["key"], requires=("apply",), run=self.doing("key", state)), reapply=True
+            ),
         ]
         self.walk(steps, "", "", "")
         self.assertEqual(self.events, ["run:apply", "run:key", "run:apply"])
+
+    def test_after_an_attempt_only_the_checks_it_can_affect_run_again(self) -> None:
+        # N independent steps: every attempt re-checks its own step, so the walk costs 2N checks, not N + N * N
+        count = 8
+        calls: Counter[str] = Counter()
+        state = {f"s{n}": False for n in range(count)}
+
+        def counted(name: str) -> Callable[[], bool]:
+            def check() -> bool:
+                calls[name] += 1
+                return state[name]
+
+            return check
+
+        steps = [step(name, done=counted(name), run=self.doing(name, state)) for name in state]
+        self.walk(steps, *[""] * count)
+        self.assertEqual(sum(calls.values()), 2 * count)
+        self.assertEqual(set(calls.values()), {2})  # once up front, once after its own attempt
+
+    def test_an_attempt_rechecks_its_step_and_what_requires_it_only(self) -> None:
+        calls: Counter[str] = Counter()
+        state = {"a": False, "b": False, "c": False, "d": False}
+
+        def counted(name: str) -> Callable[[], bool]:
+            def check() -> bool:
+                calls[name] += 1
+                return state[name]
+
+            return check
+
+        steps = [
+            step("a", done=counted("a"), run=self.doing("a", state)),
+            step("b", done=counted("b"), requires=("a",)),  # needs a; nothing to run
+            step("c", done=counted("c"), requires=("b",)),  # needs b, so a transitively
+            step("d", done=counted("d")),  # independent of a
+        ]
+        self.walk(steps, "")
+        self.assertEqual(dict(calls), {"a": 2, "b": 2, "c": 2, "d": 1})
+
+    def test_an_attempt_of_the_apply_step_rechecks_everything(self) -> None:
+        # apply can clone the profile and change what any other check sees
+        calls: Counter[str] = Counter()
+        state = {"apply": False, "other": False}
+
+        def counted(name: str) -> Callable[[], bool]:
+            def check() -> bool:
+                calls[name] += 1
+                return state[name]
+
+            return check
+
+        steps = [
+            step("apply", done=counted("apply"), run=self.doing("apply", state)),
+            step("other", done=counted("other")),
+        ]
+        self.walk(steps, "")
+        self.assertEqual(dict(calls), {"apply": 2, "other": 2})
+
+    def test_a_step_that_reapplies_rechecks_apply_too(self) -> None:
+        calls: Counter[str] = Counter()
+        state = {"key": False}
+
+        def apply_check() -> bool:
+            calls["apply"] += 1
+            return True
+
+        key = replace(step("key", done=lambda: state["key"], run=self.doing("key", state)), reapply=True)
+        steps = [step("apply", done=apply_check, run=lambda: 0), key]
+        self.walk(steps, "", "")
+        self.assertGreaterEqual(calls["apply"], 2)
+
+    def test_a_gate_of_a_step_the_attempt_cannot_affect_is_not_asked_again(self) -> None:
+        gates: Counter[str] = Counter()
+        state = {"a": False}
+
+        def gate(name: str) -> Callable[[], str]:
+            def ask() -> str:
+                gates[name] += 1
+                return ""
+
+            return ask
+
+        steps = [
+            step("a", done=lambda: state["a"], gate=gate("a"), run=self.doing("a", state)),
+            step("b", gate=gate("b")),
+        ]
+        self.walk(steps, "", "s")
+        self.assertEqual(gates["b"], 1)
+
+    def test_a_step_that_did_not_take_stays_failed_when_another_step_is_attempted_later(self) -> None:
+        state = {"b": False}
+        steps = [
+            step("a", run=lambda: 0),  # exits 0 but its check never passes
+            step("b", done=lambda: state["b"], run=self.doing("b", state)),
+        ]
+        result = self.walk(steps, "", "", "", "")
+        self.assertEqual((result["a"].state, result["b"].state), (State.FAILED, State.DONE))
+
+    def test_a_step_that_appears_after_an_attempt_is_checked(self) -> None:
+        state = {"a": False, "b": False}
+
+        def source() -> list[Step]:
+            found = [step("a", done=lambda: state["a"], run=self.doing("a", state))]
+            if state["a"]:
+                found.append(step("b", done=lambda: state["b"], run=self.doing("b", state)))
+            return found
+
+        result = self.walk(source, "", "")
+        self.assertEqual({k: v.state for k, v in result.items()}, {"a": State.DONE, "b": State.DONE})
 
     def test_yes_does_not_pause_and_leaves_optional_steps_alone(self) -> None:
         steps = [
@@ -436,6 +548,29 @@ class WalkTests(unittest.TestCase):
         finish.walk([key], out=self.out, ask=Console(""), interactive=True, assume_yes=False, obligations=ledger)
         self.assertEqual(list(ledger.load()), ["apply"])
 
+    def test_a_reapply_step_interrupted_after_it_did_its_work_still_owes_the_second_apply(self) -> None:
+        # Ctrl-C (or a non-zero exit) arrives after the key was stored: the check passes, so apply has more to do
+        for code in (130, 1):
+            with self.subTest(code=code):
+                ledger = finish.MemoryObligations()
+                state = {"key": False}
+
+                def worked_then_stopped(state: dict[str, bool] = state, code: int = code) -> int:
+                    state["key"] = True
+                    return code
+
+                key = replace(step("key", done=lambda: state["key"], run=worked_then_stopped), reapply=True)
+                finish.walk(
+                    [key], out=self.out, ask=Console(""), interactive=True, assume_yes=False, obligations=ledger
+                )
+                self.assertEqual(list(ledger.load()), ["apply"])
+
+    def test_a_reapply_step_interrupted_before_it_did_any_work_owes_nothing(self) -> None:
+        ledger = finish.MemoryObligations()
+        key = replace(step("key", run=lambda: 130), reapply=True)
+        finish.walk([key], out=self.out, ask=Console("", ""), interactive=True, assume_yes=False, obligations=ledger)
+        self.assertEqual(ledger.load(), {})
+
     def test_a_step_that_vanishes_after_its_attempt_does_not_crash_the_walk(self) -> None:
         state = {"a": False}
         order = {"gone": False}
@@ -462,6 +597,24 @@ class WalkTests(unittest.TestCase):
         self.walk(source, "", "")
         self.assertIn("profile.toml: broken", self.out.getvalue())
         self.assertIn("Summary", self.out.getvalue())
+        self.assertIsInstance(self.walked.error, ConfigError)
+        self.assertEqual(self.walked.error.exit_code, 2)  # type: ignore[union-attr]
+
+    def test_a_profile_that_is_valid_again_clears_the_error(self) -> None:
+        calls = {"n": 0}
+
+        def source() -> list[Step]:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise ConfigError("profile.toml: broken")
+            return [step("a", run=lambda: 0)]
+
+        self.walk(source, "", "")
+        self.assertIsNone(self.walked.error)
+
+    def test_a_walk_without_trouble_reports_no_error(self) -> None:
+        self.walk([step("a", done=True)])
+        self.assertIsNone(self.walked.error)
 
     def test_the_walk_returns_the_steps_it_last_looked_at(self) -> None:
         def source() -> list[Step]:
@@ -570,7 +723,9 @@ class FakeShell:
         self.calls.append((list(argv), cwd, dict(env)))
         return self.outputs.get(Path(argv[0]).name, Output(0))
 
-    def interactive(self, argv: Sequence[str], *, cwd: Path, env: Mapping[str, str]) -> int:
+    def interactive(
+        self, argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], last_line: list[str] | None = None
+    ) -> int:
         self.calls.append((list(argv), cwd, dict(env)))
         return self.interactive_code
 
@@ -750,6 +905,40 @@ class SubprocessShellTests(TempDirCase):
         self.assertEqual((probe.ok, probe.detail), (False, "Apple refuses the anisette data"))
         self.assertEqual(out.getvalue(), "Apple refuses the anisette data\n")
 
+    def test_the_run_command_of_a_step_leaves_its_output_in_the_log_and_its_last_line_in_the_failure(self) -> None:
+        # ticket 150: a fake module whose run prints a line to stderr and exits 2
+        path = self.script("fail-run", "#!/bin/sh\necho 'no display: DISPLAY is not set' >&2\nexit 2\n")
+        spec = replace(SPEC, run=(str(path),), requires=())
+        shell = SubprocessShell()
+        step_ = finish.command_step(spec, directory=self.tmp, env={}, shell=shell)
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", io.StringIO()):
+            code = step_.run() if step_.run else -1
+        self.assertEqual(code, 2)
+        self.assertIn("no display: DISPLAY is not set", out.getvalue())  # what the session log tees
+        report = step_.explain_exit(2) if step_.explain_exit else None
+        assert report is not None
+        self.assertIn("2", report.problem)
+        self.assertIn("no display: DISPLAY is not set", report.problem)
+
+    def test_a_secret_the_run_command_prints_is_masked_in_the_failure_text(self) -> None:
+        path = self.script("leaky", "#!/bin/sh\necho 'login https://alice:hunter2pw@example.com/x' >&2\nexit 2\n")
+        last: list[str] = []
+        with mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", io.StringIO()):
+            SubprocessShell().interactive([str(path)], cwd=self.tmp, env={}, last_line=last)
+        self.assertTrue(last)
+        self.assertNotIn("hunter2pw", last[0])
+
+    def test_a_streamed_child_on_a_terminal_sees_a_terminal_and_its_output_is_copied(self) -> None:
+        last: list[str] = []
+        out = io.StringIO()
+        code_line = "import sys; print('tty', sys.stdout.isatty(), sys.stderr.isatty()); sys.exit(3)"
+        with mock.patch.object(sys, "stdout", out):
+            code = process.run_streamed([sys.executable, "-c", code_line], cwd=self.tmp, last_line=last, tty=True)
+        self.assertEqual(code, 3)
+        self.assertIn("tty True True", out.getvalue())
+        self.assertEqual(last, ["tty True True"])
+
     def test_a_timeout_is_124(self) -> None:
         with mock.patch.object(finish, "CHECK_TIMEOUT_SECONDS", 0.2):
             output = SubprocessShell().capture(["sleep", "5"], cwd=self.tmp, env={})
@@ -786,6 +975,28 @@ class FileObligationsTests(TempDirCase):
         second.save({})  # B paid; A still owes
         self.assertEqual(first.load(), {"apply": "key done: ранее"})
         self.assertEqual(second.load(), {})
+
+    def test_two_writers_at_once_keep_both_scopes(self) -> None:
+        # ticket 118: the second writer reads the file while the first is between its read and its write
+        import threading
+
+        path = self.tmp / "finish-state.json"
+        first, second = finish.FileObligations(path, "A|box"), finish.FileObligations(path, "B|box")
+        real = finish.atomic_write
+        started: list[threading.Thread] = []
+
+        def interleaved(target: Path, data: bytes) -> None:
+            if not started:
+                other = threading.Thread(target=lambda: second.save({"apply": "b"}))
+                started.append(other)
+                other.start()
+                other.join(0.5)  # without a lock the second writer finishes here, on the stale file
+            real(target, data)
+
+        with mock.patch.object(finish, "atomic_write", interleaved):
+            first.save({"apply": "a"})
+        started[0].join(5)
+        self.assertEqual((first.load(), second.load()), ({"apply": "a"}, {"apply": "b"}))
 
     def test_a_damaged_file_owes_nothing_instead_of_stopping_the_walk(self) -> None:
         path = self.tmp / "finish-state.json"

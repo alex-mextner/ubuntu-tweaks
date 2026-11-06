@@ -281,14 +281,25 @@ class ApplyProbeTests(unittest.TestCase):
         entries = [Entry(f"k{n}", "system", "x", status, "") for n, status in enumerate(statuses)]
         return Run("1", "apply --commit", 0.0, finished, 0, entries)
 
-    def test_no_root_action_and_a_clean_last_run_is_done(self) -> None:
-        self.assertTrue(finish.apply_probe([self.User()], self.run_of("done", "manual")).ok)
+    def test_no_action_left_and_a_clean_last_run_is_done(self) -> None:
+        self.assertTrue(finish.apply_probe([], self.run_of("done", "manual")).ok)
         self.assertTrue(finish.apply_probe([], None).ok)
+
+    def test_a_pending_user_level_action_is_not_done(self) -> None:
+        # ticket 118: a freshly enabled user-level module must not make apply look done
+        probe = finish.apply_probe([self.User()], self.run_of("done"))
+        self.assertFalse(probe.ok)
+        self.assertEqual(probe.detail, ui.t("finish.apply.left", root=0, user=1, problems=0))
+
+    def test_a_user_level_action_that_waits_for_a_person_does_not_keep_apply_pending(self) -> None:
+        user = self.User()
+        last = Run("1", "apply --commit", 0.0, True, 0, [Entry(action_key(user), "system", "x", "manual", "")])
+        self.assertTrue(finish.apply_probe([user], last).ok)
 
     def test_a_pending_root_action_is_not_done(self) -> None:
         probe = finish.apply_probe([self.Root(), self.User()], None)
         self.assertFalse(probe.ok)
-        self.assertEqual(probe.detail, ui.t("finish.apply.left", root=1, problems=0))
+        self.assertEqual(probe.detail, ui.t("finish.apply.left", root=1, user=1, problems=0))
 
     def test_a_failed_or_deferred_item_of_the_last_run_is_not_done(self) -> None:
         for status in ("failed", "deferred"):
@@ -396,7 +407,59 @@ class ApplyProbeTests(unittest.TestCase):
         probe = finish.apply_probe([self.Root()], Run("1", "apply --commit", 0.0, True, 7, [failed]))
         self.assertFalse(probe.ok)
         self.assertFalse(probe.settled)
-        self.assertEqual(probe.detail, ui.t("finish.apply.left", root=1, problems=1))
+        self.assertEqual(probe.detail, ui.t("finish.apply.left", root=1, user=0, problems=1))
+
+    def test_a_filtered_run_never_replaces_the_settled_judgement_of_the_full_run_before_it(self) -> None:
+        failing, waiting = self.Root(), self.Root()
+        failing.key, waiting.key = "f", "w"
+        full = Run(
+            "1",
+            "apply --commit",
+            0.0,
+            True,
+            7,
+            [
+                Entry(action_key(failing), "system", "x", "failed", "boom"),
+                Entry(action_key(waiting), "system", "x", "manual", "key"),
+            ],
+        )
+        retry = Run(
+            "2", "apply --commit", 1.0, True, 0, [Entry("system|x|other", "system", "x", "done", "")], only=["other"]
+        )
+        alone = finish.apply_probe([failing, waiting], retry)
+        self.assertFalse(alone.settled)  # the retry never listed these two: on its own it would unsettle apply
+        probe = finish.apply_probe([failing, waiting], retry, full)
+        self.assertFalse(probe.ok)
+        self.assertTrue(probe.settled)
+        self.assertEqual(probe.detail, ui.t("finish.apply.reported", n=1))
+
+    def test_the_full_run_is_not_consulted_when_the_last_run_was_not_filtered(self) -> None:
+        old_full = self.run_of("failed")
+        last = self.run_of("done")
+        self.assertTrue(finish.apply_probe([], last, old_full).ok)
+
+    def test_a_full_run_whose_items_the_filtered_runs_fixed_makes_apply_done(self) -> None:
+        waiting = self.Root()
+        folded = Run(
+            "1",
+            "apply --commit",
+            0.0,
+            True,
+            7,
+            [
+                Entry("system|x|f", "system", "x", "done", ""),
+                Entry(action_key(waiting), "system", "x", "manual", "key"),
+            ],
+        )
+        retry = Run("2", "apply --commit", 1.0, True, 0, [Entry("system|x|f", "system", "x", "done", "")], only=["x"])
+        self.assertTrue(finish.apply_probe([waiting], retry, folded).ok)
+
+    def test_an_interrupted_full_run_stays_interrupted_after_a_filtered_run(self) -> None:
+        interrupted = self.run_of("done", finished=False)
+        retry = Run("2", "apply --commit", 1.0, True, 0, [], only=["x"])
+        probe = finish.apply_probe([], retry, interrupted)
+        self.assertFalse(probe.ok)
+        self.assertEqual(probe.detail, ui.t("finish.apply.interrupted"))
 
     @unittest.skipUnless(has_gi(), "needs PyGObject")
     def test_a_plan_that_cannot_be_computed_keeps_the_step_pending_with_the_reason(self) -> None:
@@ -591,6 +654,46 @@ class CommandLineTests(FinishCommandCase):
         self.assertIn("ubuntu-tweak apply --commit --only passwords-app-polkit", text)
         self.assertNotIn("exited with 7", text)
         self.assertTrue((directory / "a-step.done").exists())  # the step behind apply was not held back by it
+
+    @unittest.skipUnless(has_gi(), "needs PyGObject")
+    def test_a_per_module_retry_does_not_block_the_steps_behind_apply_again(self) -> None:
+        # ticket 132: the full apply settled (one item failed, one root action waits for the AMO key); the retry the
+        # summary printed (`apply --commit --only <module>`) became the last journal and lists only its own item
+        from ubuntu_tweaks import journal, reconcile
+
+        directory = self.module("a", "a-step", extra='requires = ["apply"]')
+        failing, waiting, retried = (ApplyProbeTests.Root() for _ in range(3))
+        failing.key, waiting.key, retried.key = "failing", "waiting", "retried"
+        failing.scope, retried.scope = "broken", "retried"
+        state = self.tmp / "state"
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}):
+            path = journal.journal_path()
+            full = journal.RunJournal(path, "apply --commit")
+            full.begin([failing, waiting, retried])
+            full.record(failing, "failed", "boom")
+            full.record(waiting, "manual", "key")
+            full.record(retried, "failed", "boom")
+            full.finish(7)
+            retry = journal.RunJournal(path, "apply --commit", only=frozenset({"retried"}))
+            retry.begin([retried])
+            retry.record(retried, "done")
+            retry.finish(0)
+            self.assertEqual([entry.key for entry in journal.previous(path).entries], [action_key(retried)])  # type: ignore[union-attr]
+            out = io.StringIO()
+            with (
+                mock.patch.object(finish_command, "has_gi", return_value=True),
+                mock.patch.object(reconcile, "open_backend", return_value=None),
+                mock.patch.object(reconcile, "build_plan", return_value=mock.Mock(actions=[failing, waiting])),
+                mock.patch.object(finish_command, "run_streamed", return_value=7),
+                mock.patch.object(sys.stdin, "isatty", return_value=True),
+                mock.patch("builtins.input", return_value=""),
+                contextlib.redirect_stdout(out),
+            ):
+                code = finish_command.run(self.context(), argparse.Namespace(dry_run=False, step=None, yes=False))
+        self.assertEqual(code, 3)  # apply itself still has a failed item
+        self.assertTrue(
+            (directory / "a-step.done").exists(), out.getvalue()
+        )  # but the step behind it was not held back
 
     def test_a_terminal_on_stdin_alone_is_enough_to_walk(self) -> None:
         # `finish-setup | tee log` still has a terminal to answer on

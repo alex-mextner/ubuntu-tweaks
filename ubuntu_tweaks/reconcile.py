@@ -338,7 +338,7 @@ def _commit(
     state = _RunState(no_sudo)
     path = journal.journal_path()
     _announce_interrupted(path)
-    run_journal = journal.RunJournal(path, "apply --commit")
+    run_journal = journal.RunJournal(path, "apply --commit", only=ctx.only)
     run_journal.begin(plan.actions)
 
     def runnable(pending: Plan) -> int:

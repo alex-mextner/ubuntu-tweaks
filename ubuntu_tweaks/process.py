@@ -23,7 +23,7 @@ Public API:
   ``use_root_prefix(prefix)`` / ``root_prefix()`` (the session's prefix; ``None`` outside a session) and
   ``run(argv, *, cwd=None, capture=False, timeout=None) -> str`` (raises ``CommandError``; the
   helper behind ``git``/``apt``/``glib-compile-schemas`` calls in the commands and submodule planners) and
-  ``run_streamed(argv, *, cwd=None, env=None, input_text=None, timeout=None, stderr_tail=None, last_line=None) -> int``
+  ``run_streamed(argv, *, cwd=None, env=None, input_text=None, timeout=None, stderr_tail=None, last_line=None, tty=False) -> int``
   (the child's exit status; its output is copied through the pipes described above; ``OSError`` when it cannot
   start, ``TimeoutExpired``).
 - ``FakeProcess(responses, effects)``: records ``queries`` and ``executed``; ``responses`` maps an
@@ -36,11 +36,13 @@ from __future__ import annotations
 import atexit
 import codecs
 import contextlib
+import fcntl
 import os
 import shlex
 import shutil
 import subprocess
 import sys
+import termios
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -240,6 +242,17 @@ def _pump(
     pipe.close()  # an abandoned pipe is released as soon as the last writer lets go of it
 
 
+def _copy_window_size(slave_fd: int) -> None:
+    """The terminal's size to a new pseudo-terminal, so a child that draws to the width gets ours."""
+    for fd in (1, 2, 0):
+        try:
+            size = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8)
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, size)
+            return
+        except OSError:
+            continue
+
+
 def _poll_loop(monitor: watchdog.Watchdog, stop: threading.Event, poll: float) -> None:
     """Look at the child's process tree every ``poll`` seconds until ``stop`` is set. A thread of its own: a write of
     the heartbeat or a warning that blocks (a terminal paused with Ctrl-S) must not stop the caller from seeing the
@@ -279,8 +292,15 @@ def run_streamed(
     timeout: float | None = None,
     stderr_tail: list[str] | None = None,
     last_line: list[str] | None = None,
+    tty: bool = False,
 ) -> int:
     """Run ``argv`` (never through a shell) and return its exit status, showing its output as it arrives.
+
+    ``tty`` gives the child a pseudo-terminal for stdout and stderr (one stream, so ``last_line`` is required) and
+    leaves stdin on our own terminal: a command that checks ``isatty`` (colours, a progress bar, a prompt) sees a
+    terminal, Ctrl-C still reaches it in our foreground group, and its output is still copied to ``sys.stdout``, so
+    the session log keeps it. The window size is the terminal's at the start; a later resize is not passed on. When
+    no pseudo-terminal can be opened the command runs on pipes instead.
 
     stdout and stderr are pipes that reader threads copy to ``sys.stdout`` / ``sys.stderr`` (which may be the
     session log's tees); stdin is the terminal, or ``input_text`` when given. ``OSError`` when the program cannot
@@ -299,14 +319,38 @@ def run_streamed(
     """
     # A Python child on a pipe would hold its prompts back and mix its two streams: ask it not to buffer.
     environment = {**(os.environ if env is None else env), "PYTHONUNBUFFERED": "1"}
-    process = subprocess.Popen(
-        list(argv),
-        cwd=cwd,
-        stdin=subprocess.PIPE if input_text is not None else None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT if last_line is not None else subprocess.PIPE,
-        env=environment,
-    )
+    master: IO[bytes] | None = None
+    if tty and last_line is None:
+        raise ValueError("a terminal merges stderr into stdout: last_line is required")
+    if tty:
+        try:
+            master_fd, slave_fd = os.openpty()
+        except OSError:  # no pseudo-terminal to give (limit reached, no /dev/ptmx): the command still runs, on pipes
+            tty = False
+    if tty:
+        _copy_window_size(slave_fd)
+        master = os.fdopen(master_fd, "rb", buffering=0)
+        out_target: int = slave_fd
+        err_target: int = slave_fd
+    else:
+        out_target, err_target = subprocess.PIPE, subprocess.STDOUT if last_line is not None else subprocess.PIPE
+    try:
+        process = subprocess.Popen(
+            list(argv),
+            cwd=cwd,
+            stdin=subprocess.PIPE if input_text is not None else None,
+            stdout=out_target,
+            stderr=err_target,
+            env=environment,
+        )
+    except BaseException:
+        if master is not None:
+            master.close()
+        raise
+    finally:
+        if tty:
+            os.close(slave_fd)  # the child holds its own copy: the master reads EOF when it is gone
+    pipes = [(master, "stdout")] if master is not None else [(process.stdout, "stdout"), (process.stderr, "stderr")]
     lines = _LastLine(last_line) if last_line is not None else None
     watch = _watch
     monitor = _watchdog_for(process.pid, watch, argv) if watch is not None else None
@@ -322,7 +366,7 @@ def run_streamed(
             pipe,
             abandoned,
         )
-        for pipe, name in ((process.stdout, "stdout"), (process.stderr, "stderr"))
+        for pipe, name in pipes
         if pipe is not None
         for abandoned in (threading.Event(),)
     ]

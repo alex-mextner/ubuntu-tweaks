@@ -309,6 +309,23 @@ class ApplyTests(CommandScenario):
         self.assertIn("other@x", out.getvalue())
         self.assertNotIn("eng@example", out.getvalue())
 
+    def test_a_commit_limited_by_only_records_the_filter_in_the_journal(self) -> None:
+        from ubuntu_tweaks import journal
+
+        self.add_extension("gnome-extensions/other", "other@x")
+        self.add_module("other", path="gnome-extensions/other")
+        with contextlib.redirect_stdout(io.StringIO()):
+            reconcile.apply(
+                self.context(frozenset({"other"})), commit=True, no_sudo=False, backend_factory=self.factory
+            )
+        last = journal.previous(journal.journal_path())
+        assert last is not None
+        self.assertEqual(last.only, ["other"])
+        self.run_apply(commit=True)
+        full = journal.previous(journal.journal_path())
+        assert full is not None
+        self.assertEqual(full.only, [])
+
     def test_a_plan_that_does_not_converge_ends_partial_not_in_a_traceback(self) -> None:
         class Stubborn(RecordingAction):
             def check(self) -> bool:

@@ -810,7 +810,12 @@ system modules), `UBUNTU_TWEAK_LANG` (`ru` or `en`) and `UBUNTU_TWEAK_FINISH_DRY
 are written by the module author in `title` / `title_ru` and so on; the missing `_ru` falls back to English. A
 command never prints a secret (the session log masks the usual ones anyway). `check` and `gate` run without a terminal
 and within 60 seconds. `prepare` and `run` have no time limit and show their output as it comes. `run` owns the terminal
-(the interactive part: it is not logged, as a child's own prompt never is). `prepare` is the machine part and needs no
+(the interactive part: stdin stays the real terminal, so Ctrl-C and typing reach the child, which gets a pseudo-terminal for its
+output, so it still sees a terminal; what it prints goes through our streams too, so the session log keeps it, masked like all
+output, and when it exits non-zero the failure text carries its **last non-empty line** next to the exit code. What you type
+into the child is not logged, but a child's line editor that echoes it back prints it as output, and that is logged. Without a
+terminal on stdin and stdout, or when no pseudo-terminal can be opened, the child gets pipes; a full-screen program started as a
+step may then behave differently from one run by hand: it reads keys line by line). `prepare` is the machine part and needs no
 keyboard: it is a child with pipes like any other (*Session log*, child output), so its output reaches the screen and the
 session log, and when it fails the step's reason is the **last non-empty line it printed** (`exit code N` only when it
 printed nothing): a script says why it failed in its last line. Its stderr is merged into the stdout pipe (one stream, so
@@ -831,11 +836,16 @@ has not finished, see below) and, after a run, **failed** (the `prepare` or `run
 fails). `requires` means *the other step has finished*, not *the other step is done*: a required step is satisfied when
 its check passes or when it is **settled**, i.e. it ran to its end and nothing is left that only another run could do.
 Only the built-in `apply` step can be settled without being done (below); every other step is settled exactly when it
-is done. The built-in `apply` step is **done** when no root action is left that `apply` could still do and the last
+is done. The built-in `apply` step is **done** when no action (root or user-level) is left that `apply` could still do and the last
 finished journal run has no failed or deferred item (*Reconcile and failover*); a root action that run reported as
-`manual` waits for a person (another finish step says what to do) and does not count, so a root module that waits for
-the AMO key cannot keep the step that has to come first pending for ever. It is **settled** when the last journal run
-is finished (not interrupted) and every root action still in the live plan is one that run reported (`failed`,
+`manual` waits for a person (another finish step says what to do) and does not count (a user-level action counts the same way, so a
+managed setting changed by hand makes `apply` unsettled until `apply` runs again), so a root module that waits for
+the AMO key cannot keep the step that has to come first pending for ever. A run limited by `--only` (the retry the
+summary below prints) lists only its own modules' items, so it never replaces the judgement of the full run before it:
+while the last run was filtered, the journal's kept copy of the last full run, with the filtered runs folded in
+(*Run journal*), is the run being judged (with no full run on record the filtered run is all there is). It is
+**settled** when that run is finished (not interrupted) and every root action still in the live plan is one that run
+reported (`failed`,
 `blocked` or `manual`): nothing is left that no run attempted. A `deferred` action (root was not obtained, exit 6) is
 work a run with root still has to do, so it never settles. A settled `apply` whose own `gate` says wait does not satisfy
 `requires` either (the steps behind it stay blocked until the gate lets it run again). It stays unsettled when `apply`
@@ -887,8 +897,12 @@ read-only `check` and `gate` commands: no `prepare`, no `run`, no sudo; it exits
 done. Without it `finish` walks the pending steps in order: shows the step (why, what you do) and waits: only Enter
 starts it, `s` skips it, `q` (or end of input) stops the walk, anything else is asked again, so a step with a sudo
 prompt behind it never starts on a stray `n` (`--yes`: no pause; optional steps are then left alone). It runs
-`prepare`, then `run`, then `check` again and prints `✓` or `✗`; after every step all states are recomputed (a later
-step may have become possible, a finished one may need running again: the AMO key makes `apply` pending once more).
+`prepare`, then `run`, then `check` again and prints `✓` or `✗`; after a step only the states it can change are recomputed:
+the step itself and every step that `requires` it, directly or through others (a later step may have become possible, a finished one
+may need running again: the AMO key makes `apply` pending once more, because a step that says `reapply` also re-checks `apply`).
+A check or gate of any other step runs once per walk. Attempting `apply` itself recomputes everything: it can clone the profile
+and change what any check sees. A `reapply` step whose command failed or was interrupted still owes the second `apply` when its own
+check passes (it did its work before it stopped).
 A step is tried at most twice per run. A `wait` or `blocked` step, and a step with neither `prepare` nor `run` (one
 you do on your own, such as logging out), is only listed. Ctrl-C inside a step's command goes to that command (it
 decides what it means); an exit of 130 ends the attempt, not the walk. `UBUNTU_TWEAK_FINISH_COMMAND` is the name the
@@ -2009,7 +2023,12 @@ action and after every action: run id, start time, the commit command, and per a
 (`pending`, `done`, `failed`, `blocked`, `deferred`, `manual`) with the cause. A run that finds an unfinished journal
 (crash, Ctrl-C, power loss) says so first (`previous run was interrupted: N done, M pending`) and simply continues:
 convergence needs no replay because every action is re-observed. A finished journal is kept as the record of the
-last run; `status` prints its failed / blocked / deferred items under **Last run**.
+last run; `status` prints its failed / blocked / deferred items under **Last run**. The journal also records the
+`--only` filter of the run (`only`: the sorted module names, empty for a full run; a journal without the key is a full
+run). A filtered run lists only its own modules' items, so it cannot stand for the machine: `run-journal-full.json`
+next to it keeps the last unfiltered run (copied when a filtered run starts), and every finished filtered run folds its
+items into that copy (an item the retry fixed reads `done` there; an interrupted filtered run changes nothing). `finish`
+judges its `apply` step from that copy whenever the last run was filtered (*Finish*).
 
 **Stalled steps (watchdog and heartbeat).** Request 25. Every command an **action** streams
 (`process.run_streamed` inside `process.watching`, which `Plan.execute` opens per action and per attempt, fallbacks

@@ -112,6 +112,18 @@ def masked_argv(argv: Iterable[str]) -> list[str]:
 
 
 _MAX_PENDING = 262144  # characters of one unfinished line held back before it is logged as a line of its own
+_KEPT_TAIL = 16384  # of a line with no character to cut after, this many last characters stay unlogged
+_BREAKS = frozenset(" \t\"'<>,;(){}[]")  # no URL credential or token contains one: a piece may end after it
+
+
+def _safe_cut(whole: str) -> int:
+    """Where an endless line is cut: after its last character that cannot be part of a credential, so a URL with a
+    password or a token is never split between two pieces. A line with none of them keeps its last ``_KEPT_TAIL``
+    characters pending instead, which is more than any credential and is masked whole when the rest arrives."""
+    for index in range(len(whole) - 1, -1, -1):
+        if whole[index] in _BREAKS:
+            return index + 1
+    return len(whole) - _KEPT_TAIL
 
 
 def _timestamp(moment: datetime) -> str:
@@ -124,7 +136,7 @@ def _iso(moment: datetime) -> str:
 
 class LineMasker:
     """One stream's text as the log shows it: the chunks written so far in, plain masked lines out. It holds an
-    unfinished line until its newline arrives (a very long one is cut after a space so no token is split), collapses
+    unfinished line until its newline arrives (a very long one is cut after a space, or keeps its tail when it has none, so no token is split), collapses
     redraws, removes escape sequences, drops a line that only erased itself and masks each line with a ``SecretMasker``
     that has seen every earlier line of the stream. ``feed`` and ``rest`` return ``(raw, masked)`` pairs, ``raw`` being the
     line as written. The session log and the failure reason of a child (``process.run_streamed``) share it, so the
@@ -147,9 +159,10 @@ class LineMasker:
             self._held += len(text)
             if self._held <= _MAX_PENDING:
                 return []
-            # One endless line (a minified file): log it in pieces, cut after a space so no token is split.
+            # One endless line (a minified file): log it in pieces, cut after a space so no token is split; with no
+            # space to cut at, the tail stays pending (see _KEPT_TAIL).
             whole = self.take()
-            cut = whole.rfind(" ") + 1 or len(whole)
+            cut = _safe_cut(whole)
             complete = [whole[:cut]]
             if cut < len(whole):
                 self._pending.append(whole[cut:])

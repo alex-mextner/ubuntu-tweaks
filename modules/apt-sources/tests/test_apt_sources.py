@@ -586,6 +586,53 @@ class Conflict(Staged):
         self.assertEqual(main.read_text(), self.LINE)
         self.assertEqual(self.tree(), before)
 
+    def test_a_foreign_file_with_a_blocked_sources_name_still_holds_the_sources_it_conflicts_with(self):
+        # ticket 136: mozilla is blocked by mixed.list, so nothing replaces the foreign mozilla.sources, which
+        # declares the repository of `second` with another Signed-By
+        self.seed("mixed.list", self.LINE + self.OTHER)
+        foreign = self.path("etc/apt/sources.list.d/mozilla.sources")
+        foreign_text = (
+            "Types: deb\nURIs: https://second.example.test/apt\nSuites: stable\nComponents: main\n"
+            f"Signed-By: {self.FOREIGN_KEY}\n"
+        )
+        foreign.write_text(foreign_text)
+        first = self.good()
+        second = self.good(
+            "second", uris=["https://second.example.test/apt"], key_url="https://keys.example.test/second.asc"
+        )
+        result = self.run_script("install", [first, second])
+        self.assertEqual(result.returncode, 10, result.stderr + result.stdout)
+        self.assertIn(f"{self.DIR}/mozilla.sources", result.stdout)
+        self.assertEqual(foreign.read_text(), foreign_text)
+        self.assertFalse(self.path("etc/apt/sources.list.d/second.sources").exists())
+
+    def test_a_foreign_file_never_conflicts_with_the_source_it_carries_the_name_of(self):
+        # review of ticket 136: advice to delete the lines of mozilla.sources would unblock nothing
+        self.seed("mixed.list", self.LINE + self.OTHER)
+        foreign = self.path("etc/apt/sources.list.d/mozilla.sources")
+        foreign.write_text(
+            "Types: deb\nURIs: https://packages.example.test/apt\nSuites: stable\nComponents: main\n"
+            f"Signed-By: {self.FOREIGN_KEY}\n"
+        )
+        result = self.run_script("check", [self.good()])
+        self.assertNotIn(f"{self.DIR}/mozilla.sources conflicts with {self.DIR}/mozilla.sources", result.stdout)
+
+    def test_a_foreign_file_with_a_disabled_sources_name_still_holds_the_sources_it_conflicts_with(self):
+        foreign = self.path("etc/apt/sources.list.d/mozilla.sources")
+        foreign_text = (
+            "Types: deb\nURIs: https://second.example.test/apt\nSuites: stable\nComponents: main\n"
+            f"Signed-By: {self.FOREIGN_KEY}\n"
+        )
+        foreign.write_text(foreign_text)
+        off = self.good(enabled=False)
+        second = self.good(
+            "second", uris=["https://second.example.test/apt"], key_url="https://keys.example.test/second.asc"
+        )
+        result = self.run_script("install", [off, second])
+        self.assertEqual(result.returncode, 10, result.stderr + result.stdout)
+        self.assertEqual(foreign.read_text(), foreign_text)
+        self.assertFalse(self.path("etc/apt/sources.list.d/second.sources").exists())
+
     def test_a_blocked_source_does_not_stop_the_others(self):
         self.seed("mixed.list", self.LINE + self.OTHER)
         blocked = self.good()
