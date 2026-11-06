@@ -1,0 +1,9 @@
+description = "/tmp on the root fs instead of tmpfs: scratch stops living in RAM and swap"
+enabled = false   # opt in: [modules.tmp-on-disk] enabled = true in profile.toml or machines/<host>/machine.toml (the mount changes at the next boot)
+
+# install.sh runs as root and is idempotent; status.sh needs no root and exits 3 on drift (a reboot still pending is
+# informational: the install is complete).
+[source]
+kind = "system"
+install = "install.sh"
+check = "status.sh"
