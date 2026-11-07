@@ -66,8 +66,9 @@ export class SpoolGate {
 // holds a lone surrogate (a client may send one) gets U+FFFD in its place for the same reason.
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
 const wellFormed = text => text.replace(LONE_SURROGATE, '\ufffd');
-const cutTitle = title => {
-    const whole = wellFormed(title);
+// Every field below the rule comes from the client (class, application ids, title): bounded, and well formed.
+const cutText = text => {
+    const whole = wellFormed(text);
     return whole.length <= TITLE_LIMIT ? whole : Array.from(whole).slice(0, TITLE_LIMIT).join('');
 };
 
@@ -80,7 +81,7 @@ export function signatureOf(match, facts) {
  * Only window metadata: the extension cannot see the text inside a window and does not try to.
  */
 export function buildSpoolRecord(match, facts, nowMs) {
-    const wmClass = wellFormed(facts.wmClass ?? '');
+    const wmClass = cutText(facts.wmClass ?? '');
     return {
         v: SPOOL_VERSION,
         ts: Math.floor(nowMs / 1000),
@@ -90,9 +91,12 @@ export function buildSpoolRecord(match, facts, nowMs) {
         key: `${match.rule}|${wmClass}`,
         rule: match.rule,
         action: match.action,
+        // wm_class, app_id and title are asserted by the client and are untrusted; sandboxed_app_id is computed by
+        // mutter from the sandbox the client runs in (empty outside one), so the ingester can tell them apart
         wm_class: wmClass,
-        app_id: wellFormed(facts.appId ?? ''),
-        title: cutTitle(facts.title ?? ''),
+        app_id: cutText(facts.appId ?? ''),
+        sandboxed_app_id: cutText(facts.sandboxedAppId ?? ''),
+        title: cutText(facts.title ?? ''),
         pid: Number.isInteger(facts.pid) ? facts.pid : 0,
     };
 }

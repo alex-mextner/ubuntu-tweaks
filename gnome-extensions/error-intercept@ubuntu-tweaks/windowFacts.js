@@ -59,16 +59,38 @@ function readInvokedAs(pid) {
     return '';
 }
 
+// Read at most once, and only when a rule reaches a test on it: both are synchronous reads of /proc on the
+// compositor thread, and a client that is stuck holding its memory-map lock would freeze the whole shell on them.
+function once(read) {
+    let done = false;
+    let value = '';
+    return () => {
+        if (!done) {
+            value = read();
+            done = true;
+        }
+        return value;
+    };
+}
+
 export function gatherFacts(window, event) {
     const pid = window.get_pid();
+    const cmdline = once(() => readCmdline(pid));
+    const invokedAs = once(() => readInvokedAs(pid));
     return {
         event,
         wmClass: window.get_wm_class() ?? '',
         appId: window.get_gtk_application_id() ?? window.get_sandboxed_app_id() ?? '',
+        // computed by mutter from the sandbox the client runs in; appId above prefers what the client says itself
+        sandboxedAppId: window.get_sandboxed_app_id() ?? '',
         title: window.get_title() ?? '',
         pid,
         windowType: windowTypeName(window.get_window_type()),
-        cmdline: readCmdline(pid),
-        invokedAs: readInvokedAs(pid),
+        get cmdline() {
+            return cmdline();
+        },
+        get invokedAs() {
+            return invokedAs();
+        },
     };
 }

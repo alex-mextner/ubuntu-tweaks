@@ -7,6 +7,10 @@ import {userRulesPath} from './paths.js';
 
 const decoder = new TextDecoder();
 
+// A file that is absent is `null`; one that exists but cannot be read or parsed is UNREADABLE: the merge treats it
+// as a user file that cannot be used (observe-only), not as no file at all.
+const UNREADABLE = Object.freeze({unreadable: true});
+
 function readJson(path) {
     const file = Gio.File.new_for_path(path);
     let bytes;
@@ -16,13 +20,13 @@ function readJson(path) {
         if (error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
             return null;
         console.log(`[error-intercept] cannot read ${path}: ${error.message}`);
-        return null;
+        return UNREADABLE;
     }
     try {
         return JSON.parse(decoder.decode(bytes));
     } catch (error) {
         console.log(`[error-intercept] ${path} is not valid JSON: ${error.message}`);
-        return null;
+        return UNREADABLE;
     }
 }
 
@@ -68,7 +72,8 @@ export class RulesStore {
     }
 
     reload() {
-        const shipped = readJson(this._shippedPath);
+        const readShipped = readJson(this._shippedPath);
+        const shipped = readShipped === UNREADABLE ? null : readShipped;
         if (shipped === null)
             console.log(`[error-intercept] shipped rules ${this._shippedPath} unreadable: nothing will be matched`);
         const user = readJson(userRulesPath());

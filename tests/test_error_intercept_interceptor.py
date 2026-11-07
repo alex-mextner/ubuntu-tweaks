@@ -107,8 +107,8 @@ class InterceptorUnderGjsTests(unittest.TestCase):
 
     def test_an_x11_dialog_is_hidden_but_never_sent_a_delete_that_could_kill_the_whole_client(self) -> None:
         # mutter answers delete() on an X11 window that has no WM_DELETE_WINDOW with XKillClient: every window of
-        # that client goes with it. The dialog is minimized and stays; a Wayland client is asked to close.
-        self.assertEqual(self.results["x11Dialog"], ["minimize"])
+        # that client goes with it. The dialog is only recorded (observe) and stays; a Wayland client is asked to close.
+        self.assertEqual(self.results["x11Dialog"], [])
         self.assertEqual(self.results["waylandDialog"], ["minimize", "delete"])
 
     def test_a_window_mapped_without_an_application_id_is_judged_again_when_its_title_changes(self) -> None:

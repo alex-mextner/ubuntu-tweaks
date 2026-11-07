@@ -21,7 +21,10 @@ fi
 mkdir -p "$OUT"
 # gvfs started on the nested bus would run daemons (wsdd talks to the real LAN) that outlive the session
 export GIO_USE_VFS=local GVFS_DISABLE_FUSE=1
-[ -z "$NESTED_SHELL_INNER" ] && nested_shell_session "$OUT/bus.log" "$0" "$@" # never returns
+if [ -z "$NESTED_SHELL_INNER" ]; then
+	nested_shell_session "$OUT/bus.log" "$0" "$@" # never returns
+	exit 2
+fi
 
 UUID=error-intercept@ubuntu-tweaks
 PROBE_UUID=probe@error-intercept-harness
@@ -32,6 +35,8 @@ LOG=$WORK/shell.log
 # environment; those, and only those, are ended by exact PID. Never matched by name, never the user's own.
 end_session_processes() {
 	[ -n "$DBUS_SESSION_BUS_ADDRESS" ] || return 0
+	# never sweep on the user's own bus: that would end the whole desktop session
+	case $DBUS_SESSION_BUS_ADDRESS in *"/run/user/$(id -u)/bus"*) return 0 ;; esac
 	for _env in /proc/[0-9]*/environ; do
 		_pid=${_env#/proc/}
 		_pid=${_pid%/environ}
@@ -67,9 +72,9 @@ cleanup() {
 	[ -n "$_strays" ] && printf '%s\n' "$_strays"
 	rm -rf "$WORK"
 }
+nested_shell_isolate "$WORK" || exit 2
+# only now is the bus address the private one: a cleanup that ran earlier would sweep the user's session
 trap cleanup EXIT INT TERM
-
-nested_shell_isolate "$WORK"
 nested_shell_install_fixture "$WORK/data"
 mkdir -p "$WORK/data/gnome-shell/extensions" "$WORK/probe"
 cp -R "$REPO/gnome-extensions/$UUID" "$WORK/data/gnome-shell/extensions/$UUID"

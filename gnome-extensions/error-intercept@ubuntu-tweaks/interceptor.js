@@ -20,6 +20,7 @@ import {stopSwitchPath} from './paths.js';
 const CLOSE_RETRY_MS = 3000;
 const MAX_FAILED_WRITES = 50;
 const SUPPRESSED_LOG_EVERY = 20;
+const QUEUE_RETRY_MS = 30_000;
 
 const log = message => console.log(`[error-intercept] ${message}`);
 const describe = facts => `class=${JSON.stringify(facts.wmClass)} title=${JSON.stringify(facts.title)} pid=${facts.pid}`;
@@ -32,8 +33,10 @@ function closeTimestamp() {
 }
 
 export class Interceptor {
-    constructor(extensionPath, {closeRetryMs = CLOSE_RETRY_MS} = {}) {
+    constructor(extensionPath, {closeRetryMs = CLOSE_RETRY_MS, queueRetryMs = QUEUE_RETRY_MS} = {}) {
         this._closeRetryMs = closeRetryMs;
+        this._queueRetryMs = queueRetryMs;
+        this._queueTimer = 0;
         this._rules = new RulesStore(GLib.build_filenamev([extensionPath, 'window-rules.json']));
         this._gate = new SpoolGate();
         this._watched = new Set();
@@ -52,14 +55,20 @@ export class Interceptor {
         this._rules.start();
         global.display.connectObject('window-created', (_display, window) => this._consider(window, 'created'), this);
         global.window_manager.connectObject('map', (_manager, actor) => this._onMap(actor), this);
-        for (const actor of global.get_window_actors())
+        for (const actor of global.get_window_actors()) {
+            // mapped already: a later change of its title is judged at once, without waiting for an id it may never set
+            if (isCandidate(actor.meta_window))
+                this._mapped.add(actor.meta_window);
             this._consider(actor.meta_window, 'created', true);
+        }
         log('enabled');
     }
 
     stop() {
         global.display.disconnectObject(this);
         global.window_manager.disconnectObject(this);
+        for (const window of this._intercepted)
+            this._revealActor(window); // disabling must not leave a window that stays open invisible
         for (const window of this._watched)
             window.disconnectObject(this);
         this._watched.clear();
@@ -73,6 +82,10 @@ export class Interceptor {
             GLib.source_remove(sourceId);
         this._scheduled.clear();
         this._flushWrites();
+        if (this._queueTimer) { // after the flush: it may have kept a record and armed the timer again
+            GLib.source_remove(this._queueTimer);
+            this._queueTimer = 0;
+        }
         this._rules.stop();
         this._rules = null;
         this._gate = null;
@@ -86,6 +99,8 @@ export class Interceptor {
 
     _onMap(actor) {
         const window = actor.meta_window;
+        if (!isCandidate(window))
+            return; // menus, tooltips and popovers map all the time: keeping them would hold every one until logout
         this._mapped.add(window);
         if (this._intercepted.has(window)) {
             if (!this._stopped())
@@ -130,9 +145,12 @@ export class Interceptor {
         const facts = gatherFacts(window, event);
         if (!atMap && !this._mapped.has(window) && this._factsStillPending(facts))
             return;
-        const match = matchWindow(facts, this._rules.document);
-        if (!match || match.action === 'ignore')
+        const found = matchWindow(facts, this._rules.document);
+        if (!found || found.action === 'ignore')
             return;
+        // X11: delete() on a client that did not advertise WM_DELETE_WINDOW kills the whole client, and a hidden
+        // dialog that stays open would block its parent with nothing visible to dismiss: such a window is only recorded.
+        const match = found.action === 'intercept' && !this._mayClose(window) ? {...found, action: 'observe'} : found;
         log(`matched rule=${match.rule} action=${match.action} ${describe(facts)}`);
         this._decided.add(window);
         if (match.action === 'intercept') {
@@ -150,6 +168,7 @@ export class Interceptor {
             'unmanaged', () => this._forget(window),
             'notify::is-alive', () => this._onAliveChanged(window),
             'notify::title', () => this._schedule(window),
+            'notify::minimized', () => this._onMinimizedChanged(window),
             'notify::wm-class', () => this._schedule(window),
             'notify::gtk-application-id', () => this._schedule(window),
             this);
@@ -192,10 +211,22 @@ export class Interceptor {
         actor.hide();
     }
 
+    // A window that survives its close requests is only minimized: when the user restores it (the Shell shows the
+    // actor itself) it must not come back transparent, with the keyboard focus and nothing to see.
+    _revealActor(window) {
+        const actor = window.get_compositor_private();
+        if (actor)
+            actor.opacity = 255;
+    }
+
+    _onMinimizedChanged(window) {
+        if (!window.minimized && this._intercepted.has(window))
+            this._revealActor(window);
+    }
+
     // delete() on an X11 window whose client did not advertise WM_DELETE_WINDOW makes mutter call XKillClient, which
     // takes every window of that client with it (a browser's, an editor's), and the extension cannot see whether
-    // the client advertised it. So an X11 window is hidden and minimized, never asked to close: it stays open
-    // and invisible, which is harmless; a killed client with unsaved work is not.
+    // the client advertised it. So an X11 window is never asked to close.
     _mayClose(window) {
         return window.get_client_type() !== Meta.WindowClientType.X11;
     }
@@ -203,10 +234,7 @@ export class Interceptor {
     _intercept(window) {
         this._hideActor(window);
         window.minimize();
-        if (!this._mayClose(window)) {
-            log(`X11 window left open (hidden and minimized): closing it could kill its whole client ${describe(gatherFactsSafe(window))}`);
-            return;
-        }
+        // (X11 windows never get here: _consider records them as observe)
         window.delete(closeTimestamp());
         // The client may answer the close request late or not at all. One more request, never a kill: a hung
         // dialog stays minimized and invisible, which is harmless; a SIGKILL on a guess is not.
@@ -224,11 +252,13 @@ export class Interceptor {
     _record(match, facts) {
         const nowMs = Date.now();
         const signature = signatureOf(match, facts);
-        const verdict = this._gate.admit(signature, nowMs);
+        const verdict = this._gate.admit(signature, this._gateNow());
         if (!verdict.ok) {
             this._suppressed++;
             if (this._suppressed % SUPPRESSED_LOG_EVERY === 1)
                 log(`spool suppressed (${verdict.reason}), ${this._suppressed} so far`);
+            if (verdict.reason === 'rate-limit')
+                this._keepForLater({sourceId: 0, record: buildSpoolRecord(match, facts, nowMs), nowMs, signature, token: 0});
             return;
         }
         const record = buildSpoolRecord(match, facts, nowMs);
@@ -242,10 +272,12 @@ export class Interceptor {
         this._retryFailedWrites();
     }
 
-    // A record whose write failed (disk full, directory gone) is not a delivery: the gate gives back ITS reservation
-    // (by token: a newer record of the same window may hold the signature by now), so the next identical window is
-    // spooled again, and it is kept (bounded) and tried again with the next record and on disable. The retry is
-    // admitted by the gate like any record: the per-minute limit and the duplicate window hold for it too.
+    // A record whose write failed (disk full, directory gone) or that was over the per-minute limit is not a
+    // delivery: the gate gives back ITS reservation (by token: a newer record of the same window may hold the
+    // signature by now), so the next identical window is spooled again, and it is kept (bounded) and tried again
+    // with the next record, on a timer and on disable. The retry is admitted by the gate like any record: the
+    // per-minute limit and the duplicate window hold for it too, so a burst of distinct errors cannot make a real
+    // one vanish.
     _deliver(entry) {
         const path = writeSpoolRecord(entry.record, entry.nowMs);
         if (path) {
@@ -253,21 +285,38 @@ export class Interceptor {
             return true;
         }
         this._gate.release(entry.signature, entry.token);
+        this._keepForLater(entry);
+        return false;
+    }
+
+    // The gate runs on the monotonic clock: a wall clock that steps back would keep every reservation in force for
+    // as long as it stepped, and refuse records meanwhile.
+    _gateNow() {
+        return Math.floor(GLib.get_monotonic_time() / 1000);
+    }
+
+    _keepForLater(entry) {
         if (this._failedWrites.length < MAX_FAILED_WRITES)
             this._failedWrites.push(entry);
-        return false;
+        if (!this._queueTimer && this._failedWrites.length > 0) {
+            this._queueTimer = GLib.timeout_add(GLib.PRIORITY_LOW, this._queueRetryMs, () => {
+                this._queueTimer = 0;
+                this._retryFailedWrites();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
     }
 
     _retryFailedWrites() {
         const failed = this._failedWrites;
         this._failedWrites = [];
         for (const entry of failed) {
-            const verdict = this._gate.admit(entry.signature, Date.now());
+            const verdict = this._gate.admit(entry.signature, this._gateNow());
             if (verdict.ok) {
                 entry.token = verdict.token;
                 this._deliver(entry);
-            } else if (verdict.reason === 'rate-limit' && this._failedWrites.length < MAX_FAILED_WRITES) {
-                this._failedWrites.push(entry); // over the limit for now: kept for the next try
+            } else if (verdict.reason === 'rate-limit') {
+                this._keepForLater(entry); // over the limit for now: kept for the next try
             }
             // a duplicate: a record of the same window was spooled meanwhile, this one adds nothing
         }

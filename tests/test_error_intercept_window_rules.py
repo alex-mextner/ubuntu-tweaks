@@ -1,7 +1,7 @@
 """The error-intercept shell extension's pure parts: which windows its rules match, and the spool policy.
 
 The JavaScript runs under gjs (bun or node when gjs is missing); the tests are skipped when none is installed.
-The extension itself (Meta, Gio) needs a Shell and is proved by scripts/error-intercept-nested-proof.sh.
+The extension itself (Meta, Gio) needs a Shell and is proved by scripts/error-intercept-proof/run.sh.
 """
 
 import json
@@ -141,7 +141,7 @@ class ShippedRulesMatchTests(unittest.TestCase):
 
     def test_apport_dialog_is_found_by_its_title_when_the_class_is_something_else(self) -> None:
         facts = [
-            window("python3", "Sorry, Ubuntu 26.04 has experienced an internal error."),
+            window("python3", "Sorry, Ubuntu 26.04 has experienced an internal error.", "DIALOG"),
             window("python3.14", "Send problem report to the developers?", "DIALOG"),
         ]
         self.assertEqual(self.verdicts(*facts), ["apport-title", "apport-title"])
@@ -462,9 +462,15 @@ class MergeTests(unittest.TestCase):
         self.assertEqual([entry["id"] for entry in self.merged(user)["rules"]], ["c"])
 
     def test_an_unusable_user_file_leaves_the_defaults(self) -> None:
-        for user in (None, [], "x", {"version": 3}):
+        self.assertEqual(self.merged(None), self.defaults)
+        for user in ([], "x", {"version": 3}):
             with self.subTest(user=user):
-                self.assertEqual(self.merged(user), self.defaults)
+                self.assertEqual(self.merged(user), {**self.defaults, "user_unusable": True})
+
+    def test_an_unusable_user_file_makes_the_shipped_rules_only_observe(self) -> None:
+        compiled = js.call("matcher", "compileRules", self.merged("x"))
+        self.assertTrue(compiled["degraded"])
+        self.assertTrue(any("user rules file" in problem for problem in compiled["problems"]))
 
 
 @NEEDS_RUNTIME
@@ -553,6 +559,7 @@ class SpoolPolicyTests(unittest.TestCase):
                 "action": "intercept",
                 "wm_class": "Apport-gtk",
                 "app_id": "apport-gtk",
+                "sandboxed_app_id": "",
                 "title": "T" * 200,
                 "pid": 4242,
             },

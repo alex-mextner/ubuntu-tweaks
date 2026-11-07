@@ -12,9 +12,9 @@
       "id": "apport-title",
       "action": "intercept",
       "severity": "warning",
-      "window_type": ["NORMAL", "DIALOG", "MODAL_DIALOG"],
+      "window_type": ["DIALOG", "MODAL_DIALOG"],
       "wm_class": ["apport.*", "python3?(\\.\\d+)?"],
-      "title": ["Sorry, .* has experienced an internal error\\.?", ".*problem report.*"]
+      "title": ["Sorry, .* has experienced an internal error\\.?", "Send problem report to the developers\\?"]
     },
     {
       "id": "update-notifier-error",
@@ -76,12 +76,12 @@
   "allow": [
     {
       "id": "user-run-bug-reporter",
-      "wm_class": ["apport-gtk", "apport-kde"],
+      "wm_class": ["apport-gtk", "apport-kde", "apport.*", "python3?(\\.\\d+)?"],
       "cmdline": [".*apport-(gtk|kde)\\S*\\s+(?!(-c|--crash-file)(\\s|=|$))\\S.*"]
     },
     {
       "id": "user-run-bare-bug-reporter",
-      "wm_class": ["apport-gtk", "apport-kde"],
+      "wm_class": ["apport-gtk", "apport-kde", "apport.*", "python3?(\\.\\d+)?"],
       "invoked_as": ["(.*/)?(ubuntu|apport)-bug"]
     },
     {
@@ -92,7 +92,7 @@
       "id": "browser-main-windows",
       "window_type": ["NORMAL"],
       "wm_class": [
-        "firefox.*", "org\\.mozilla\\.firefox.*", "librewolf.*", "zen.*", "google-chrome.*", "chromium.*", "brave.*",
+        "firefox(?!-crashreporter).*", "org\\.mozilla\\.firefox.*", "librewolf.*", "zen.*", "google-chrome.*", "chromium.*", "brave.*",
         "microsoft-edge.*", "epiphany", "org\\.gnome\\.Epiphany"
       ]
     },

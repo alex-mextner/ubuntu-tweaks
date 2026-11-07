@@ -184,6 +184,11 @@ export function compileRules(document) {
         return emptyRules(problems);
     }
     const compiled = emptyRules(problems);
+    if (document.user_unusable === true) {
+        // a user file that exists but cannot be used may have held the allow entries that protected a window
+        problems.push('user rules file: must be a JSON object with "version": 1; the shipped rules only observe until it is fixed');
+        compiled.degraded = true;
+    }
     const seenIds = new Set();
     for (const [index, rule] of asList(document.rules).entries()) {
         const entry = compileRule(rule, `rules[${index}]`, seenIds, problems);
@@ -240,8 +245,13 @@ function normaliseFacts(facts) {
         wmClass: text(source.wmClass),
         appId: text(source.appId),
         title: text(source.title),
-        cmdline: text(source.cmdline),
-        invokedAs: text(source.invokedAs),
+        // read on demand: the facts of a window compute these from /proc, and most windows never reach such a test
+        get cmdline() {
+            return text(source.cmdline);
+        },
+        get invokedAs() {
+            return text(source.invokedAs);
+        },
         windowType: text(source.windowType).toUpperCase(),
     };
 }
@@ -278,11 +288,15 @@ export function matchWindow(facts, rules) {
  * The user's override file on top of the shipped defaults. The user's rules come first (first match wins), a
  * shipped rule with the same id is dropped (that is how one is replaced or, with action "ignore", switched
  * off), allow lists are concatenated. "extends_defaults": false makes the user's document stand alone.
- * Either side may be garbage: a missing or unusable user document yields the defaults untouched.
+ * Either side may be garbage: a missing user document yields the defaults untouched; one that exists but cannot be
+ * used (not JSON, not an object, no "version": 1) yields the defaults marked `user_unusable`, which compileRules
+ * turns into observe-only matching and a logged problem, because the entries it held may have exempted windows.
  */
 export function mergeRules(defaults, user) {
-    if (!isObject(user) || user.version !== 1)
+    if (user === null || user === undefined)
         return defaults;
+    if (!isObject(user) || user.version !== 1)
+        return isObject(defaults) ? {...defaults, user_unusable: true} : {version: 1, rules: [], allow: [], user_unusable: true};
     if (user.extends_defaults === false || !isObject(defaults))
         return user;
     const userRules = asList(user.rules);

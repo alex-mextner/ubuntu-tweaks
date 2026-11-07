@@ -160,8 +160,12 @@ or none; readers must read `*.json` only). Content:
 ```json
 {"v": 1, "ts": 1793549069, "source": "shell-extension", "kind": "window", "severity": "warning",
  "key": "apport-gtk|apport-gtk", "rule": "apport-gtk", "action": "intercept", "wm_class": "apport-gtk",
- "app_id": "", "title": "Sorry, Ubuntu 26.04 has experienced an internal error", "pid": 4242}
+ "app_id": "", "sandboxed_app_id": "", "title": "Sorry, Ubuntu 26.04 has experienced an internal error", "pid": 4242}
 ```
+
+`wm_class`, `app_id` and `title` are asserted by the client and are **untrusted**: any program can set them to look like (or
+unlike) anything. `sandboxed_app_id` is computed by mutter from the sandbox the client runs in (empty outside one) and is
+the only application identity in the record that the client does not choose. Every text field is cut at 200 characters.
 
 `ts` is epoch seconds; `kind` is `window`, or `hang` for `not-responding`; `key` is `<rule id>|<wm_class>` (no pid,
 no title); `title` is cut at 200 **characters** (never through a surrogate pair; a lone surrogate becomes U+FFFD, so the file is always valid for the ingester's JSON reader); `pid` is the client's. Only window metadata: the extension cannot read
@@ -171,7 +175,7 @@ carry the content). Directory mode `0700`.
 Thinning: an identical `(rule, wm_class, title)` inside **60 s** is not spooled again, and at most **10 files per
 minute** are written; the window is closed every time, only the notification is thinned, and the log says
 `spool suppressed (duplicate|rate-limit)`. Writes happen in an idle callback after the window was dealt with;
-`disable()` flushes what is still queued. A write that fails (disk full, directory gone) does not count as a
+`disable()` flushes what is still queued. A record over the per-minute limit is kept the same way and retried on a 30 s timer. X11 windows are only recorded (`observe`), never hidden or closed (`delete()` can kill the whole client). A user rules file that exists but is unusable leaves the shipped rules observing only until fixed. A write that fails (disk full, directory gone) does not count as a
 delivery: the dedup slot is released, so the next identical window is spooled again, and the record is kept (at
 most 50) and retried with the next record and on disable; a retry is admitted by the same gate as a new record (the
 per-minute limit and the duplicate window hold for it) and a failed write gives back only its own reservation (a token), never a newer one of the same window.
