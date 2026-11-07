@@ -39,7 +39,7 @@ IGNORE_APP_ID_RULES = {
 
 
 @unittest.skipUnless(shutil.which("gjs") and TYPELIBS, "needs gjs and the mutter Meta typelib")
-class InterceptorUnderGjsTests(unittest.TestCase):
+class GjsRunnerCase(unittest.TestCase):
     """One gjs process per class (it takes seconds: real timers, a real main loop); every test reads its results."""
 
     results: dict = {}
@@ -77,6 +77,9 @@ class InterceptorUnderGjsTests(unittest.TestCase):
             raise AssertionError(done.stderr)
         return json.loads(done.stdout.strip().splitlines()[-1])
 
+
+
+class InterceptorUnderGjsTests(GjsRunnerCase):
     def test_window_types_get_their_names_although_gjs_has_no_reverse_lookup(self) -> None:
         self.assertEqual(
             self.results["typeNames"],
@@ -142,6 +145,47 @@ class IgnoreOnApplicationIdTests(InterceptorUnderGjsTests):
     def test_the_late_application_id_is_waited_for_before_the_rules_are_judged(self) -> None:
         self.assertEqual(self.results["ignoredByLateAppId"], [])
         self.assertEqual(self.results["otherWindowStillIntercepted"], ["minimize", "delete"])
+
+
+class QueueStopSwitchTests(GjsRunnerCase):
+    """A record that could not be written yet waits in a bounded queue; the stop switch holds the retry."""
+
+    scenario = "queue-switch"
+
+    def test_the_stop_switch_holds_the_retry_and_it_resumes_when_lifted(self) -> None:
+        self.assertEqual(self.results["filesWhileSwitched"], 0)
+        self.assertEqual(self.results["filesAfterSwitchLifted"], 1)
+
+
+class QueueDuplicatesTests(GjsRunnerCase):
+    scenario = "queue-duplicates"
+
+    def test_identical_failed_windows_do_not_push_a_distinct_error_out_of_the_queue(self) -> None:
+        self.assertEqual(self.results["queuedAfterDuplicateBurst"], ["Distinct", "Same again"])
+
+
+class QueueReenableTests(GjsRunnerCase):
+    scenario = "queue-reenable"
+
+    def test_a_record_waiting_in_the_queue_survives_disable_and_enable(self) -> None:
+        self.assertEqual(self.results["titlesAfterReenable"], ["Waiting"])
+
+
+class QueueLimitTests(GjsRunnerCase):
+    scenario = "queue-limit"
+
+    def test_the_per_minute_limit_survives_disable_and_enable(self) -> None:
+        self.assertEqual(self.results["filesAfterReenableBehindLimit"], 10)
+
+
+class NullUserRulesFileTests(GjsRunnerCase):
+    """A user file that holds the JSON literal null exists: the rules stay observe-only, as for any unusable file."""
+
+    user_rules = None
+    scenario = "null-rules"
+
+    def test_a_user_file_holding_json_null_leaves_the_shipped_rules_observe_only(self) -> None:
+        self.assertEqual(self.results["dialogWithNullUserFile"], [])
 
 
 if __name__ == "__main__":

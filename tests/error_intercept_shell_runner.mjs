@@ -127,6 +127,97 @@ if (scenario === 'ignore-app-id') {
     System.exit(0);
 }
 
+if (scenario === 'null-rules') {
+    // The user's file holds a JSON null: it exists, so it cannot be "no file" and the shipped rules stay observe-only.
+    const interceptor = new Interceptor(EXTENSION, {closeRetryMs: 150});
+    interceptor.start();
+    const dialog = new FakeWindow(Meta.WindowType.DIALOG);
+    appear(dialog, {title: 'Foo has crashed', wmClass: 'org.unknown.App'});
+    results.dialogWithNullUserFile = [...dialog.calls];
+    interceptor.stop();
+    print(JSON.stringify(results));
+    System.exit(0);
+}
+
+if (scenario.startsWith('queue-')) {
+    // One gjs process per step: the gate and the retained queue outlive an Interceptor, so steps must not share them.
+    const spoolDir = GLib.build_filenamev([stateDir, 'spool']);
+    const switchFile = Gio.File.new_for_path(GLib.build_filenamev([stateDir, 'DISABLED']));
+    GLib.mkdir_with_parents(spoolDir, 0o700);
+    const clearSpool = () => {
+        const enumerator = Gio.File.new_for_path(spoolDir).enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        let info;
+        while ((info = enumerator.next_file(null)) !== null)
+            Gio.File.new_for_path(GLib.build_filenamev([spoolDir, info.get_name()])).delete(null);
+    };
+    const breakSpool = () => GLib.chmod(spoolDir, 0o500);
+    const fixSpool = () => GLib.chmod(spoolDir, 0o700);
+    const burst = (count, title) => {
+        for (let n = 0; n < count; n++) {
+            const window = new FakeWindow();
+            appear(window, {title: title(n), wmClass: 'org.test.Queue'});
+        }
+    };
+    const titles = () => {
+        const found = [];
+        const enumerator = Gio.File.new_for_path(spoolDir).enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        let info;
+        while ((info = enumerator.next_file(null)) !== null) {
+            const [, bytes] = Gio.File.new_for_path(GLib.build_filenamev([spoolDir, info.get_name()])).load_contents(null);
+            found.push(JSON.parse(decoder.decode(bytes)).title);
+        }
+        return found.sort();
+    };
+
+    let interceptor = new Interceptor(EXTENSION, {closeRetryMs: 150, queueRetryMs: 100});
+    interceptor.start();
+    if (scenario === 'queue-switch') {
+    // The retry timer honours the stop switch and keeps the queue until it is lifted.
+    breakSpool();
+    burst(1, () => 'Switched');
+    pump(30);
+    fixSpool();
+    switchFile.create(Gio.FileCreateFlags.NONE, null).close(null);
+    pump(400);
+    results.filesWhileSwitched = countSpoolFiles();
+    switchFile.delete(null);
+    pump(400);
+    results.filesAfterSwitchLifted = countSpoolFiles();
+    } else if (scenario === 'queue-duplicates') {
+    // Over the per-minute limit, identical windows share one queue slot: a distinct error after them is not pushed out.
+    burst(10, n => `Admitted ${n}`);
+    pump(100);
+    clearSpool();
+    burst(60, () => 'Same again');
+    burst(1, () => 'Distinct');
+    pump(100);
+    results.queuedAfterDuplicateBurst = interceptor._failedWrites.map(entry => entry.record.title).sort();
+    } else if (scenario === 'queue-reenable') {
+    // A record waiting in the queue survives disable and enable.
+    breakSpool();
+    burst(1, () => 'Waiting');
+    pump(30);
+    interceptor.stop();
+    fixSpool();
+    interceptor = new Interceptor(EXTENSION, {closeRetryMs: 150, queueRetryMs: 100});
+    interceptor.start();
+    pump(400);
+    results.titlesAfterReenable = titles();
+    } else if (scenario === 'queue-limit') {
+    // The per-minute limit outlives a disable: a record queued behind it is not written by the next enable.
+    burst(11, n => `Limited ${n}`);
+    pump(100);
+    interceptor.stop();
+    interceptor = new Interceptor(EXTENSION, {closeRetryMs: 150, queueRetryMs: 100});
+    interceptor.start();
+    pump(400);
+    results.filesAfterReenableBehindLimit = countSpoolFiles();
+    }
+    interceptor.stop();
+    print(JSON.stringify(results));
+    System.exit(0);
+}
+
 results.typeNames = Object.fromEntries(['NORMAL', 'DIALOG', 'MODAL_DIALOG', 'UTILITY', 'MENU']
     .map(name => [name, windowTypeName(Meta.WindowType[name])]));
 results.unknownType = windowTypeName(9999);

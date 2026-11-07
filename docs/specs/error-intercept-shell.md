@@ -180,6 +180,8 @@ delivery: the dedup slot is released, so the next identical window is spooled ag
 most 50) and retried with the next record and on disable; a retry is admitted by the same gate as a new record (the
 per-minute limit and the duplicate window hold for it) and a failed write gives back only its own reservation (a token), never a newer one of the same window.
 
+The queue holds one record per `(rule, wm_class, title)` signature, so a burst of identical windows cannot fill it and push a distinct error out. While the stop switch exists the retry timer writes nothing and keeps the queue. Records that `disable()` could not deliver wait for the next `enable()`, behind the same per-minute limit (the next interceptor adopts the queue and the gate). A user rules file that holds the JSON literal `null` counts as an unusable file, not as an absent one.
+
 ## Stop switch
 
 The file `$XDG_STATE_HOME/error-intercept/DISABLED`, checked with `Gio` on **every** match (no schema, no gsettings,

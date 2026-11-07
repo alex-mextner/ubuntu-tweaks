@@ -22,6 +22,11 @@ const MAX_FAILED_WRITES = 50;
 const SUPPRESSED_LOG_EVERY = 20;
 const QUEUE_RETRY_MS = 30_000;
 
+// What survives a disable: the Interceptor is discarded with each one and the next adopts these, so turning the
+// extension off and on neither drops an error that was waiting nor resets the per-minute limit it waits behind.
+let retainedWrites = [];
+let retainedGate = null;
+
 const log = message => console.log(`[error-intercept] ${message}`);
 const describe = facts => `class=${JSON.stringify(facts.wmClass)} title=${JSON.stringify(facts.title)} pid=${facts.pid}`;
 
@@ -38,14 +43,16 @@ export class Interceptor {
         this._queueRetryMs = queueRetryMs;
         this._queueTimer = 0;
         this._rules = new RulesStore(GLib.build_filenamev([extensionPath, 'window-rules.json']));
-        this._gate = new SpoolGate();
+        this._gate = retainedGate ?? new SpoolGate();
+        retainedGate = null;
         this._watched = new Set();
         this._decided = new Set();
         this._mapped = new Set();
         this._intercepted = new Set();
         this._closeRetries = new Map();
         this._scheduled = new Map();
-        this._failedWrites = [];
+        this._failedWrites = retainedWrites;
+        retainedWrites = [];
         this._pendingWrites = new Set();
         this._suppressed = 0;
         this._stopFile = Gio.File.new_for_path(stopSwitchPath());
@@ -53,6 +60,7 @@ export class Interceptor {
 
     start() {
         this._rules.start();
+        this._armQueueTimer();
         global.display.connectObject('window-created', (_display, window) => this._consider(window, 'created'), this);
         global.window_manager.connectObject('map', (_manager, actor) => this._onMap(actor), this);
         for (const actor of global.get_window_actors()) {
@@ -86,8 +94,11 @@ export class Interceptor {
             GLib.source_remove(this._queueTimer);
             this._queueTimer = 0;
         }
+        retainedWrites = this._failedWrites; // what the flush could not deliver waits for the next enable
+        this._failedWrites = [];
         this._rules.stop();
         this._rules = null;
+        retainedGate = this._gate;
         this._gate = null;
         this._stopFile = null;
         log('disabled');
@@ -295,19 +306,30 @@ export class Interceptor {
         return Math.floor(GLib.get_monotonic_time() / 1000);
     }
 
+    // One entry per signature: identical windows would hold every slot and push a distinct error out, and the
+    // gate would drop all but one of them as duplicates at the retry anyway.
     _keepForLater(entry) {
-        if (this._failedWrites.length < MAX_FAILED_WRITES)
+        const queued = this._failedWrites.some(kept => kept.signature === entry.signature);
+        if (!queued && this._failedWrites.length < MAX_FAILED_WRITES)
             this._failedWrites.push(entry);
-        if (!this._queueTimer && this._failedWrites.length > 0) {
-            this._queueTimer = GLib.timeout_add(GLib.PRIORITY_LOW, this._queueRetryMs, () => {
-                this._queueTimer = 0;
-                this._retryFailedWrites();
-                return GLib.SOURCE_REMOVE;
-            });
-        }
+        this._armQueueTimer();
+    }
+
+    _armQueueTimer() {
+        if (this._queueTimer || this._failedWrites.length === 0)
+            return;
+        this._queueTimer = GLib.timeout_add(GLib.PRIORITY_LOW, this._queueRetryMs, () => {
+            this._queueTimer = 0;
+            this._retryFailedWrites();
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _retryFailedWrites() {
+        if (this._stopped()) { // the stop switch: nothing is written, what waits stays queued until it is lifted
+            this._armQueueTimer();
+            return;
+        }
         const failed = this._failedWrites;
         this._failedWrites = [];
         for (const entry of failed) {

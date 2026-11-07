@@ -23,7 +23,11 @@ function readJson(path) {
         return UNREADABLE;
     }
     try {
-        return JSON.parse(decoder.decode(bytes));
+        const parsed = JSON.parse(decoder.decode(bytes));
+        if (parsed !== null)
+            return parsed;
+        console.log(`[error-intercept] ${path} holds a JSON null: not a rules document`); // null means "no file" to the merge
+        return UNREADABLE;
     } catch (error) {
         console.log(`[error-intercept] ${path} is not valid JSON: ${error.message}`);
         return UNREADABLE;
