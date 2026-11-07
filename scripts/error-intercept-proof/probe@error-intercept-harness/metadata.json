@@ -1,0 +1,6 @@
+{
+  "uuid": "probe@error-intercept-harness",
+  "name": "Error Intercept proof probe",
+  "description": "Test-only: logs when each window is created, mapped, painted for the first time and unmanaged, and takes screenshots on request. Loaded only by the nested-shell proof.",
+  "shell-version": ["50"]
+}

@@ -1,0 +1,122 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "apport-gtk",
+      "action": "intercept",
+      "severity": "warning",
+      "wm_class": ["apport-gtk", "apport-kde"],
+      "require_wm_class": true
+    },
+    {
+      "id": "apport-title",
+      "action": "intercept",
+      "severity": "warning",
+      "window_type": ["NORMAL", "DIALOG", "MODAL_DIALOG"],
+      "wm_class": ["apport.*", "python3?(\\.\\d+)?"],
+      "title": ["Sorry, .* has experienced an internal error\\.?", ".*problem report.*"]
+    },
+    {
+      "id": "update-notifier-error",
+      "action": "intercept",
+      "severity": "warning",
+      "wm_class": ["update-notifier", "update-manager", "org\\.gnome\\.UpdateManager", "Update-manager"],
+      "title": [".*\\b(error|failed|failure|problem|crash(ed)?|unable|could not|couldn't)\\b.*"],
+      "require_wm_class": true
+    },
+    {
+      "id": "gnome-software-error",
+      "action": "intercept",
+      "severity": "warning",
+      "wm_class": ["org\\.gnome\\.Software", "gnome-software"],
+      "window_type": ["DIALOG", "MODAL_DIALOG"],
+      "title": [".*\\b(error|failed|failure|unable|could not|couldn't|cannot)\\b.*"],
+      "require_wm_class": true
+    },
+    {
+      "id": "shell-oh-no",
+      "action": "intercept",
+      "severity": "critical",
+      "wm_class": ["org\\.gnome\\.Shell", "gnome-shell"],
+      "window_type": ["DIALOG", "MODAL_DIALOG"],
+      "title": ["Oh no! Something has gone wrong.*"],
+      "require_wm_class": true
+    },
+    {
+      "id": "firefox-crashreporter",
+      "action": "intercept",
+      "severity": "warning",
+      "wm_class": ["crashreporter", "org\\.mozilla\\.crashreporter", "firefox-crashreporter"],
+      "require_wm_class": true
+    },
+    {
+      "id": "chromium-crash",
+      "action": "intercept",
+      "severity": "warning",
+      "wm_class": ["chrom(e|ium).*", "google-chrome.*", "brave.*", "microsoft-edge.*"],
+      "window_type": ["DIALOG", "MODAL_DIALOG"],
+      "title": [".*(crash|crashed|crash report).*"],
+      "require_wm_class": true
+    },
+    {
+      "id": "generic-error-dialog",
+      "action": "intercept",
+      "severity": "warning",
+      "window_type": ["DIALOG", "MODAL_DIALOG"],
+      "title": [".*internal error.*", ".*has crashed.*", ".*unexpectedly quit.*", ".*has stopped unexpectedly.*"]
+    },
+    {
+      "id": "not-responding",
+      "action": "observe",
+      "severity": "info",
+      "on": ["not-responding"],
+      "wm_class": [".*"]
+    }
+  ],
+  "allow": [
+    {
+      "id": "user-run-bug-reporter",
+      "wm_class": ["apport-gtk", "apport-kde"],
+      "cmdline": [".*apport-(gtk|kde)\\S*\\s+(?!(-c|--crash-file)(\\s|=|$))\\S.*"]
+    },
+    {
+      "id": "user-run-bare-bug-reporter",
+      "wm_class": ["apport-gtk", "apport-kde"],
+      "invoked_as": ["(.*/)?(ubuntu|apport)-bug"]
+    },
+    {
+      "id": "file-manager",
+      "wm_class": ["org\\.gnome\\.Nautilus", "nautilus"]
+    },
+    {
+      "id": "browser-main-windows",
+      "window_type": ["NORMAL"],
+      "wm_class": [
+        "firefox.*", "org\\.mozilla\\.firefox.*", "librewolf.*", "zen.*", "google-chrome.*", "chromium.*", "brave.*",
+        "microsoft-edge.*", "epiphany", "org\\.gnome\\.Epiphany"
+      ]
+    },
+    {
+      "id": "terminals",
+      "wm_class": [
+        "org\\.gnome\\.Terminal", "gnome-terminal.*", "org\\.gnome\\.Console", "kgx", "ghostty", "com\\.mitchellh\\.ghostty",
+        "kitty", "alacritty", "org\\.alacritty", "xterm", "tilix", "foot", "wezterm", "org\\.wezfurlong\\.wezterm",
+        "xfce4-terminal", "konsole", "org\\.kde\\.konsole", "terminator"
+      ]
+    },
+    {
+      "id": "editors-and-ides",
+      "wm_class": [
+        "code", "code-.*", "code-url-handler", "vscodium", "cursor", "zed", "dev\\.zed\\.Zed", "jetbrains-.*", "sublime_text",
+        "org\\.gnome\\.TextEditor", "org\\.gnome\\.gedit", "gedit", "emacs", "gvim", "neovide", "obsidian"
+      ]
+    },
+    {
+      "id": "desktop-shell-and-extensions",
+      "wm_class": [
+        "hyperdock.*", "org\\.gnome\\.Shell\\.Extensions", "org\\.gnome\\.Extensions", "org\\.gnome\\.Settings",
+        "gnome-control-center", "com\\.rastersoft\\.ding"
+      ]
+    }
+  ]
+}

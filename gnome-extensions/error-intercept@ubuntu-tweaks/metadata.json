@@ -1,0 +1,7 @@
+{
+  "uuid": "error-intercept@ubuntu-tweaks",
+  "name": "Error Intercept",
+  "description": "Crash and error windows (apport, update-notifier, GNOME Software, crash reporters) are closed before they are ever drawn and reported to the error-intercept agent instead of the user.",
+  "shell-version": ["50"],
+  "session-modes": ["user", "unlock-dialog"]
+}

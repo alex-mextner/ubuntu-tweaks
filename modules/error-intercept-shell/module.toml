@@ -1,0 +1,19 @@
+description = "Error Intercept (shell part): crash and error windows (apport, update-notifier, GNOME Software, crash reporters) are closed before they are drawn and reported to the error-intercept agent"
+enabled = false   # opt in: [modules.error-intercept-shell] enabled = true in profile.toml or machines/<host>/machine.toml. It closes windows on its own, so it is turned on by a decision, not by a default; the stop switch is the file $XDG_STATE_HOME/error-intercept/DISABLED
+
+[source]
+kind = "local"
+path = "gnome-extensions/error-intercept@ubuntu-tweaks"
+
+# GNOME Shell on Wayland loads extension code only at login: the one re-login after the first apply. Nothing to run, so
+# `ubuntu-tweak finish` only lists it until the extension is ACTIVE.
+[[finish]]
+id = "error-intercept-relogin"
+title = "Log out and back in (loads the error-window interceptor)"
+title_ru = "Выйти из сессии и войти снова (загрузит перехватчик окон с ошибками)"
+why = "GNOME Shell on Wayland loads extension code only at login, so the interceptor that apply just installed starts working after one re-login."
+why_ru = "GNOME Shell на Wayland загружает код расширений только при входе, поэтому перехватчик, который только что поставил apply, начнёт работать после одного перелогина."
+action = "Save your work, log out (top-right menu, Power Off / Log Out, Log Out) and log in again; then run this command again to confirm."
+action_ru = "Сохрани работу, выйди из сессии (меню справа вверху, Выключить / Выйти, Выйти) и войди снова; потом запусти эту команду ещё раз для проверки."
+check = ["./finish", "check"]
+requires = ["apply"]
