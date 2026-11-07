@@ -4,7 +4,9 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -81,6 +83,8 @@ class FakeMachine(Process):
         self.mokutil_ok = True
         self.enrolled_format = "[key {n}]\n  X509v3 Subject Key Identifier:\n    {key}\n"
         self.fail_stop = False
+        self.fail_setfacl = False
+        self.fail_list_units = False
         self.fail_start = None
         self.loaded = set()
         self.active = set()
@@ -116,6 +120,13 @@ class FakeMachine(Process):
     def query(self, argv, *, timeout=60.0, cwd=None):
         argv = list(argv)
         self.queried.append(tuple(argv))
+        for answer in (self._answer_kernel, self._answer_systemd, self._answer_mounts):
+            result = answer(argv)
+            if result is not None:
+                return result
+        return CommandResult(127, "", f"{argv[0]}: not faked")
+
+    def _answer_kernel(self, argv):
         if argv[0] == "dpkg-query":
             ok = argv[-1] in self.packages
             return CommandResult(0 if ok else 1, "install ok installed" if ok else "", "")
@@ -132,17 +143,36 @@ class FakeMachine(Process):
                 return CommandResult(1, "", "EFI variables are not supported on this system")
             body = "".join(self.enrolled_format.format(key=key, n=n) for n, key in enumerate(self.enrolled_keys))
             return CommandResult(0, body, "")
+        return None
+
+    def _answer_systemd(self, argv):
         if argv[:1] == ["git"] and argv[-2:] == ["rev-parse", "HEAD"]:
             return CommandResult(0, f"{self.git_head}\n", "")
         if argv[:2] == ["systemctl", "show"]:
             return CommandResult(0, "loaded\n" if argv[-1] in self.loaded else "not-found\n", "")
+        if argv[:2] == ["systemctl", "list-units"]:
+            if self.fail_list_units:
+                return CommandResult(124, "", "timed out")
+            rows = "".join(
+                f"{unit} {'loaded' if unit in self.loaded else 'not-found'} active mounted {unit}\n"
+                for unit in sorted(self.active)
+                if unit.endswith(".automount")
+            )
+            return CommandResult(0, rows, "")
         if argv[:2] == ["systemctl", "is-active"]:
             on = argv[2] in self.active
             return CommandResult(0 if on else 3, "active\n" if on else "inactive\n", "")
+        return None
+
+    def _answer_mounts(self, argv):
         if argv[0] == "findmnt" and "--verify" in argv:
             ours = lib.MARK_BEGIN in Path(argv[-1]).read_text()
             errors = (1 if self.broken_before else 0) + (1 if self.verify_errors and ours else 0)
             return CommandResult(1 if errors else 0, f"0 parse errors, {errors} errors, 2 warnings\n", "")
+        if argv[0] == "findmnt" and "-M" not in argv:  # the whole mount table, no path is looked at
+            rows = [(point, kind) for point, (kind, _) in sorted(self.mounted.items())]
+            rows += [(lib.automount_point(unit), "autofs") for unit in sorted(self.active) if unit.endswith(".automount")]
+            return CommandResult(0, "".join(f"{point} {kind}\n" for point, kind in rows), "")
         if argv[0] == "findmnt":
             point = argv[-1]
             lines = []
@@ -164,7 +194,7 @@ class FakeMachine(Process):
             )
         if argv[0].endswith("apfsutil"):
             return CommandResult(0, self.apfsutil, "")
-        return CommandResult(127, "", f"{argv[0]}: not faked")
+        return None
 
     def execute(self, argv, *, input_text=None, cwd=None):
         argv = list(argv)
@@ -188,6 +218,9 @@ class FakeMachine(Process):
             (build / "apfsutil").write_bytes(b"#!/bin/sh\n")
         elif argv[:2] == ["systemctl", "daemon-reload"]:
             self.loaded = self._units()
+        elif argv[0] == "setfacl":
+            if self.fail_setfacl:
+                raise CommandError(f"{' '.join(argv)}: exited with status 1")
         elif argv[:2] == ["systemctl", "stop"]:
             if self.fail_stop:
                 raise CommandError(f"{' '.join(argv)}: exited with status 1")
@@ -277,7 +310,7 @@ class FindingsTest(DisksCase):
         self.assertTrue(lines[0].startswith("apt-get install git cmake"))
         self.assertIn("mkdir /mnt/mac-backups", lines)
         self.assertIn(f"  {APFS_ENTRY}", lines)
-        self.assertIn("systemctl daemon-reload; systemctl start mnt-mac\\x2dbackups.automount", lines)
+        self.assertIn("systemctl daemon-reload; systemctl start 'mnt-mac\\x2dbackups.automount'", lines)
 
     def test_a_foreign_fstab_line_for_the_same_device_is_a_manual_fact(self):
         (self.root / "etc/fstab").write_text(STOCK_FSTAB + f"UUID={APFS_UUID} /media/old apfs ro 0 0\n")
@@ -488,7 +521,9 @@ class ApplyTest(DisksCase):
         self.module(machine).apply()
         module = self.module(machine, {})
         self.assertEqual(module.plan()[0], "remove the ubuntu-tweaks disks block from /etc/fstab")
-        self.assertTrue(any(line.startswith("systemctl stop mnt-mac\\x2dbackups.automount") for line in module.plan()))
+        self.assertTrue(
+            any(line.startswith("systemctl stop 'mnt-mac\\x2dbackups.automount'") for line in module.plan())
+        )
 
     def test_plan_says_needs_manual_for_what_install_refuses(self):
         machine = self.machine()
@@ -498,8 +533,14 @@ class ApplyTest(DisksCase):
         self.assertFalse(any(line.startswith("systemctl stop") for line in plan))
         home_missing = {"mounts": {"data": {"uuid": "1111-1111", "fstype": "ext4", "mountpoint": "~/data"}}}
         plan = self.module(self.machine(attached=False), home_missing).plan()
-        self.assertTrue(
-            any(line.startswith("needs manual: data: the home directory /home/alice does not exist") for line in plan)
+        self.assertIn(
+            "needs manual: data: mount point /home/alice/data: the home directory /home/alice does not exist", plan
+        )
+        with self.assertRaises(NeedsManual) as caught:  # install refuses with exactly the plan's words
+            self.module(self.machine(attached=False), home_missing).apply()
+        self.assertEqual(
+            str(caught.exception),
+            "; ".join(line.removeprefix("needs manual: ") for line in plan[:-1]) + "; nothing was changed",
         )
         self.assertFalse(any(line.startswith("mkdir") for line in plan))
 
@@ -933,6 +974,302 @@ class KernelDriverTest(DisksCase):
         self.module(machine, self.options()).apply()
         self.assertNotIn(("modprobe", "apfs"), machine.queried)
         self.assertFalse(any(call[0] == "apt-get" for call in machine.executed))
+
+
+class SpiedPaths:
+    """The paths the module looks at (``stat``, ``lstat``, ``open``, ``mkdir``), whichever way it asks."""
+
+    def __init__(self):
+        self.paths = []
+        self._patches = []
+
+    def __enter__(self):
+        for name in ("stat", "lstat", "open", "mkdir"):
+            real = getattr(os, name)
+
+            def spy(path, *args, _real=real, **kwargs):
+                self.paths.append(str(path))
+                return _real(path, *args, **kwargs)
+
+            patch = mock.patch.object(os, name, spy)
+            patch.start()
+            self._patches.append(patch)
+        return self
+
+    def __exit__(self, *exc):
+        for patch in self._patches:
+            patch.stop()
+
+    def touched(self, fragment):
+        return [path for path in self.paths if fragment in path]
+
+
+class NewMountPointUnderARunningOldAutomountTest(DisksCase):
+    """A path below the mount point of a running automount unit mounts that disk the moment anything looks at it."""
+
+    UNIT = "mnt-mac\\x2dbackups.automount"
+    NESTED = {"mounts": {"win": {"uuid": NTFS_UUID, "fstype": "ntfs", "mountpoint": "/mnt/mac-backups/win"}}}
+
+    def old_disk_running(self):
+        machine = self.machine(attached=False)
+        self.module(machine).apply()  # /mnt/mac-backups with its automount unit running, the disk unplugged
+        self.assertIn(self.UNIT, machine.active)
+        return machine
+
+    def test_plan_and_install_both_stop_at_a_manual_step_and_never_look_at_the_new_path(self):
+        machine = self.old_disk_running()
+        machine.executed.clear()
+        before = self.fstab()
+        with SpiedPaths() as spied:
+            plan = self.module(machine, self.NESTED).plan()
+            with self.assertRaises(NeedsManual) as caught:
+                self.module(machine, self.NESTED).apply()
+            facts = self.facts(self.module(machine, self.NESTED))
+        self.assertEqual(spied.touched("mac-backups/win"), [])
+        self.assertTrue(plan[0].startswith("needs manual: win:"), plan)
+        self.assertIn(f"systemctl stop {shlex.quote(self.UNIT)}", plan[0])
+        self.assertIn(f"systemctl stop {shlex.quote(self.UNIT)}", str(caught.exception))
+        self.assertFalse(any(line.startswith(("mkdir", "write", "systemctl")) for line in plan))
+        self.assertEqual(machine.executed, [])
+        self.assertEqual(self.fstab(), before)
+        self.assertFalse((self.root / "mnt/mac-backups/win").exists())  # the walk through the old automount never ran
+        point = facts["win: mount point /mnt/mac-backups/win"]
+        self.assertFalse(point.ok)
+        self.assertTrue(point.manual)
+
+    def test_an_automount_of_the_anchor_itself_is_not_another_disk(self):
+        machine = self.machine(attached=False)
+        machine.active.add(lib.unit_name("/mnt", "automount"))
+        self.assertFalse(any(line.startswith("needs manual") for line in self.module(machine).plan()))
+        self.module(machine).apply()
+        self.assertTrue((self.root / "mnt/mac-backups").is_dir())
+
+    def test_install_stops_when_the_running_automounts_cannot_be_listed(self):
+        machine = self.old_disk_running()
+        machine.fail_list_units = True
+        machine.executed.clear()
+        with self.assertRaises(ModuleError):
+            self.module(machine, self.NESTED).apply()
+        self.assertEqual(machine.executed, [])
+        self.assertFalse((self.root / "mnt/mac-backups/win").exists())
+        facts = {f.subject: f for f in self.module(machine, self.NESTED).findings()}
+        point = facts["win: mount point /mnt/mac-backups/win"]
+        self.assertTrue(point.manual and "cannot tell" in point.detail)  # check and plan do not look inside either
+        self.assertTrue(any("cannot tell" in line for line in self.module(machine, self.NESTED).plan()))
+
+    def test_a_new_mount_point_below_a_plain_mounted_disk_is_a_manual_step(self):
+        machine = self.machine(attached=False)
+        machine.mounted["/mnt/mac-backups"] = ("fuse", "ro")  # an old `automount = false` disk, still mounted
+        with self.assertRaises(NeedsManual) as caught:
+            self.module(machine, self.NESTED).apply()
+        self.assertIn("a filesystem that is mounted", str(caught.exception))
+        self.assertFalse((self.root / "mnt/mac-backups/win").exists())
+        self.assertEqual(machine.executed, [])
+        self.assertTrue(any("umount" in line for line in self.module(machine, self.NESTED).plan()))
+
+    def test_once_the_unit_is_stopped_the_move_goes_through(self):
+        machine = self.old_disk_running()
+        machine.active.discard(self.UNIT)  # what the manual step asks for
+        with SpiedPaths() as spied:
+            self.module(machine, self.NESTED).apply()  # also proves the spy sees what the module looks at
+        self.assertNotEqual(spied.touched("mac-backups/win"), [])
+        self.assertTrue((self.root / "mnt/mac-backups/win").is_dir())
+        self.assertEqual([f for f in self.module(machine, self.NESTED).findings() if not f.ok], [])
+
+    def test_a_mount_point_beside_the_old_one_is_no_manual_step(self):
+        machine = self.old_disk_running()
+        beside = {"mounts": {"win": {"uuid": NTFS_UUID, "fstype": "ntfs", "mountpoint": "/mnt/mac-backups-2"}}}
+        self.assertFalse(any(line.startswith("needs manual") for line in self.module(machine, beside).plan()))
+
+
+class OrphanedAutomountUnitsTest(DisksCase):
+    """Versions before the stop logic removed the fstab block and left its automount units running."""
+
+    UNIT = "mnt-mac\\x2dbackups.automount"
+
+    def orphaned(self, *, attached=False):
+        machine = self.machine(attached=attached)
+        self.module(machine).apply()
+        (self.root / "etc/fstab").write_text(STOCK_FSTAB)  # the block is gone ...
+        machine.loaded = set()  # ... systemd forgot the unit file after its daemon-reload ...
+        self.assertIn(self.UNIT, machine.active)  # ... and the running unit stayed
+        return machine
+
+    def test_check_sees_the_orphan_and_install_stops_it_once(self):
+        machine = self.orphaned()
+        module = self.module(machine, {})
+        self.assertTrue(any(not f.ok and self.UNIT in f.subject + f.detail for f in module.findings()))
+        plan = module.plan()
+        self.assertTrue(any(line.startswith(f"systemctl stop {shlex.quote(self.UNIT)}") for line in plan), plan)
+        self.assertFalse(any("remove the ubuntu-tweaks disks block" in line for line in plan))
+        module.apply()
+        self.assertIn(("systemctl", "stop", self.UNIT), machine.executed)
+        self.assertNotIn(self.UNIT, machine.active)
+        self.assertEqual(self.module(machine, {}).findings(), [])
+        self.assertEqual(self.module(machine, {}).plan(), [])
+        machine.executed.clear()
+        self.module(machine, {}).apply()
+        self.assertEqual(machine.executed, [])
+
+    def test_an_orphan_with_a_filesystem_behind_it_is_a_manual_step_in_plan_and_install(self):
+        machine = self.orphaned(attached=True)
+        self.assertIn("/mnt/mac-backups", machine.mounted)
+        machine.executed.clear()
+        module = self.module(machine, {})
+        plan = module.plan()
+        self.assertTrue(plan[0].startswith("needs manual: /mnt/mac-backups is still mounted"), plan)
+        with self.assertRaises(NeedsManual) as caught:
+            module.apply()
+        self.assertIn("umount /mnt/mac-backups", str(caught.exception))
+        self.assertEqual(machine.executed, [])
+        self.assertIn(self.UNIT, machine.active)
+
+    def test_units_that_are_not_leftovers_of_this_module_are_left_alone(self):
+        machine = self.orphaned()
+        elsewhere = lib.unit_name("/var/lib/other", "automount")  # a mount point this module never manages
+        by_hand = lib.unit_name("/mnt/by-hand", "automount")  # one an fstab line of the owner still describes
+        machine.active |= {elsewhere, by_hand}
+        machine.loaded |= {by_hand}
+        self.module(machine, {}).apply()
+        self.assertEqual(machine.active, {elsewhere, by_hand})
+
+    def test_a_unit_without_a_file_on_a_machine_this_module_never_wrote_is_left_alone(self):
+        machine = self.orphaned()
+        (self.root / "etc/fstab.pre-ubuntu-tweaks").unlink()  # the owner's own line, removed by hand
+        module = self.module(machine, {})
+        self.assertEqual(module.findings(), [])
+        self.assertEqual(module.plan(), [])
+        machine.executed.clear()
+        module.apply()
+        self.assertEqual(machine.executed, [])
+        self.assertIn(self.UNIT, machine.active)
+
+    def test_a_declaration_that_comes_back_keeps_its_running_unit(self):
+        machine = self.orphaned()
+        machine.executed.clear()
+        self.module(machine).apply()
+        self.assertFalse(any(call[:2] == ("systemctl", "stop") for call in machine.executed))
+        self.assertIn(self.UNIT, machine.active)
+        self.assertEqual([f for f in self.module(machine).findings() if not f.ok], [])
+
+
+class BlockedKernelDriverIsRefusedUpFrontTest(DisksCase):
+    def test_install_refuses_before_it_builds_another_driver_exactly_where_plan_stops(self):
+        machine = self.machine(kernel_apfs="0.3.18")
+        machine.sig_key = ""
+        machine.set_lockdown("integrity")
+        options = {
+            "mounts": {
+                "plain": {"uuid": "1111-1111", "fstype": "apfs", "driver": "fuse"},
+                "vault": {"uuid": APFS_UUID, "fstype": "apfs", "driver": "kernel"},
+            }
+        }
+        plan = self.module(machine, options).plan()
+        self.assertTrue(plan[0].startswith("needs manual: the apfs module is unsigned"), plan)
+        self.assertEqual(plan[-1], "nothing else is done until this is settled")
+        with self.assertRaises(NeedsManual) as caught:
+            self.module(machine, options).apply()
+        self.assertIn("the apfs module is unsigned", str(caught.exception))
+        self.assertIn("mokutil --import", str(caught.exception))
+        self.assertEqual(machine.executed, [])  # no apt-get, no build, no modprobe
+        self.assertEqual(self.fstab(), STOCK_FSTAB)
+        self.assertFalse((self.root / "usr/local/bin/apfs-fuse").exists())
+        self.assertFalse((self.root / "mnt/vault").exists())
+
+
+class UnreadableLockdownTest(DisksCase):
+    def unsigned_module(self):
+        machine = self.machine(kernel_apfs="0.3.18")
+        machine.sig_key = ""
+        return machine
+
+    def test_a_lockdown_file_that_cannot_be_read_is_not_read_as_no_lockdown(self):
+        machine = self.unsigned_module()
+        (self.root / "sys/kernel/security/lockdown").mkdir(parents=True)  # exists, reading it is an error
+        module = self.module(machine)
+        state, reason = module._apfs_kernel_state()
+        self.assertIs(state, disks.KernelApfs.BLOCKED)
+        self.assertIn("lockdown", reason)
+        self.assertIn(" fuse.apfs-fuse ", module._entries()[0][2])  # auto does not trust a kernel it cannot read
+
+    def test_an_unreadable_lockdown_file_still_lets_an_enrolled_signed_module_through(self):
+        machine = self.machine(kernel_apfs="0.3.18")
+        machine.enrolled_keys = [machine.sig_key]
+        (self.root / "sys/kernel/security/lockdown").mkdir(parents=True)
+        self.assertIs(self.module(machine)._apfs_kernel_state()[0], disks.KernelApfs.USABLE)
+
+    def test_an_unreadable_sig_enforce_is_not_read_as_not_enforcing(self):
+        machine = self.unsigned_module()
+        (self.root / "sys/module/module/parameters/sig_enforce").mkdir(parents=True)
+        self.assertIs(self.module(machine)._apfs_kernel_state()[0], disks.KernelApfs.BLOCKED)
+
+    def test_a_kernel_without_a_lockdown_file_has_no_lockdown(self):
+        self.assertIs(self.module(self.unsigned_module())._apfs_kernel_state()[0], disks.KernelApfs.USABLE)
+
+
+class EmptyProfilePlanTest(DisksCase):
+    def test_plan_with_a_manual_line_prints_nothing_else(self):
+        machine = self.machine()
+        self.module(machine).apply()  # the disk is mounted behind its automount unit
+        plan = self.module(machine, {}).plan()
+        self.assertTrue(plan[0].startswith("needs manual: /mnt/mac-backups is still mounted"), plan)
+        self.assertEqual(plan[-1], "nothing else is done until this is settled")
+        self.assertFalse(any("remove the ubuntu-tweaks disks block" in line for line in plan))
+        with self.assertRaises(NeedsManual):
+            self.module(machine, {}).apply()
+
+
+class MediaDirectoryTest(DisksCase):
+    """/media/<user> is the directory udisks2 manages for removable media: it makes it 0750 with an ACL for the user."""
+
+    OPTIONS = {"mounts": {"usb": {"uuid": "1111-1111", "fstype": "ext4", "mountpoint": "/media/alice/usb"}}}
+    ACL = ("setfacl", "-m", "u:1000:rx")
+
+    def test_a_new_media_directory_is_0750_with_an_acl_for_the_user(self):
+        machine = self.machine(attached=False)
+        self.module(machine, self.OPTIONS).apply()
+        base = self.root / "media/alice"
+        self.assertEqual(stat.S_IMODE(base.stat().st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE((self.root / "media").stat().st_mode), 0o755)
+        acl_calls = [call for call in machine.executed if call[:3] == self.ACL]
+        self.assertEqual(len(acl_calls), 1)
+        self.assertEqual(Path(acl_calls[0][3]).parent, base.parent)  # set on the staging directory, then renamed in
+        self.assertEqual([p.name for p in base.parent.iterdir()], ["alice"])
+        self.assertTrue((base / "usb").is_dir())
+        self.assertEqual(self.chowned, [])  # /media/<user> stays root's: the ACL, not the owner, lets the user in
+
+    def test_plan_names_the_directory_and_its_acl(self):
+        plan = self.module(self.machine(attached=False), self.OPTIONS).plan()
+        self.assertIn("mkdir -m 0750 /media/alice; setfacl -m u:1000:rx /media/alice", plan)
+        self.assertLess(
+            plan.index("mkdir -m 0750 /media/alice; setfacl -m u:1000:rx /media/alice"),
+            plan.index("mkdir /media/alice/usb"),
+        )
+
+    def test_the_acl_package_is_installed_before_setfacl_is_needed(self):
+        machine = self.machine(attached=False)
+        self.assertIn("apt-get install acl", self.module(machine, self.OPTIONS).plan())
+        self.module(machine, self.OPTIONS).apply()
+        apt = [i for i, call in enumerate(machine.executed) if call[0] == "apt-get" and "acl" in call]
+        acl = [i for i, call in enumerate(machine.executed) if call[:3] == self.ACL]
+        self.assertTrue(apt and acl and apt[0] < acl[0])
+
+    def test_an_existing_media_directory_is_never_changed(self):
+        base = self.root / "media/alice"
+        base.mkdir(parents=True)
+        base.chmod(0o755)
+        machine = self.machine(attached=False)
+        self.module(machine, self.OPTIONS).apply()
+        self.assertEqual(stat.S_IMODE(base.stat().st_mode), 0o755)
+        self.assertFalse(any(call[0] == "setfacl" for call in machine.executed))
+
+    def test_a_directory_whose_acl_failed_is_not_left_behind_without_it(self):
+        machine = self.machine(attached=False)
+        machine.fail_setfacl = True
+        with self.assertRaises(CommandError):
+            self.module(machine, self.OPTIONS).apply()
+        self.assertEqual(list((self.root / "media").iterdir()), [])  # no directory, no staging leftover
+        self.assertEqual(self.fstab(), STOCK_FSTAB)
 
 
 class GeneratedFstabTest(DisksCase):

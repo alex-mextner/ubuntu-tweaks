@@ -183,6 +183,17 @@ def unit_name(path: str, suffix: str) -> str:
     return "".join(out) + "." + suffix
 
 
+def automount_point(unit: str) -> str:
+    """The mount point an automount unit is named for (``systemd-escape --unescape --path``, the inverse of
+    ``unit_name``): ``mnt-mac\\x2dbackups.automount`` -> ``/mnt/mac-backups``."""
+    name = unit.removesuffix(".automount")
+    if name == "-":
+        return "/"
+    raw = ("/" + name.replace("-", "/")).encode("utf-8")
+    raw = re.sub(rb"\\x([0-9a-fA-F]{2})", lambda found: bytes([int(found.group(1), 16)]), raw)
+    return raw.decode("utf-8", errors="replace")
+
+
 def _fail(name: str, message: str) -> ConfigError:
     return ConfigError(f"[modules.disks.mounts.{name}] {message}")
 

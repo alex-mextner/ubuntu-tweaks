@@ -26,6 +26,7 @@ import enum
 import os
 import pwd
 import re
+import shlex
 import shutil
 import stat
 import sys
@@ -61,10 +62,23 @@ APFS_FUSE_STAMP = "usr/local/share/ubuntu-tweaks/apfs-fuse.commit"
 # of the commit alone, so it is never taken for this one and is rebuilt by root.
 APFS_FUSE_RECIPE = "root-build"
 APFS_FUSE_PACKAGES = ("fuse3",)
-APFS_FUSE_BUILD_DEPS = ("git", "cmake", "g++", "make", "pkg-config", "libfuse3-dev", "libbz2-dev", "zlib1g-dev", "libattr1-dev", "ca-certificates")
+APFS_FUSE_BUILD_DEPS = (
+    "git",
+    "cmake",
+    "g++",
+    "make",
+    "pkg-config",
+    "libfuse3-dev",
+    "libbz2-dev",
+    "zlib1g-dev",
+    "libattr1-dev",
+    "ca-certificates",
+)
 # apfs-fuse's last commit predates GCC 15, whose headers no longer pull in these three by accident
 APFS_FUSE_CXXFLAGS = "-include cstdint -include vector -include cstring"
 NTFS_3G_PACKAGE = "ntfs-3g"
+ACL_PACKAGE = "acl"
+LISTING_FAILED = ("", "")
 PROC_FILESYSTEMS = "proc/filesystems"
 LOCKDOWN = "sys/kernel/security/lockdown"
 SIG_ENFORCE = "sys/module/module/parameters/sig_enforce"
@@ -134,6 +148,7 @@ class Disks(Module):
         self._trusted_uid = trusted_uid  # the owner a root-run binary must have
         self._specs = lib.parse_disks(options, home=str(account.home), user=account.name)
         self._kernel: tuple[KernelApfs, str] | None = None
+        self._listing_must_work = False
         self._home = str(account.home).rstrip("/")
 
     # -- facts about the machine ------------------------------------------------------------------
@@ -168,9 +183,21 @@ class Disks(Module):
     def _apfs_loaded(self) -> bool:
         return any(line.split()[-1:] == ["apfs"] for line in self._read(PROC_FILESYSTEMS).splitlines())
 
+    def _read_kernel_file(self, relative: str) -> str:
+        """The text of a kernel status file; ``""`` when the kernel has no such file (no lockdown support, no module
+        signing). A file that is there but cannot be read raises ``OSError``: it is not the same as "off"."""
+        try:
+            return self._path(relative).read_text(encoding="utf-8")
+        except (FileNotFoundError, NotADirectoryError):
+            return ""
+
     def _modules_must_be_signed(self) -> bool:
-        lockdown = self._read(LOCKDOWN)
-        return "[integrity]" in lockdown or "[confidentiality]" in lockdown or self._read(SIG_ENFORCE).strip() == "Y"
+        lockdown = self._read_kernel_file(LOCKDOWN)
+        return (
+            "[integrity]" in lockdown
+            or "[confidentiality]" in lockdown
+            or self._read_kernel_file(SIG_ENFORCE).strip() == "Y"
+        )
 
     def _apfs_kernel_state(self) -> tuple[KernelApfs, str]:
         """``(state, reason)`` of the ``apfs`` kernel module; asked of the machine once per run (``_forget_kernel``
@@ -188,20 +215,38 @@ class Disks(Module):
         code, out = self._query("modinfo", "-F", "version", "apfs")
         if code != 0 or not out:
             return KernelApfs.MISSING, ""
-        if not self._modules_must_be_signed():
+        unknown = ""
+        try:
+            signed_only = self._modules_must_be_signed()
+        except OSError as error:
+            # Unknown is treated as "signed only": a module Canonical or an enrolled key signed loads under any lockdown.
+            where = error.filename or f"/{LOCKDOWN} or /{SIG_ENFORCE}"
+            signed_only = True
+            unknown = f"; cannot read {where} ({error.strerror}), so it is treated as a kernel that only loads signed modules"
+        if not signed_only:
             return KernelApfs.USABLE, ""
         code, signer = self._query("modinfo", "-F", "signer", "apfs")
         if code == 0 and signer.startswith("Canonical"):
             return KernelApfs.USABLE, ""
         code, key = self._query("modinfo", "-F", "sig_key", "apfs")
         if code != 0 or not key:
-            return KernelApfs.BLOCKED, "the apfs module is unsigned and this kernel only loads signed modules (Secure Boot lockdown)"
+            return (
+                KernelApfs.BLOCKED,
+                "the apfs module is unsigned and this kernel only loads signed modules (Secure Boot lockdown)" + unknown,
+            )
         code, listing = self._query("mokutil", "--list-enrolled")
         if code != 0:
-            # An answer the module cannot verify is not a working driver: auto stays on FUSE, install still tries modprobe.
-            return KernelApfs.BLOCKED, f"the apfs module is signed with key {key} but `mokutil --list-enrolled` cannot say whether it is enrolled"
+            # An answer the module cannot verify is not a working driver: auto stays on FUSE and install asks a person.
+            return (
+                KernelApfs.BLOCKED,
+                f"the apfs module is signed with key {key} but `mokutil --list-enrolled` cannot say whether it is enrolled "
+                "(if it is, `modprobe apfs` by hand loads it and the next run goes on)" + unknown,
+            )
         if key_id(key) not in enrolled_key_ids(listing):
-            return KernelApfs.BLOCKED, f"the apfs module is signed with key {key}, which is not enrolled (Secure Boot lockdown)"
+            return (
+                KernelApfs.BLOCKED,
+                f"the apfs module is signed with key {key}, which is not enrolled (Secure Boot lockdown)" + unknown,
+            )
         return KernelApfs.USABLE, ""
 
     def _apfs_kernel_ok(self) -> bool:
@@ -258,6 +303,8 @@ class Disks(Module):
                 needs.add("apfs-fuse" if driver == "fuse" else "apfs-kernel")
             elif driver == "ntfs-3g":
                 needs.add("ntfs-3g")
+            if self._media_directory_lines(spec):
+                needs.add("acl")
         return needs
 
     # -- drivers ------------------------------------------------------------------------------------
@@ -270,7 +317,9 @@ class Disks(Module):
             return False
         executable = bool(info.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
         others_can_write = bool(info.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
-        root_only = stat.S_ISREG(info.st_mode) and executable and not others_can_write and info.st_uid == self._trusted_uid
+        root_only = (
+            stat.S_ISREG(info.st_mode) and executable and not others_can_write and info.st_uid == self._trusted_uid
+        )
         return root_only and self._read(APFS_FUSE_STAMP).strip() == self._stamp()
 
     @staticmethod
@@ -294,6 +343,8 @@ class Disks(Module):
                 found.append(Finding(state is not KernelApfs.MISSING, subject))
         if "ntfs-3g" in needs:
             found.append(Finding(self._package_installed(NTFS_3G_PACKAGE), f"package {NTFS_3G_PACKAGE}"))
+        if "acl" in needs:
+            found.append(Finding(self._package_installed(ACL_PACKAGE), f"package {ACL_PACKAGE} (setfacl, for /media/<user>)"))
         return found
 
     # -- findings -----------------------------------------------------------------------------------
@@ -313,10 +364,12 @@ class Disks(Module):
             Finding(self._loaded(mount_unit), f"{who} systemd knows {mount_unit}"),
         ]
         if spec.automount:
-            found.append(Finding(self._unit_is("is-active", automount_unit, "active"), f"{who} {automount_unit} active"))
+            found.append(
+                Finding(self._unit_is("is-active", automount_unit, "active"), f"{who} {automount_unit} active")
+            )
         elif present:
             found.append(Finding(self._unit_is("is-active", mount_unit, "active"), f"{who} {mount_unit} active"))
-        state = self._mounted(spec)
+        state = None if self._covering_automount(spec) else self._mounted(spec)
         if state is not None and state[0] != "autofs":
             is_ro = "ro" in state[1].split(",")
             wanted = "read-only" if spec.read_only else "read-write"
@@ -324,7 +377,9 @@ class Disks(Module):
                 Finding(
                     is_ro == spec.read_only,
                     f"{who} mounted {wanted} ({state[0]})",
-                    "" if is_ro == spec.read_only else f"it is mounted {'read-only' if is_ro else 'read-write'}: "
+                    ""
+                    if is_ro == spec.read_only
+                    else f"it is mounted {'read-only' if is_ro else 'read-write'}: "
                     f"unmount {spec.mountpoint} and let systemd mount it again",
                     manual=is_ro != spec.read_only,
                 )
@@ -338,13 +393,30 @@ class Disks(Module):
             return Finding(False, subject, f"{problem}: remove or fix it by hand", manual=True)
         return Finding(self._rooted(spec.mountpoint).is_dir(), subject)
 
+    def _leftover_findings(self, entries: list[tuple[lib.DiskSpec, str, str]]) -> list[Finding]:
+        """Running automount units of this module that no declaration (and no block in the file) asks for."""
+        in_block = lib.automount_points(lib.managed_lines(self._fstab()) or [])
+        return [
+            Finding(
+                False,
+                f"automount unit {unit} runs for {point}, which no declaration asks for",
+                self._busy_message(point) if mounted else "install stops it (below a declared mount point: stop it first)",
+                manual=mounted,
+            )
+            for unit, point, mounted in self._active_dropped(entries)
+            if unit not in in_block
+        ]
+
     def findings(self) -> list[Finding]:
         text = self._fstab()
         managed = lib.managed_lines(text)
         if not self._specs:
-            if managed is None:
-                return []
-            return [Finding(False, "/etc/fstab has a block of ubuntu-tweaks disks that no profile declares any more")]
+            found = []
+            if managed is not None:
+                found.append(
+                    Finding(False, "/etc/fstab has a block of ubuntu-tweaks disks that no profile declares any more")
+                )
+            return found + self._leftover_findings([])
         entries = self._entries()
         found = self._driver_findings()
         expected = [entry for _, _, entry in entries]
@@ -367,55 +439,59 @@ class Disks(Module):
         entry_facts_ok = not extra and all(entry in (managed or []) for entry in expected)
         if current is not None and entry_facts_ok and current != generated:
             found.append(Finding(False, BLOCK_FACT, lib.block_drift(generated, current)))
-        return found
+        return found + self._leftover_findings(entries)
 
     # -- plan ---------------------------------------------------------------------------------------
 
     def _stop_lines(self, entries: list[tuple[lib.DiskSpec, str, str]]) -> list[str]:
-        lines = []
-        for unit, point, mounted in self._active_dropped(entries):
-            if mounted:
-                lines.append(f"needs manual: {self._busy_message(point)}")
-            else:
-                lines.append(f"systemctl stop {unit}  # {point} is no longer asked for and nothing is mounted behind it")
-        return lines
+        return [
+            f"systemctl stop {shlex.quote(unit)}  # {point} is no longer asked for and nothing is mounted behind it"
+            for unit, point, mounted in self._active_dropped(entries)
+            if not mounted
+        ]
 
     def plan(self) -> list[str]:
-        if not self._specs:
-            if lib.managed_lines(self._fstab()) is None:
-                return []
-            return ["remove the ubuntu-tweaks disks block from /etc/fstab"] + self._stop_lines([])
+        entries = self._entries()
+        steps = self._manual_steps(entries)
+        if steps:  # install refuses before it does anything else: so does the plan
+            return [f"needs manual: {step}" for step in steps] + ["nothing else is done until this is settled"]
         lines: list[str] = []
+        if not self._specs:
+            if lib.managed_lines(self._fstab()) is not None:
+                lines.append("remove the ubuntu-tweaks disks block from /etc/fstab")
+            return lines + self._stop_lines(entries)
         needs = self._needs()
         if "apfs-fuse" in needs and not self._apfs_fuse_ok():
             url, commit = lib.PINNED_APFS_FUSE
-            lines.append(f"apt-get install {' '.join(APFS_FUSE_BUILD_DEPS)}; build apfs-fuse {commit[:7]} from {url} as root in a private directory")
+            lines.append(
+                f"apt-get install {' '.join(APFS_FUSE_BUILD_DEPS)}; build apfs-fuse {commit[:7]} from {url} as root in a private directory"
+            )
             lines.append(f"install /{APFS_FUSE_BIN} and /{APFSUTIL_BIN}")
         if "apfs-kernel" in needs:
-            state, reason = self._apfs_kernel_state()
+            state, _ = self._apfs_kernel_state()
             if state is KernelApfs.MISSING:
                 lines.append(f"apt-get install {lib.APFS_DKMS_PACKAGE} linux-headers-$(uname -r); modprobe apfs")
-            elif state is KernelApfs.BLOCKED:
-                lines.append(f"needs manual: {reason}. {SECURE_BOOT_REMEDY}")
             elif state is KernelApfs.USABLE:
                 lines.append("modprobe apfs  # installed, not loaded yet")
         if "ntfs-3g" in needs and not self._package_installed(NTFS_3G_PACKAGE):
             lines.append(f"apt-get install {NTFS_3G_PACKAGE}")
-        entries = self._entries()
+        if "acl" in needs and not self._package_installed(ACL_PACKAGE):
+            lines.append(f"apt-get install {ACL_PACKAGE}")
+        made: set[str] = set()
         for spec, _, _ in entries:
-            problem = self._mountpoint_problem(spec)
-            if problem is not None:
-                lines.append(f"needs manual: {spec.name}: {problem}")
-            elif not self._rooted(spec.mountpoint).is_dir():
+            for line in self._media_directory_lines(spec):
+                if line not in made:
+                    made.add(line)
+                    lines.append(line)
+            if not self._rooted(spec.mountpoint).is_dir():
                 lines.append(f"mkdir {spec.mountpoint}")
         lines += self._stop_lines(entries)
-        manual = [line for line in lines if line.startswith("needs manual:")]
-        if manual:  # install refuses before it does anything else: so does the plan
-            return manual + ["nothing else is done until this is settled"]
         generated, current = lib.fstab_block(entries), lib.managed_block(self._fstab())
         if current != generated:
             write, remove = lib.block_changes(generated, current)
-            lines.append(f"write the ubuntu-tweaks block of /etc/fstab ({len(entries)} disk(s)); the rest of the file stays")
+            lines.append(
+                f"write the ubuntu-tweaks block of /etc/fstab ({len(entries)} disk(s)); the rest of the file stays"
+            )
             lines += [f"  {line}" for line in write] + [f"  remove: {line}" for line in remove]
             if not write and not remove:
                 lines.append("  (the lines are the same; their order or the marker lines differ)")
@@ -423,7 +499,7 @@ class Disks(Module):
             mount_unit, automount_unit = self._units(spec)
             unit = automount_unit if spec.automount else mount_unit
             if not self._unit_is("is-active", unit, "active"):
-                lines.append(f"systemctl daemon-reload; systemctl start {unit}")
+                lines.append(f"systemctl daemon-reload; systemctl start {shlex.quote(unit)}")
         return lines
 
     # -- install (root) -----------------------------------------------------------------------------
@@ -458,7 +534,9 @@ class Disks(Module):
         try:
             descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         except OSError as error:
-            raise ModuleError(f"the build result {source} is missing or a symbolic link ({error.strerror}); nothing was installed") from None
+            raise ModuleError(
+                f"the build result {source} is missing or a symbolic link ({error.strerror}); nothing was installed"
+            ) from None
         with os.fdopen(descriptor, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ModuleError(f"the build result {source} is not a regular file; nothing was installed")
@@ -509,11 +587,15 @@ class Disks(Module):
             self._install_apfs_kernel()
         if "ntfs-3g" in needs and not self._package_installed(NTFS_3G_PACKAGE):
             self._apt_install(NTFS_3G_PACKAGE)
+        if "acl" in needs and not self._package_installed(ACL_PACKAGE):
+            self._apt_install(ACL_PACKAGE)
 
     def _anchor(self, spec: lib.DiskSpec) -> str:
         anchor = lib.mountpoint_anchor(spec.mountpoint, self._home, self._account.name)
         if anchor is None:  # the declaration parser refuses these: only a hand-built spec gets here
-            raise ModuleError(f"{spec.name}: mount point {spec.mountpoint} is not below /mnt, /media/<user> or the home directory")
+            raise ModuleError(
+                f"{spec.name}: mount point {spec.mountpoint} is not below /mnt, /media/<user> or the home directory"
+            )
         return anchor
 
     def _mountpoint_parts(self, spec: lib.DiskSpec) -> tuple[str, tuple[str, ...]]:
@@ -521,8 +603,27 @@ class Disks(Module):
         return anchor, Path(spec.mountpoint).relative_to(anchor).parts
 
     def _mountpoint_problem(self, spec: lib.DiskSpec) -> str | None:
-        """What stops a root mount at this path: a home that is not there (root never creates a user's home), a link
-        (a mount through it lands wherever it points) or a file."""
+        """What stops a root mount at this path: a running automount unit above it (looking at the path would mount
+        that disk), a home that is not there (root never creates a user's home), a link (a mount through it lands
+        wherever it points) or a file. Nothing below a running automount point is ever looked at."""
+        covering = self._covering_automount(spec)
+        if covering == LISTING_FAILED:
+            return (
+                "cannot tell whether a running automount unit is above it (`systemctl list-units` failed), so nothing "
+                "below the declared mount point was looked at"
+            )
+        if covering is not None:
+            unit, point = covering
+            return (
+                f"it is below {point}, whose automount unit {unit} is still running: looking inside would mount that "
+                f"disk; stop it first (`systemctl stop {shlex.quote(unit)}`, after unmounting {point} if it is mounted), then run "
+                "this again"
+            )
+        if (mounted_over := self._covering_mount(spec)) is not None:
+            return (
+                f"it is below {mounted_over}, a filesystem that is mounted: making a directory there writes to that "
+                f"disk; unmount it yourself (`umount {shlex.quote(mounted_over)}`), then run this again"
+            )
         anchor, parts = self._mountpoint_parts(spec)
         if anchor == self._home and not self._rooted(anchor).is_dir():
             return f"the home directory {anchor} does not exist"
@@ -542,36 +643,137 @@ class Disks(Module):
         code, out = self._query("findmnt", "-rn", "-o", "FSTYPE", "-M", point)
         return code == 0 and any(line.split()[:1] not in ([], ["autofs"]) for line in out.splitlines())
 
-    def _active_dropped(self, entries: list[tuple[lib.DiskSpec, str, str]]) -> list[tuple[str, str, bool]]:
-        """``(unit, mount point, a filesystem is mounted behind it)`` of every running automount unit that the block
-        in the file has and the new one does not (declaration removed, mount point moved, ``automount`` off)."""
+    def _covering_mount(self, spec: lib.DiskSpec) -> str | None:
+        """The mount point of a real (not autofs) filesystem strictly above the declared mount point and below its
+        anchor. Read from the mount table, never by looking at the path."""
+        anchor = self._anchor(spec)
+        code, out = self._query("findmnt", "-rn", "-o", "TARGET,FSTYPE")
+        if code != 0:
+            return None
+        for line in out.splitlines():
+            target, _, fstype = line.rpartition(" ")
+            target = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), target)
+            if fstype != "autofs" and target.startswith(anchor + "/") and spec.mountpoint.startswith(target + "/"):
+                return target
+        return None
+
+    def _running_automounts(self, *, late: bool = False) -> list[tuple[str, str, str]] | None:
+        """``(unit, mount point, load state)`` of every running automount unit, however it came to exist; ``None``
+        when they cannot be listed and the caller only looks (``install`` raises instead). ``late``: drivers are built
+        and mount points made already, so only the fstab is known to be unchanged."""
+        code, out = self._query(
+            "systemctl", "list-units", "--type=automount", "--all", "--plain", "--no-legend", "--no-pager"
+        )
+        if code != 0 and self._listing_must_work:
+            done = "the fstab was not changed" if late else "nothing was changed"
+            raise ModuleError(f"cannot list the running automount units ({out or 'systemctl failed'}); {done}")
+        if code != 0:
+            return None
+        rows = (line.split() for line in out.splitlines())
+        return [(row[0], lib.automount_point(row[0]), row[1]) for row in rows if len(row) >= 4 and row[2] == "active"]
+
+    def _covering_automount(self, spec: lib.DiskSpec) -> tuple[str, str] | None:
+        """``(unit, point)`` of a running automount unit above the declared mount point: anything that looks inside
+        its mount point (``stat``, ``open``, ``mkdir``, ``findmnt``) mounts that disk, or fails with it unplugged."""
+        anchor = self._anchor(spec)
+        running = self._running_automounts()
+        if running is None:
+            return LISTING_FAILED
+        for unit, point, _ in running:
+            # Only a point inside the places this module makes mount points in: a `/home` or `/mnt` automount is the
+            # owner's own, not another disk's, and the anchor is walked through anyway.
+            if point.startswith(anchor + "/") and spec.mountpoint.startswith(point + "/"):
+                return unit, point
+        return None
+
+    def _active_dropped(
+        self, entries: list[tuple[lib.DiskSpec, str, str]], *, late: bool = False
+    ) -> list[tuple[str, str, bool]]:
+        """``(unit, mount point, a filesystem is mounted behind it)`` of every running automount unit this module is
+        responsible for that the new block does not ask for: one the block in the file has (declaration removed,
+        mount point moved, ``automount`` off), and an orphan: running with no unit file behind it (an fstab line
+        removed by a version before the stop logic, then ``daemon-reload``) for a mount point the module could have
+        declared, on a machine whose fstab it has written before. A unit that systemd still has a file for and that is no declaration's is somebody else's."""
         wanted = {self._units(spec)[1] for spec, _, _ in entries if spec.automount}
         points = lib.automount_points(lib.managed_lines(self._fstab()) or [])
-        return [
-            (unit, point, self._mounted_filesystem(point))
-            for unit, point in sorted(points.items())
-            if unit not in wanted and self._unit_is("is-active", unit, "active")
-        ]
+        # A unit nobody has a file for is this module's only where it has written the fstab before: on a machine it
+        # never touched, it is somebody else's mount that happens to sit in a place the module could use.
+        managed_before = self._path(FSTAB_BACKUP).exists()
+        found = {}
+        for unit, point, load in self._running_automounts(late=late) or []:
+            orphan = (
+                load == "not-found"
+                and managed_before
+                and lib.unit_name(point, "automount") == unit
+                and lib.mountpoint_anchor(point, self._home, self._account.name) is not None
+            )
+            if unit not in wanted and (unit in points or orphan):
+                found[unit] = point
+        return [(unit, point, self._mounted_filesystem(point)) for unit, point in sorted(found.items())]
 
     @staticmethod
     def _busy_message(point: str) -> str:
         return (
             f"{point} is still mounted and the profile no longer asks for its automount unit (declaration removed, mount "
-            f"point moved or automount switched off): unmount it yourself (`umount {point}`), then run this again"
+            f"point moved or automount switched off): unmount it yourself (`umount {shlex.quote(point)}`), then run this again"
         )
 
-    def _refuse_unsafe(self, entries: list[tuple[lib.DiskSpec, str, str]]) -> None:
-        """Before anything is installed, created or written, everything only a person can settle stops the run: a
-        home that is not there or a link on a declared mount point, and a disk the profile no longer asks for that is
-        still mounted (stopping its automount unit would detach it; this module never unmounts)."""
-        problems = [
+    def _manual_steps(self, entries: list[tuple[lib.DiskSpec, str, str]]) -> list[str]:
+        """Everything only a person can settle, in the order ``plan`` prints it and ``install`` refuses it: a kernel
+        driver the kernel will not load, a home that is not there, a link or a running automount unit on a declared
+        mount point, and a disk the profile no longer asks for that is still mounted (stopping its automount unit
+        would detach it; this module never unmounts)."""
+        steps = []
+        if "apfs-kernel" in self._needs():
+            state, reason = self._apfs_kernel_state()
+            if state is KernelApfs.BLOCKED:
+                steps.append(f"{reason}. {SECURE_BOOT_REMEDY}")
+        steps += [
             f"{spec.name}: mount point {spec.mountpoint}: {problem}"
             for spec, _, _ in entries
             if (problem := self._mountpoint_problem(spec)) is not None
         ]
-        problems += [self._busy_message(point) for _, point, mounted in self._active_dropped(entries) if mounted]
-        if problems:
-            raise NeedsManual("; ".join(problems) + "; nothing was changed")
+        steps += [self._busy_message(point) for _, point, mounted in self._active_dropped(entries) if mounted]
+        return steps
+
+    def _refuse_unsafe(self, entries: list[tuple[lib.DiskSpec, str, str]]) -> None:
+        """Before anything is installed, created or written, the manual steps stop the run."""
+        steps = self._manual_steps(entries)
+        if steps:
+            raise NeedsManual("; ".join(steps) + "; nothing was changed")
+
+    def _ensure_anchor(self, anchor: str) -> Path:
+        """The directory mount points are made in. ``/mnt`` and ``/media`` are made as needed; ``/media/<user>`` as
+        udisks2 makes it (``0750`` plus an ACL entry that lets the user in), because udisks2 later mounts the user's
+        removable media below it and keeps what it finds: a ``0755`` root directory made here would stay that way.
+        A directory that exists is never changed. A home was checked to exist."""
+        base = self._rooted(anchor)
+        uid = self._account.uid
+        if anchor != f"/media/{self._account.name}" or base.exists():
+            base.mkdir(parents=True, exist_ok=True)
+            return base
+        if not base.parent.exists():
+            base.parent.mkdir(parents=True)
+            base.parent.chmod(0o755)
+        # Built beside its final name and renamed in: an interruption leaves a stray temporary directory, never a
+        # `/media/<user>` that exists without the ACL entry (a later run would not touch an existing one).
+        staging = Path(tempfile.mkdtemp(prefix=f".{self._account.name}.", dir=base.parent))
+        try:
+            staging.chmod(0o750)
+            if uid != 0:
+                self._run("setfacl", "-m", f"u:{uid}:rx", str(staging))
+            staging.rename(base)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        return base
+
+    def _media_directory_lines(self, spec: lib.DiskSpec) -> list[str]:
+        anchor = self._anchor(spec)
+        if anchor != f"/media/{self._account.name}" or self._rooted(anchor).exists():
+            return []
+        acl = f"; setfacl -m u:{self._account.uid}:rx {anchor}" if self._account.uid != 0 else ""
+        return [f"mkdir -m 0750 {anchor}{acl}"]
 
     def _make_mountpoint(self, spec: lib.DiskSpec) -> None:
         """Create the mount point one directory at a time through descriptors (``mkdir`` and ``open`` relative to the
@@ -580,8 +782,7 @@ class Disks(Module):
         mount point that already exists is only ``lstat``ed, never opened: opening the directory of an active
         automount unit would mount the disk (and fail, with the disk unplugged)."""
         anchor, parts = self._mountpoint_parts(spec)
-        base = self._rooted(anchor)
-        base.mkdir(parents=True, exist_ok=True)  # /mnt and /media/<user>; a home was checked to exist
+        base = self._ensure_anchor(anchor)
         handed_over = self._account.uid != 0 and anchor == self._home
         parent = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
@@ -654,6 +855,7 @@ class Disks(Module):
     def apply(self) -> None:
         if not self._is_root:
             raise ModuleError("must run as root (ubuntu-tweak runs it through sudo)")
+        self._listing_must_work = True  # a blind guess about running automounts could mount or write onto a disk
         entries = self._entries()
         self._refuse_unsafe(entries)
         if self._specs:
@@ -694,7 +896,7 @@ class Disks(Module):
         """Stop the automount units the profile no longer asks for: systemd keeps a running unit after its fstab line is
         gone. Asked again here, because a driver build can take minutes between the first look and this stop: a
         filesystem mounted meanwhile is refused (nothing is unmounted; the fstab is still the old one)."""
-        dropped = self._active_dropped(entries)
+        dropped = self._active_dropped(entries, late=True)
         busy = [self._busy_message(point) for _, point, mounted in dropped if mounted]
         if busy:
             raise NeedsManual("; ".join(busy) + "; the fstab was not changed")

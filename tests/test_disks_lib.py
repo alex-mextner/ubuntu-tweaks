@@ -233,6 +233,17 @@ class UnitNameTest(unittest.TestCase):
         self.assertEqual(disks.unit_name("/mnt/.hidden", "mount"), "mnt-.hidden.mount")
         self.assertEqual(disks.unit_name("/", "mount"), "-.mount")
 
+    def test_automount_point_is_the_inverse_of_unit_name(self):
+        for path in (
+            "/mnt/mac-backups",
+            "/home/alice/Mac_disk.1",
+            "/mnt/.hidden",
+            "/media/alice/My disk",
+            "/mnt/a/b-c",
+        ):
+            self.assertEqual(disks.automount_point(disks.unit_name(path, "automount")), path)
+        self.assertEqual(disks.automount_point("-.automount"), "/")
+
 
 class PinTest(unittest.TestCase):
     def test_the_apfs_fuse_pin_is_a_full_commit_hash(self):
