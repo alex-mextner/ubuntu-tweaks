@@ -253,16 +253,22 @@ protect = true                                                 # never frozen or
   once, however long it lasts or grows (`"nth"` rises only when a code not told yet appears, after
   `notify_cooldown_s`). A unit with no reason for `resolve_after_s` has resolved its finding: the default
   desktop notice is closed (`notify-send -p` keeps its id; a repeat replaces it with `-r`; `gdbus
-  CloseNotification` closes it), and a class's `{ stage = "resolved", do = "notify", exec = … }` hook gets
+  CloseNotification` closes it; an id is only reused or closed in the desktop session — the borrowed display
+  env — it was shown in, since a restarted session numbers its notices afresh), and a class's `{ stage = "resolved", do = "notify", exec = … }` hook gets
   the payload with `"stage": "resolved"` (an action without `exec` is refused when the policy loads: the
   default notice is closed, never repeated); a unit that left gets the same, and so does a frozen unit whose
-  scope was replaced at its path (its record is dropped as `exited`). A class opts into the last
+  scope was replaced at its path (its record is dropped as `exited`; the report is the old unit's, never the
+  successor's at the same key). A class opts into the last
   stage with `{ stage = "unheeded", do = "kill_unit", grace_s = N }` (1 to 86400): a finding still live
   `N` s after it began takes the whole unit (leader and children, `Cgroup.kill_unit`) with it, once; a
   protected unit, or one of another uid than a user-tier class's owner, is refused and logged once, a
-  failed kill is retried after 60 s (a stop that found a sampled process gone signalled nothing and is
-  retried on the next tick; a tree is stopped by start times read at that moment). Only time the unit
-  ran counts toward `N`: it starts over when a frozen unit thaws. `resolve_after_s` (300) is never
+  failed kill is retried after 60 s. A cgroup is killed by `cgroup.kill` when it is still the sampled
+  directory and the sampled pids that still exist are all members; a pid that exited since the sample
+  (a busy scope always loses some) is no reason to refuse, a unit none of whose pids is left is `[]`
+  and retried on the next tick; a tree is stopped pid by pid by start times read at that moment, only for
+  pids that are still the sampled process (same parent and command). The grace period counts from the first
+  tick of an unbroken run of ticks with a reason: a tick without one starts it over, and a frozen unit's
+  restarts when it thaws. `resolve_after_s` (300) is never
   shorter than `notify_cooldown_s`. The `killed` desktop report replaces the warning under its id and
   releases it, so the later cleanup never closes the report. The daemon logs
   `unheeded <unit> class=… grace=… pids=…` and tells the class's `{ stage = "killed", do = "notify" }`
@@ -432,9 +438,10 @@ files. Installed by `modules/hang-capture/install.sh` (root, idempotent):
     through the `cmd` of the JSON file `heavy_hook`; run as the desktop user, never as
     root, because the gate is a user-writable file; as root (the service) the scan and the
     lock provisioning go through `runuser` exec'd by the absolute path found on
-    `/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin`, because the unit's own
-    `PATH` lacks the `/usr/sbin` where Ubuntu keeps it, and no `runuser` at all is a scan
-    failure that skips the drain, ticket #24) reports fewer runners than its limit
+    `/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin`: the scan's child gets an
+    explicit `PATH` without any sbin directory and a bare `runuser` is looked up there (it lives
+    in `/usr/sbin` on Ubuntu, ticket #24); no `runuser` at all is a scan failure that skips the
+    drain) reports fewer runners than its limit
     (or `heavy_max_live`). A scan that cannot run skips the drain too (fail
     closed: the drain is the disruptive side); `heavy_gate = ""` (the default) turns the scan off.
   - `heavy-lock`: a shared non-blocking `flock` on every `heavy_locks` path (default none;
@@ -494,7 +501,9 @@ files. Installed by `modules/hang-capture/install.sh` (root, idempotent):
     installer as above) exit 1 before anything is compared or written; the rendered file must also load through
     `memguard_config.load_config`, the loader the daemon uses at run time (its `[swap]` is the one `swap-drain` applies).
     The earlier per-user `~/.config/ubuntu-tweaks/config.toml` `[modules.memguard.config]` is gone: overrides live in the
-    profile (spec `ubuntu-tweak-cli.md` § *Profile layout*).
+    profile (spec `ubuntu-tweak-cli.md` § *Profile layout*), and `install.sh` warns on stderr when the old table still
+    exists. The profile's options reach the file only through `ubuntu-tweak apply`: a bare `sudo install.sh` renders the
+    shipped values, so the hints `install.sh` and `status.sh` print name `ubuntu-tweak apply --commit`.
 
     ```toml
     [modules.memguard.swap]

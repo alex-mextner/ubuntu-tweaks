@@ -87,7 +87,7 @@ channel", and a unit without a channel is frozen at `high` instead of warned.
 
 Only a unit that is itself over a threshold is warned, and once per finding: a finding is the set of
 reason codes (a)–(e) the unit is flagged for, and it is told once however long it lasts or grows. A
-unit with no reason for `resolve_after_s` (default 120) has resolved it: the default desktop notice is
+unit with no reason for `resolve_after_s` (default 300) has resolved it: the default desktop notice is
 closed, and a class's `resolved` hook runs; so does a unit that left, or a frozen one whose scope was
 replaced. Three more stages exist for a class that wants them, each a `notify` (or `kill_unit`) action:
 
@@ -101,11 +101,13 @@ actions = [
 ```
 
 `unheeded` is the only stage that stops a unit as a whole (leader and children through
-`cgroup.kill`, or pid by pid for a tree, by start times read at the moment of the stop). Only time the
-unit ran counts toward `grace_s`: a frozen unit's grace period starts over when it thaws. A protected
-unit, or a unit of another account than a user-tier class's owner, is refused and logged once; a failed
-stop is retried after a minute, and one that found a sampled process already gone (nothing signalled) on
-the next tick. `grace_s` is 1 to 86400. A `resolved` action without `exec` is refused when the policy
+`cgroup.kill`, or pid by pid for a tree, by start times read at the moment of the stop, for pids that
+are still the sampled process). The grace period counts from the first tick of an unbroken run of ticks
+with a reason: a tick without one starts it over, and a frozen unit's starts over when it thaws. A
+protected unit, or a unit of another account than a user-tier class's owner, is refused and logged once;
+a failed stop is retried after a minute, and one that found nothing of the unit left (nothing
+signalled) on the next tick; a process that exited since the sample does not stop the kill. `grace_s`
+is 1 to 86400. A `resolved` action without `exec` is refused when the policy
 is loaded. `resolve_after_s` (default 300) is never shorter than `notify_cooldown_s`, so a unit hovering
 around a threshold is not told again sooner than the cooldown. The `killed` desktop report replaces the
 warning under its id and is not closed afterwards.
