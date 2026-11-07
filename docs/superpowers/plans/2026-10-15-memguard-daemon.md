@@ -321,7 +321,7 @@ def test_display_exec_cached_15s(self)                      # two resolves withi
 def test_cache_heavy_unit_with_high_avail_never_warns(self)       # parity 139: 900 ticks, runner.calls == [], no critical
 def test_gate_closed_when_avail_high_and_flat(self)                # parity 149
 def test_proc_scan_runs_only_when_a_payload_needs_it(self)         # parity 344
-def test_warn_runs_class_notify_exec_as_unit_uid_with_schema_1(self)   # argv[:3] == ["runuser","-u","ultra"], json.loads(stdin)["schema"] == 1
+def test_warn_runs_class_notify_exec_as_unit_uid_with_schema_1(self)   # argv[:3] == ["runuser","-u",<unit user>], json.loads(stdin)["schema"] == 1
 def test_high_with_no_channel_freezes_same_tick(self)              # runner returns rc 1 -> cgroup.calls == [("freeze", key)]
 def test_critical_freezes_and_broadcasts_frozen_event(self)        # events kinds ["frozen", "state"]; logger -p user.crit in runner.calls
 def test_critical_without_subscribers_sends_notify_send(self)
