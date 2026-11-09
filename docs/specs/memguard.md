@@ -221,7 +221,8 @@ Kill layers below the daemon, unchanged from `mem-guard.sh`:
 - **systemd-oomd**: `/etc/systemd/system/-.slice.d/90-memguard.conf` `ManagedOOMSwap=kill`;
   `/etc/systemd/oomd.conf.d/90-memguard.conf` `SwapUsedLimit=80%`,
   `DefaultMemoryPressureDurationSec=10s`. `ManagedOOMMemoryPressure=kill` is set per slice by
-  whoever owns the slice (rig's `omp.slice` at 40 %); the policy may list slices under
+  whoever owns the slice (`omp.slice` carries 40 % for oomd's 20 s window; rig's opt-in
+  `harness.omp_slice` drop-in overrides limit and duration, see the cross-repo table); the policy may list slices under
   `[oomd] pressure_kill = ["…"]` and the install step writes the drop-ins.
 - **docker-limited.slice**: `MemoryHigh=6G`, `MemoryMax=8G`, `MemorySwapMax=1G`;
   `/etc/docker/daemon.json` `cgroup-parent` merged in (other keys kept); docker is never
@@ -625,7 +626,8 @@ compares each with `cmp -s` (drift = modified) and checks units active/enabled.
 | USB/NVIDIA/BIOS/kernel-pin for this laptop | ubuntu-tweaks | `machines/msi-pulse-gl66/` |
 | Apple Magic Keyboard / Trackpad battery livepatch | ubuntu-tweaks | `modules/apple-hid-battery/` |
 | omp cgroup wrapper: `harness_wrappers` `cgroup:` option — scope `omp-<N>` in `omp.slice`, `MemoryHigh=12G`, `MemoryMax=20G`, `MemorySwapMax=2G`, `REVIEW_MAX_CONCURRENCY=2` env (`~/.config/environment.d/50-omp.conf`), `PI_INSTALL_DIR` redirect, in-scope re-exec guard, throwaway-scope probe | rig | replaces `~/.local/bin/omp` |
-| user unit `omp.slice` (`MemoryAccounting=yes`, `ManagedOOMMemoryPressure=kill`, `ManagedOOMMemoryPressureLimit=40%`) | rig | `~/.config/systemd/user/omp.slice` on `rig apply` |
+| user unit `omp.slice` (`MemoryAccounting=yes`, `ManagedOOMMemoryPressure=kill`, `ManagedOOMMemoryPressureLimit=40%`) | dotfiles repo today (symlink `~/.config/systemd/user/omp.slice`); rig does not render it yet | base unit hand-installed; rig-cli#692 owns moving it into rig |
+| oomd override for `omp.slice` (`ManagedOOMMemoryPressureLimit` 1-100 or `off`, `ManagedOOMMemoryPressureDurationSec`) | rig | opt-in `harness.omp_slice` in `~/.config/rig/config.yaml` renders `~/.config/systemd/user/omp.slice.d/50-rig-oomd.conf` on `rig apply` (defaults 40 % / 20 s = the base unit; rig-cli#863) |
 | `~/.config/memguard/policy.d/50-agents.toml` (match `omp.slice/omp-*.scope`, display via `tg-ctl omp-live status`, warn → `omp-steer`, critical → freeze) | rig | dropped on `rig apply` |
 | `omp-steer`, `who-ran`, `omp-supervisor` (`watch.sh`), `WATCHDOG.md`, hooks `runpod-offload-gate` and `heavy-op-memory-gate` (thresholds relative to MemTotal, machine-wide heavy-runner count) | agent-tools | CLIs and hooks |
 
