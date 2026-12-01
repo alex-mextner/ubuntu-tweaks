@@ -27,6 +27,7 @@ sys.dont_write_bytecode = True
 import tailnet_mounts_lib as lib  # noqa: E402
 from fake_host import FakeHost, remote_output, status_text  # noqa: E402
 
+from ubuntu_tweaks.apt_command import DPKG_OPTIONS  # noqa: E402
 from ubuntu_tweaks.errors import ConfigError  # noqa: E402
 from ubuntu_tweaks.module_script import (  # noqa: E402
     EXIT_DRIFT,
@@ -550,7 +551,7 @@ class ModuleScript(Staged):
     def test_install_enables_the_timer_and_installs_sshfs_when_it_is_missing(self):
         self.host.packages.clear()
         self.install()
-        self.assertIn(["apt-get", "install", "-y", "sshfs"], self.host.log)
+        self.assertIn(["apt-get", "install", *DPKG_OPTIONS, "-y", "sshfs"], self.host.log)
         self.assertIn("tailnet-mounts-sync.timer", self.host.enabled)
         timer = (self.root / "etc/systemd/system/tailnet-mounts-sync.timer").read_text()
         self.assertIn("OnBootSec=1min", timer)
