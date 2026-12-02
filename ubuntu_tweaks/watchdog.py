@@ -28,6 +28,8 @@ Public API:
 - ``resume_stopped(pid) -> bool``: SIGCONT, as root through the session when the process is root's.
 - ``Heartbeat(step, stream, clock=..., after=3.0)``: ``tick()``, ``activity()``, ``erase()``; writes only on a stream
   that is in the explained layout (``ui.rich``), one line rewritten in place.
+- ``bounded_write(stream, text, timeout=0.5) -> bool``: every terminal write of the watchdog; a paused terminal blocks a
+  thread of its own, never the end of a step.
 - ``Watchdog(pid, step=, stall_seconds=, ...)``: ``activity()`` (output arrived), ``poll()``, ``lock``.
 """
 
@@ -59,6 +61,8 @@ RESUME_TIMEOUT_SECONDS = 8
 LOCK_WAIT_SECONDS = 0.2
 EMIT_LOCK_WAIT_SECONDS = 2.0
 RESCAN_SECONDS = 5.0  # the process tree is read at least this often even while the step prints
+WRITE_TIMEOUT_SECONDS = 0.5  # a terminal write (heartbeat, erase, warning) that takes longer is left behind
+PROMPTERS = frozenset({"sudo", "su", "pkexec", "pkttyagent"})  # a leaf of these in the tree is asking on the terminal
 ERASE_LINE = "\r\x1b[2K"
 STOPPED = "T"  # "t" is a tracing stop (a debugger): not ours to touch
 
@@ -199,6 +203,40 @@ def resume_stopped(pid: int) -> bool:
     return True
 
 
+_pending_writes: dict[int, threading.Thread] = {}
+_pending_lock = threading.Lock()
+
+
+def bounded_write(stream: TextIO, text: str, timeout: float = WRITE_TIMEOUT_SECONDS) -> bool:
+    """Write and flush ``text``, waiting at most ``timeout`` seconds. A terminal that stopped reading (Ctrl-S) keeps
+    ``write`` blocked for ever; it blocks a thread of its own, so what the watchdog prints can never hold the end of a
+    step. While an earlier write to the same stream is still blocked nothing is queued behind it (False at once).
+    True only when the text went out in time."""
+    key = id(stream)
+    done = threading.Event()
+    outcome: list[bool] = []
+
+    def write() -> None:
+        try:
+            stream.write(text)
+            stream.flush()
+            outcome.append(True)
+        except Exception:  # OSError, ValueError (closed, encoding): the terminal is gone, the run goes on
+            outcome.append(False)
+        finally:
+            with _pending_lock:
+                _pending_writes.pop(key, None)
+            done.set()
+
+    thread = threading.Thread(target=write, daemon=True)
+    with _pending_lock:
+        if key in _pending_writes:
+            return False
+        _pending_writes[key] = thread
+    thread.start()
+    return done.wait(timeout) and outcome == [True]
+
+
 class Heartbeat:
     """One line, ``… <step> (still running, mm:ss)``, rewritten in place while a step is quiet; erased before anything
     else is written. Never written on a stream that is not in the explained layout."""
@@ -219,16 +257,19 @@ class Heartbeat:
         self._last_output = self._started
         self._visible = False
         self._at_line_start = True  # a prompt or half-printed line is never overwritten
+        self._asking = False
 
-    def _write(self, text: str) -> None:
-        try:
-            self._stream.write(text)
-            self._stream.flush()
-        except (OSError, ValueError):  # the terminal is gone: the run goes on
+    def _write(self, text: str) -> bool:
+        return bounded_write(self._stream, text)
+
+    def hold(self, asking: bool) -> None:
+        """A prompt of a child sits on the terminal: draw nothing, and do not erase the line it is on."""
+        self._asking = asking
+        if asking:
             self._visible = False
 
     def tick(self) -> None:
-        if not ui.rich(self._stream) or not self._at_line_start:
+        if not ui.rich(self._stream) or not self._at_line_start or self._asking:
             return
         now = self._clock()
         if now - self._last_output < self._after:
@@ -239,8 +280,7 @@ class Heartbeat:
         text = ui.t("heartbeat", step=self._step, time=f"{elapsed // 60:02d}:{elapsed % 60:02d}")
         if len(text) > ui.width() - 1:
             text = text[: ui.width() - 2] + "…"
-        self._write(ERASE_LINE + ui.style(text, "dim", stream=self._stream))
-        self._visible = True
+        self._visible = self._write(ERASE_LINE + ui.style(text, "dim", stream=self._stream))
 
     def erase(self) -> None:
         if self._visible:
@@ -286,6 +326,8 @@ class Watchdog:
         self._cpu: int | None = None
         self._last_scan = now
         self._closed = False  # the step ended: a poll still in flight reports nothing any more
+        self._at_line_start = True  # the cursor is in column 0: a warning needs no line of its own
+        self._asking = False  # a sudo or pkexec of the tree waits for a password on the terminal
         self._quiet_reported = False
         self._first_stopped: dict[int, float] = {}  # pid -> when it was first seen stopped
         self._grace_from: dict[int, float] = {}  # pid -> when the current grace period began
@@ -298,6 +340,8 @@ class Watchdog:
             now = self._clock()
             self._last_output = self._last_progress = now
             self._quiet_reported = False
+            if text:
+                self._at_line_start = text.endswith("\n")
             if self._heartbeat is not None:
                 self._heartbeat.activity(text)
 
@@ -328,13 +372,31 @@ class Watchdog:
             return
         self._last_scan = now
         members = tree(self._processes(), self._pid)
+        if self._closed:  # the step was cancelled while the table was read: nothing is signalled or said any more
+            return
         cpu = sum(proc.cpu for proc in members)
         if self._cpu is not None and cpu != self._cpu:
             self._last_progress = now
             self._quiet_reported = False
         self._cpu = cpu
+        self._note_prompt(members, now)
         self._check_stopped({proc.pid: proc for proc in members if proc.state == STOPPED}, now)
         self._check_quiet(now)
+
+    def _note_prompt(self, members: list[Proc], now: float) -> None:
+        """A ``sudo`` (or ``pkexec``) with nothing below it, asking for the password again mid-run, writes to the
+        terminal itself and the engine sees no byte of it. The step is not stalled while a person answers, the heartbeat
+        keeps off that line, and a warning starts on a line of its own."""
+        parents = {proc.ppid for proc in members}
+        asking = any(proc.comm in PROMPTERS and proc.pid not in parents for proc in members)
+        if asking:
+            self._last_progress = now
+            self._quiet_reported = False
+        if asking != self._asking:
+            heartbeat = self._heartbeat
+            if heartbeat is not None and not self._locked(lambda: heartbeat.hold(asking)):
+                return  # the lock was busy: the next look tries again
+            self._asking = asking
 
     def _locked(self, action: Callable[[], None]) -> bool:
         if not self.lock.acquire(timeout=LOCK_WAIT_SECONDS):  # a blocked terminal write must not stall the caller
@@ -366,6 +428,8 @@ class Watchdog:
                 self._emit(Stall("stopped", self._step, now - first, pid, proc.comm, False, command))
                 continue
             self._attempted.add(pid)
+            if self._closed:  # finish() came in while an earlier process was being continued
+                return
             try:
                 resumed = self._resume(pid)
             except Exception:  # a recovery that fails is reported below as not resumed, never a crash of the run
@@ -403,9 +467,8 @@ class Watchdog:
     def _print(self, stall: Stall) -> None:
         if self._heartbeat is not None:
             self._heartbeat.erase()
-        try:
-            sys.stdout.write("\n".join(render(stall)) + "\n")
-            sys.stdout.flush()
-        except (OSError, ValueError):
-            pass
+        lead = "" if self._at_line_start and not self._asking else "\n"  # never write on the line of a prompt
+        text = lead + "\n".join(render(stall)) + "\n"
+        bounded_write(sys.stdout, text)
+        self._at_line_start = True
         sessionlog.note("stall", f"{stall.step}: {stall.detail()}")

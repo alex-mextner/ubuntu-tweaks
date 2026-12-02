@@ -2026,7 +2026,12 @@ visible to the unprivileged engine). Two signs of a stall:
 
 Output keeps a step from being *quiet* but says nothing about a stopped sibling, so the process tree is read at least
 every 5 s whatever the step prints. The output pumps and the watchdog share one lock, and the watchdog never waits for it
-longer than 0.2 s: a terminal that stops reading (Ctrl-S) cannot freeze the timeout or the end of the step.
+longer than 0.2 s: a terminal that stops reading (Ctrl-S) cannot freeze the timeout or the end of the step. Every write
+the watchdog itself makes (the heartbeat, its erase, a warning) goes through a bounded write: it runs on a thread of its
+own, the caller waits at most 0.5 s, and while one write to a stream is still blocked nothing more is queued behind it,
+so the end of a step never waits for a paused terminal (the session log still gets the warning). A poll that was past
+its "step closed" check when the step was cancelled checks again after reading the process table and before every
+SIGCONT, so a cancelled step is never signalled afterwards (a signal already on its way cannot be recalled).
 
 The warning is plain words, in the wizard's language (`--lang ru` or English), coloured in a terminal (yellow headline,
 cyan command), and says what is stopped (name, pid, for how long), what the engine did, what the person can do, and that
@@ -2048,9 +2053,12 @@ every second; it is erased (`\r` + erase-line) before the child's next output an
 written in the plain layout, so piped output carries no heartbeat byte and the session log, which collapses redraws,
 never holds one. It is never drawn over a line the child left unfinished (a prompt such as `Continue? [Y/n] `, a
 progress line without its newline) that went through the child's stdout or stderr: while the cursor is not in column 0
-the heartbeat stays silent. A prompt a child writes straight to the terminal (a `sudo` or `pkexec` password asked again
-mid-run) is invisible to the engine; the root session obtains the credentials up front so that is rare, and it is a
-known limit. Only actions have a heartbeat (`process.watching`).
+the heartbeat stays silent, and a stall warning printed then starts on a line of its own. A prompt a child writes
+straight to the terminal (a `sudo` or `pkexec` password asked again mid-run) is invisible in the output, so it is
+recognised from the process tree: a `sudo`, `su`, `pkexec` or `pkttyagent` with no child of its own is a prompt waiting
+for a person. While one is there the heartbeat is not drawn and a heartbeat already on screen is not erased (the erase
+would take the prompt with it), the quiet time does not run (it counts from the answer), and a warning starts on a new
+line. Only actions have a heartbeat (`process.watching`).
 
 **Why (the freeze of 24 Oct 2026).** On Ubuntu 26.04 `sudo` is sudo-rs 0.2.13. With stdout a pipe it starts the command
 in the *background* of its own pty (no terminal input, the monitor owns the foreground). `apt-get`, a grandchild of a
