@@ -5,7 +5,7 @@
 # two seams that let the tests run both scripts as a plain user against a fake root:
 #   MEMGUARD_ROOT=<dir>     prefixed to every absolute target path (empty = the real root)
 #   MEMGUARD_<CMD>=<stub>   replaces an external command: systemctl, groupadd, usermod,
-#                           getent, sysctl, runuser, docker, rm (status.sh's GNU check only)
+#                           getent, sysctl, runuser, docker, findmnt, rm (status.sh's GNU check only)
 # R5: nothing here signals a process; services are stopped through systemctl units only.
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -90,9 +90,29 @@ is_legacy() {
   [ -f "$1" ] && head -3 "$1" | grep -q 'installed by mem-guard\.sh\|(mem-guard)'
 }
 
+# The oomd swap-kill layer (-.slice ManagedOOMSwap) is `kill` only while /tmp is on disk. A
+# tmpfs /tmp holding more than 2 GB fills swap with file pages that belong to no process, so
+# "kill the biggest swap user" kills an unrelated cgroup with RAM to spare (2026-10-17, an
+# agent scope with 14 GB free). `auto` keeps the pressure layer and turns the swap layer off
+# for the root slice. Sets swap_mode and swap_mode_reason (findmnt: fstype + bytes used).
+swap_tmpfs_limit=$((2 * 1024 * 1024 * 1024))
+swap_kill_mode() {
+  local fstype used
+  read -r fstype used < <(tool findmnt -bno FSTYPE,USED --target /tmp 2>/dev/null || echo "? 0")
+  swap_mode="kill"
+  swap_mode_reason="/tmp is on disk ($fstype): oomd swap-kill on"
+  if [ "$fstype" = tmpfs ] && [ "${used:-0}" -gt "$swap_tmpfs_limit" ]; then
+    swap_mode=auto
+    swap_mode_reason="/tmp is a tmpfs holding $((used / 1024 / 1024 / 1024)) GB (> 2 GB): oomd swap-kill off (auto) until the tmp-on-disk module has taken effect (reboot)"
+  elif [ "$fstype" = tmpfs ]; then
+    swap_mode_reason="/tmp is a tmpfs holding $((used / 1024 / 1024)) MB (≤ 2 GB): oomd swap-kill on; it goes off (auto) past 2 GB, so apply the tmp-on-disk module"
+  fi
+}
+
 # render_table <scratch dir>: every table source as it will be installed, under <dir>/<src>;
 # appends the per-slice oomd drop-ins the policy asks for ([oomd] pressure_kill, shipped
-# policy.d plus the owner's ~/.config/memguard/policy.d). Sets user/owner/owner_home.
+# policy.d plus the owner's ~/.config/memguard/policy.d). Sets user/owner/owner_home and
+# swap_mode (the -.slice drop-in is rendered with it).
 render_table() {
   local render=$1 entry src dst mode out user_cfg slice slices policy_dirs
   mkdir -p "$render/oomd" "$render/policy.d"
@@ -104,6 +124,7 @@ render_table() {
     python3 -B "$here/memguard_config.py" --render "$here/memguard.toml" >"$render/memguard.toml"
   fi
   user=$(toml_user "$render/memguard.toml")
+  swap_kill_mode
   for entry in "${files[@]}"; do
     IFS=: read -r src dst mode <<<"$entry"
     out="$render/$src"
@@ -111,6 +132,7 @@ render_table() {
       memguard.toml) ;;
       *.rules) sed "s/@USER@/$user/g" "$here/$src" >"$out" ;;
       memguard.service) sed "s/@USER@/$owner/g" "$here/$src" >"$out" ;;
+      oomd/-.slice.conf) sed "s/@SWAP_MODE@/$swap_mode/g" "$here/$src" >"$out" ;;
       *) cp "$here/$src" "$out" ;;
     esac
   done
@@ -132,8 +154,8 @@ EOF
   for slice in $slices; do
     out="oomd/$slice.d.conf:/etc/systemd/system/$slice.d/90-memguard.conf:644"
     if [[ " ${files[*]} " == *":/etc/systemd/system/$slice.d/90-memguard.conf:"* ]]; then
-      # -.slice: its drop-in is the shipped ManagedOOMSwap=kill; a pressure kill on the root
-      # slice would make oomd kill anywhere, so the policy entry is refused, not merged
+      # -.slice: its drop-in is the shipped ManagedOOMSwap (kill/auto by swap_kill_mode); a
+      # pressure kill on the root slice would make oomd kill anywhere, so the entry is refused
       echo "! policy [oomd] pressure_kill lists $slice: not rendered, its drop-in is shipped by the module" >&2
       continue
     fi

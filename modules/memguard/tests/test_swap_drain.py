@@ -23,6 +23,7 @@ import memguard_swap as ms  # noqa: E402
 SWAP_DRAIN = os.path.join(MODULE, "swap-drain")
 MEM_TOTAL_KB = 47971212  # home, 2026-10-14
 SWAP_KB = 16777212  # /swap_new.img
+ME = pwd.getpwuid(os.getuid()).pw_name  # the scan's "desktop user": it runs as the test user
 
 
 def meminfo(avail_mb, swap_used_mb, swap_total_kb=SWAP_KB, swap_free_kb=None):
@@ -69,7 +70,7 @@ class Case(unittest.TestCase):
         return self.path(name)
 
     def config(self, **swap):
-        lines = ["[swap]"] + [f"{k} = {json.dumps(v)}" for k, v in swap.items()]
+        lines = ["[swap]", f"user = {json.dumps(ME)}"] + [f"{k} = {json.dumps(v)}" for k, v in swap.items()]
         self.put("memguard.toml", "\n".join(lines) + "\n")
 
     def fixtures(self, avail_mb, used_mb, some60=0.0, full10=0.0):
@@ -282,6 +283,18 @@ class DryRunDecisions(Case):
         broken = self.put("broken_gate.py", "raise SystemExit(3)\n")
         self.config(heavy_gate=broken, heavy_locks=[])
         self.assertIn("live-runner scan unavailable (rc=3", self.run_drain().stdout)
+
+    def test_a_scan_without_a_configured_user_skips_instead_of_guessing_one(self):
+        self.fixtures(avail_mb=27974, used_mb=15869)
+        self.put("memguard.toml", f"[swap]\nheavy_gate = {json.dumps(self.fake_gate(0))}\nheavy_locks = []\n")
+        r = self.run_drain()
+        self.assertEqual(r.returncode, 10)
+        self.assertIn("live-runner scan unavailable (ValueError: memguard.toml: user is not set", r.stdout)
+
+    def test_the_default_config_runs_no_scan_and_holds_no_lock(self):
+        self.fixtures(avail_mb=27974, used_mb=15869)
+        self.put("memguard.toml", "[swap]\n")
+        self.assertEqual(self.run_drain().returncode, 0)
 
     def test_dry_run_executes_and_writes_nothing(self):
         self.fixtures(avail_mb=27974, used_mb=15869)

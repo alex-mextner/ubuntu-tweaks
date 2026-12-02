@@ -1,7 +1,7 @@
 """install.sh / status.sh against a fake root (MEMGUARD_ROOT) with stubbed system commands.
 
 Both scripts prefix every absolute path with MEMGUARD_ROOT and run each external command
-(systemctl, groupadd, usermod, getent, docker, sysctl, runuser, rm --version) through
+(systemctl, groupadd, usermod, getent, docker, sysctl, runuser, findmnt, rm --version) through
 MEMGUARD_<CMD> when set, so the tests exercise the real scripts as the test user. The stubs
 keep their world in a state dir (unit active/enabled markers, the group file, docker's
 answers) and append every call to a log the tests read back.
@@ -138,6 +138,12 @@ DOCKER = textwrap.dedent("""\
 RM_GNU = "#!/bin/bash\necho 'rm (GNU coreutils) 9.5'\n"
 RM_UUTILS = "#!/bin/bash\necho 'rm 0.8.0'\n"
 DPKG = '#!/bin/bash\necho "dpkg $*" >>"$STUB_LOG"\n[ -e "$STUB_STATE/missing.$2" ] && exit 1\nexit 0\n'
+# findmnt -bno FSTYPE,USED --target /tmp: $STUB_STATE/tmp.mount holds "<fstype> <bytes>" (default: on disk)
+FINDMNT = textwrap.dedent("""\
+    #!/bin/bash
+    echo "findmnt $*" >>"$STUB_LOG"
+    if [ -e "$STUB_STATE/tmp.mount" ]; then cat "$STUB_STATE/tmp.mount"; else echo "ext4 123456789"; fi
+    """)
 
 
 def shipped_files():
@@ -174,6 +180,7 @@ class FakeRoot:
             ("docker", DOCKER),
             ("rm", RM_GNU),
             ("dpkg", DPKG),
+            ("findmnt", FINDMNT),
         ):
             self.stub(name, body)
 
@@ -224,6 +231,7 @@ class FakeRoot:
             MEMGUARD_DOCKER=os.path.join(self.stubs, "docker"),
             MEMGUARD_RM=os.path.join(self.stubs, "rm"),
             MEMGUARD_DPKG=os.path.join(self.stubs, "dpkg"),
+            MEMGUARD_FINDMNT=os.path.join(self.stubs, "findmnt"),
             MEMGUARD_HEALTH_TIMEOUT_S="1",
             SUDO_USER=self.user,
             STUB_STATE=self.state,
@@ -469,6 +477,45 @@ class Installer(Case):
         second = self.installed()
         self.assertIn("nothing to change", second.stdout)
         self.assertNotIn("> /", second.stdout)
+
+    def test_swap_kill_is_off_while_tmp_is_a_large_tmpfs(self):
+        """2026-10-17: a tmpfs /tmp holding 19 GB filled swap with file pages and the swap-kill
+        hit an agent scope with 14 GB free. With > 2 GB on a tmpfs /tmp the -.slice drop-in is
+        rendered ManagedOOMSwap=auto (the reason printed); on disk, or a small tmpfs, kill."""
+        dropin = "/etc/systemd/system/-.slice.d/90-memguard.conf"
+        self.fake.mark("tmp.mount", f"tmpfs {19 * 1024**3}\n")
+        r = self.fake.install("--dry-run")
+        self.assertIn(
+            "oomd swap-kill (-.slice ManagedOOMSwap=auto): /tmp is a tmpfs holding 19 GB (> 2 GB): oomd swap-kill off (auto)",
+            r.stdout,
+        )
+        r = self.installed()
+        self.assertIn("ManagedOOMSwap=auto", self.fake.read(dropin))
+        self.assertNotIn("ManagedOOMSwap=kill", self.fake.read(dropin))
+        self.assertNotIn("@SWAP_MODE@", self.fake.read(dropin))
+        self.assertIn("oomd swap-kill: ManagedOOMSwap=auto", r.stdout)
+        status = self.fake.status()
+        self.assertEqual(status.returncode, 0, status.stdout)
+        self.assertIn("oomd swap-kill: ManagedOOMSwap=auto (/tmp is a tmpfs holding 19 GB", status.stdout)
+        # the reboot moved /tmp to disk: the installed `auto` is drift, the installer flips it to kill
+        self.fake.mark("tmp.mount", "ext4 55555555555\n")
+        status = self.fake.status()
+        self.assertEqual(status.returncode, 3, status.stdout)
+        self.assertIn(f"~ {dropin}", status.stdout)
+        self.fake.clear_calls()
+        r = self.installed()
+        self.assertIn("oomd swap-kill (-.slice ManagedOOMSwap=kill): /tmp is on disk (ext4)", r.stdout)
+        self.assertIn("ManagedOOMSwap=kill", self.fake.read(dropin))
+        self.assertIn("systemctl restart systemd-oomd", self.fake.calls())
+        self.assertEqual(self.fake.status().returncode, 0)
+
+    def test_swap_kill_stays_on_for_a_small_tmpfs(self):
+        self.fake.mark("tmp.mount", f"tmpfs {1024**3}\n")
+        r = self.installed()
+        self.assertIn(
+            "oomd swap-kill (-.slice ManagedOOMSwap=kill): /tmp is a tmpfs holding 1024 MB (≤ 2 GB)", r.stdout
+        )
+        self.assertIn("ManagedOOMSwap=kill", self.fake.read("/etc/systemd/system/-.slice.d/90-memguard.conf"))
 
     def test_mem_sentinel_removed_only_after_memguard_healthy(self):
         self.user_class()

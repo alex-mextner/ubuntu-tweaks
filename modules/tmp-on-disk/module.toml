@@ -1,0 +1,9 @@
+# modules/tmp-on-disk/module.toml
+description = "/tmp on the root fs instead of tmpfs: scratch stops living in RAM and swap"
+[source]
+kind = "system"                # install.sh run as root, idempotent, prints what it changed
+[system]
+install = "install.sh"         # ubuntu-tweak apply --commit runs: sudo install.sh
+status = "status.sh"           # exit 0 = installed (reboot pending is informational), 3 = drift
+[deps]
+apt = []

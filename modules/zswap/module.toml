@@ -1,0 +1,9 @@
+# modules/zswap/module.toml
+description = "zswap: zstd-compressed swap cache in RAM in front of the swapfile (macOS-like compressed memory)"
+[source]
+kind = "system"                # install.sh run as root, idempotent, prints what it changed
+[system]
+install = "install.sh"         # ubuntu-tweak apply --commit runs: sudo install.sh
+status = "status.sh"           # exit 0 = installed and live, 3 = drift (used by check())
+[deps]
+apt = []
