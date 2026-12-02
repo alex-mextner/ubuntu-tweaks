@@ -47,9 +47,11 @@ import sys
 import syslog
 import threading
 import time
+from dataclasses import replace
 
 # Side by side in the repo, /usr/local/lib/memguard once installed (entry: /usr/local/sbin/memguard).
-sys.path[:0] = [os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/memguard"]
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+sys.path.append("/usr/local/lib/memguard")  # PYTHONPATH wins over the installed copy (tests)
 import memguard_swap  # noqa: E402
 from memguard_actions import (  # noqa: E402
     Cgroup,
@@ -78,6 +80,7 @@ from memguard_policy import Action, Match, PolicyClass, PolicyError, load_policy
 from memguard_proto import SOCK  # noqa: E402
 from memguard_sample import GB, Sampler, read_file  # noqa: E402
 
+KILL_RETRY_S = 60  # a failed unheeded-finding kill is tried again after this long
 STATE_DIR = "/run/memguard"
 LOCK_NAME = "daemon.lock"  # under the state dir; flocked by the running daemon
 
@@ -560,6 +563,9 @@ class Daemon:
         self.names = {}
         self.critical_now = False
         self.last_heartbeat = None
+        self.notices = {}  # key -> (unit, display name) of the unit's live finding, to clear it later
+        self.killed = set()  # keys of units killed for an unheeded finding (until they leave)
+        self.kill_retry = {}  # key -> when a failed kill may be tried again
 
     # -- policy -------------------------------------------------------------------------
     def _load_policy(self, initial=False):
@@ -609,7 +615,8 @@ class Daemon:
         self.display.drop_gone(units)
         growths = {k: self.sampler.growth(k, now, self.warn["growth_window_s"]) for k in units}
         reasons = unit_reasons(units, growths, machine, self.warn)
-        self.cooldown.expire(units.keys(), reasons.keys(), now)
+        resolved, gone = self.cooldown.expire(units.keys(), reasons.keys(), now)
+        self._clear_notices(resolved, gone, sample, now)
         self.names = {k: resolve_display(u, self.display, now=now, cg_root=self.cg_root) for k, u in units.items()}
         high = high_keys(units, machine, self.warn)
         self.reasons, self.high = reasons, high
@@ -621,6 +628,7 @@ class Daemon:
         thaws = self.stages.prune(units)
         self._act(thaws, sample, reasons)
         events = self._stage_actions(sample, growths, reasons, high, now)
+        self._unheeded(sample, reasons, now)
         # the critical selection sees only units whose class asks for the freeze: a class
         # that says `critical -> kill` (or only notifies) is never stopped by it
         freezable = {k: u for k, u in units.items() if self._freezes_at_critical(u.cls)}
@@ -664,7 +672,7 @@ class Daemon:
             for a in actions:
                 if a.do == "notify":
                     if nth is None:
-                        nth = self.cooldown.nth(key, Cooldown.codes(why), u.footprint, u.uid, now)
+                        nth = self.cooldown.nth(key, Cooldown.codes(why), u.uid, now)
                     if nth is not None:
                         self._notify(u, a, stage, why, growths[key], sample, now, nth)
                 elif a.do == "freeze":
@@ -701,7 +709,92 @@ class Daemon:
         env = None if action.exec else self.desktop_env.get(u.uid, u.pids, now)
         name = (self.names.get(u.key) or {}).get("name")
         self.notifier.notify(u, payload, action, env, name=name)
+        if stage in ("warn", "high"):  # a critical notice is no finding of the unit: nothing to clear later
+            self.notices[u.key] = (u, name)
         self.log(f"{stage} {u.key} #{nth} {u.footprint / GB:.1f}G {steer_text(why, machine.draining)}")
+
+    def _clear_notices(self, resolved, gone, sample, now):
+        """The units whose finding resolved (`resolved`, still running) or that left (`gone`):
+        close the default desktop notice and tell the class's `resolved` hooks, so a notice of a
+        finding that no longer holds does not stay behind. A unit killed for an unheeded finding
+        was told by its `killed` report; its old notice is closed all the same."""
+        for key in [*resolved, *gone]:
+            stored = self.notices.pop(key, None)
+            was_killed = key in self.killed
+            self.killed.discard(key)
+            self.kill_retry.pop(key, None)
+            if stored is None:
+                continue
+            # a unit that left may have a successor at its key (a scope recreated at its path): the
+            # notice and the hooks are the old unit's, never the newcomer's
+            u = stored[0] if key in gone else sample.units.get(key) or stored[0]
+            self.notifier.clear(u, self.desktop_env.get(u.uid, u.pids, now))
+            if was_killed:
+                continue
+            for a in _actions(u.cls, "resolved"):
+                payload = hook_payload("resolved", u, 0, [], sample.machine, [], 0, self.cg_root)
+                self.notifier.notify(u, payload, a, None, name=stored[1])
+            self.log(
+                f"resolved {key}: {'left' if key in gone else 'no reason for ' + str(self.cooldown.resolve_s) + ' s'}"
+            )
+
+    def _unheeded(self, sample, reasons, now):
+        """`unheeded -> kill_unit`: a finding still live `grace_s` after it began (the first
+        warning went out then) takes the whole unit, leader and children, with it. Only time
+        the unit ran counts: a frozen unit's grace period starts over when it thaws. Once per
+        unit: it is not tried again after a stop, nor after the policy refused it (protected, or
+        a user-tier class naming another account's unit); a stop that failed is retried a
+        minute later, and one that found a sampled process gone (nothing was signalled) on the
+        next tick, from a fresh sample."""
+        for key, why in reasons.items():
+            if key in self.stages.frozen:
+                self.cooldown.since[key] = now
+                continue
+            if key in self.killed or now < self.kill_retry.get(key, 0):
+                continue
+            u = sample.units[key]
+            for a in _actions(u.cls, "unheeded"):
+                if now - self.cooldown.since.get(key, now) < a.grace_s:
+                    continue
+                if u.cls.tier == "user" and u.uid != u.cls.owner_uid:
+                    self.killed.add(key)  # a user's policy may only stop that user's own units
+                    self.log(
+                        f"unheeded {key}: refused, class {u.cls.name} is a user policy of uid {u.cls.owner_uid} "
+                        f"and the unit is uid {u.uid}",
+                        syslog.LOG_WARNING,
+                    )
+                    break
+                top = unit_top(u, sample.procs, sample.protected_pids, self.warn["kill_min_gb"], self.proc_root)
+                pids, error = self._kill_unit(u)
+                if error is not None:
+                    if "protected" in error:
+                        self.killed.add(key)  # a protected unit is never killed: no retry, no report
+                    else:
+                        self.kill_retry[key] = now + KILL_RETRY_S
+                    break
+                if not pids:  # a sampled process left, or the scope was replaced: nothing was stopped
+                    self.kill_retry[key] = now
+                    break
+                self.killed.add(key)
+                self.log(
+                    f"unheeded {key} class={u.cls.name} grace={a.grace_s:g} pids={pids} "
+                    f"{u.footprint / GB:.1f}G {steer_text(why, sample.machine.draining)}",
+                    syslog.LOG_WARNING,
+                )
+                self._report_kill(u, a, top, why, pids, sample, now)
+                break
+
+    def _report_kill(self, u, unheeded, top, why, pids, sample, now):
+        """Tell the class's `killed` hooks what happened (the default is a critical desktop
+        notice) — the stage agent policies turn into their own report."""
+        payload = hook_payload(
+            "killed", u, 0, top, sample.machine, why, self.cooldown.count.get(u.key, 0), self.cg_root,
+            extra={"killed_pids": pids, "grace_s": unheeded.grace_s},
+        )  # fmt: skip
+        name = (self.names.get(u.key) or {}).get("name")
+        for a in _actions(u.cls, "killed") or [Action(stage="killed", do="notify")]:
+            env = None if a.exec else self.desktop_env.get(u.uid, u.pids, now)
+            self.notifier.notify(u, payload, a, env, name=name)
 
     def _kill(self, u, sample, reason):
         """`Cgroup.kill` on the unit: the heaviest non-leader child (R4), from the tick's
@@ -721,14 +814,24 @@ class Daemon:
         return pids
 
     def _kill_unit(self, u):
-        """A user's Quit / `memguard kill <unit>`: the whole unit through `Cgroup.kill_unit`
-        — a frozen tree from its `Frozen` record (pids and start times aligned, as `_thaw`
-        does; the sample's pid list may differ by now). `(pids, error)`: the pids covered,
-        or why the kill was refused."""
+        """A user's Quit / `memguard kill <unit>` or an unheeded finding: the whole unit through
+        `Cgroup.kill_unit` — a frozen tree from its `Frozen` record (pids and start times
+        aligned, as `_thaw` does; the sample's pid list may differ by now), a tree never frozen
+        from start times read now, as freezing one does. `(pids, error)`: the pids covered, or
+        why the kill was refused."""
         record = self.stages.frozen.get(u.key)
         target, starts = u, None
         if record is not None and record.cgroup is None:
             target, starts = record, record.starts
+        elif u.kind != "cgroup":
+            identified = [
+                (p, self.stages.pid_start(p)) for p in u.pids if self.cgroup.still_sampled(u, p, self.last.procs)
+            ]
+            live = [(p, s) for p, s in identified if s is not None]
+            if not live:
+                self.log(f"kill {u.key}: nothing of it left to kill (requested)")
+                return [], None
+            target, starts = replace(u, pids=[p for p, _ in live]), [s for _, s in live]
         try:
             pids = self.cgroup.kill_unit(target, self.last.procs, self.last.protected_pids, starts=starts)
         except ProtectedUnit:
@@ -755,6 +858,9 @@ class Daemon:
                     failed = True
                 thawed = True
                 if e.reason == "exited":
+                    # the frozen unit is gone, though its key may be in the sample again (a scope
+                    # recreated at its path): its notice is closed while the id is still known
+                    self._clear_notices([], [e.key], sample, self.now)
                     # whatever reappears under this key is a new unit: no inherited hook result
                     # (no-channel -> freeze) and no inherited cooldown
                     self.notifier.forget(e.key)

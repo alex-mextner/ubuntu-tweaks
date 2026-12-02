@@ -39,8 +39,19 @@ import sys
 import tomllib
 from dataclasses import dataclass, field
 
-STAGES = ("warn", "high", "critical")
-ACTIONS = ("notify", "freeze", "kill")
+STAGES = ("warn", "high", "critical", "unheeded", "resolved", "killed")
+ACTIONS = ("notify", "freeze", "kill", "kill_unit")
+# Which actions each stage takes: `unheeded` (a finding that outlived its grace period) is the one
+# stage that kills the whole unit, `resolved` and `killed` only tell a hook (ticket #143).
+STAGE_ACTIONS = {
+    "warn": ("notify", "freeze", "kill"),
+    "high": ("notify", "freeze", "kill"),
+    "critical": ("notify", "freeze", "kill"),
+    "unheeded": ("kill_unit",),
+    "resolved": ("notify",),
+    "killed": ("notify",),
+}
+MAX_GRACE_S = 86400
 MATCH_KEYS = ("cgroup", "comm", "cmdline", "uid")
 CLASS_KEYS = ("name", "match", "display", "protect", "ignore", "actions")
 SLICE_NAME_RE = re.compile(r"^[A-Za-z0-9_.:@-]+\.slice$")
@@ -68,6 +79,7 @@ class Action:
     stage: str
     do: str
     exec: str | None = None
+    grace_s: float | None = None  # `unheeded -> kill_unit` only: seconds a finding may last before the kill
 
 
 @dataclass
@@ -157,10 +169,24 @@ def _parse_action(raw, i):
         raise ValueError(f"actions[{i}].stage must be one of {', '.join(STAGES)}, got {stage!r}")
     if do not in ACTIONS:
         raise ValueError(f"actions[{i}].do must be one of {', '.join(ACTIONS)}, got {do!r}")
+    if do not in STAGE_ACTIONS[stage]:
+        raise ValueError(f"actions[{i}]: stage {stage} takes {' or '.join(STAGE_ACTIONS[stage])}, not {do!r}")
     exec_ = raw.get("exec")
     if exec_ is not None and not isinstance(exec_, str):
         raise ValueError(f"actions[{i}].exec must be a string")
-    return Action(stage=stage, do=do, exec=exec_)
+    if stage == "resolved" and not exec_:
+        raise ValueError(
+            f"actions[{i}]: stage resolved needs an exec hook (the default desktop notice is closed instead)"
+        )
+    grace = raw.get("grace_s")
+    if do == "kill_unit":
+        if isinstance(grace, bool) or not isinstance(grace, (int, float)) or not 0 < grace <= MAX_GRACE_S:
+            raise ValueError(
+                f"actions[{i}].grace_s must be a number of seconds between 0 and {MAX_GRACE_S}, got {grace!r}"
+            )
+    elif grace is not None:
+        raise ValueError(f"actions[{i}].grace_s only goes with kill_unit")
+    return Action(stage=stage, do=do, exec=exec_, grace_s=grace)
 
 
 def _parse_class(raw, i):

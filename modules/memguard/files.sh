@@ -10,6 +10,9 @@
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 R=${MEMGUARD_ROOT:-}
+# runuser, groupadd, usermod and sysctl live in /usr/sbin; a root shell under sudo-rs or pkexec
+# may not have it in PATH (the same missing-sbin failure as swap-drain's runuser, ticket #24).
+PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 
 # tool <cmd> <args...>: the real command, or its MEMGUARD_<CMD> stub.
 tool() {
@@ -61,24 +64,36 @@ units_enabled=(memguard.service swap-drain.timer tmp-reaper.timer)
 units_active=(memguard.service swap-drain.timer tmp-reaper.timer earlyoom.service systemd-oomd.service)
 dialog_unit=memguard-dialog.service
 
-# The desktop user. `owner` gets group memguard, the ~/.config/memguard/policy.d directory,
-# the dialog unit and supplies ~/.config/ubuntu-tweaks/config.toml: SUDO_USER (the person
-# running `sudo install.sh`), else the owner the installed memguard.service was rendered for
-# (its --policy-dir /home/<owner>/...: a rootless status.sh renders what the install
-# rendered), else the shipped toml's `user`. `user` (memguard.toml [swap] user, after
-# overrides) owns the polkit rule and runs the heavy scan; the two may differ.
+# The desktop user, `owner` = the `user` of the rendered memguard.toml and the polkit rule: it gets
+# group memguard, the ~/.config/memguard/policy.d directory and the dialog unit, and runs the heavy
+# scan. In order: $MEMGUARD_USER (staged installs and tests only), SUDO_USER (the person running
+# `sudo install.sh`), the account of PKEXEC_UID, the owner the installed memguard.service was
+# rendered for (its --policy-dir /home/<owner>/...: a rootless --check renders what the install
+# rendered), the shipped toml's `user`, the current account when it is not root.
 toml_user() {
   python3 -B "$here/memguard_config.py" --config "$1" --get swap.user
 }
 resolve_owner() {
-  if [ -n "${SUDO_USER:-}" ]; then
-    owner=$SUDO_USER
-  else
-    owner=""
-    [ ! -f "$R/etc/systemd/system/memguard.service" ] ||
-      owner=$(sed -n 's|^ExecStart=.*--policy-dir /home/\([^/]*\)/\.config/memguard/policy\.d.*|\1|p' \
-        "$R/etc/systemd/system/memguard.service" | head -1)
-    [ -n "$owner" ] || owner=$(toml_user "$here/memguard.toml")
+  owner=""
+  [ -z "$R" ] || owner=${MEMGUARD_USER:-}
+  [ -n "$owner" ] || { [ "${SUDO_USER:-}" != root ] && owner=${SUDO_USER:-}; }
+  if [ -z "$owner" ] && [ -n "${PKEXEC_UID:-}" ]; then
+    owner=$(tool getent passwd "$PKEXEC_UID" | cut -d: -f1 || true)
+    [ "$owner" != root ] || owner=""  # a root shell is no desktop user, as for SUDO_USER
+  fi
+  if [ -z "$owner" ] && [ -f "$R/etc/systemd/system/memguard.service" ]; then
+    owner=$(sed -n 's|^ExecStart=.*--policy-dir /home/\([^/]*\)/\.config/memguard/policy\.d.*|\1|p' \
+      "$R/etc/systemd/system/memguard.service" | head -1)
+  fi
+  [ -n "$owner" ] || owner=$(toml_user "$here/memguard.toml")
+  if [ -z "$owner" ] && [ "$(id -u)" != 0 ]; then owner=$(id -un); fi
+  if [ -z "$owner" ]; then
+    echo "memguard.toml: user is not set and no SUDO_USER/PKEXEC_UID" >&2
+    return 1
+  fi
+  if ! [[ $owner =~ ^[A-Za-z_][A-Za-z0-9_.-]*\$?$ ]]; then
+    echo "memguard: refusing user name '$owner'" >&2
+    return 1
   fi
   owner_home="$R/home/$owner"
 }
@@ -114,16 +129,14 @@ swap_kill_mode() {
 # policy.d plus the owner's ~/.config/memguard/policy.d). Sets user/owner/owner_home and
 # swap_mode (the -.slice drop-in is rendered with it).
 render_table() {
-  local render=$1 entry src dst mode out user_cfg slice slices policy_dirs
+  local render=$1 entry src dst mode out slice slices policy_dirs
   mkdir -p "$render/oomd" "$render/policy.d"
   resolve_owner
-  user_cfg="$owner_home/.config/ubuntu-tweaks/config.toml"
-  if [ -f "$user_cfg" ]; then
-    python3 -B "$here/memguard_config.py" --render "$here/memguard.toml" --user-config "$user_cfg" >"$render/memguard.toml"
-  else
-    python3 -B "$here/memguard_config.py" --render "$here/memguard.toml" >"$render/memguard.toml"
-  fi
-  user=$(toml_user "$render/memguard.toml")
+  user=$owner
+  # the shipped file with `user` set to the desktop user, then the profile's [modules.memguard] options
+  # (UBUNTU_TWEAK_MODULE_CONFIG): the same bytes for the install and for --check. A bad option aborts.
+  sed "s|^user = \"[^\"]*\"|user = \"$user\"|" "$here/memguard.toml" |
+    python3 -B "$here/memguard_options.py" >"$render/memguard.toml" || return 1
   swap_kill_mode
   for entry in "${files[@]}"; do
     IFS=: read -r src dst mode <<<"$entry"
@@ -179,16 +192,35 @@ EOF
     dst=${out#"$R"}
     [[ " ${files[*]} " == *":$dst:"* ]] || stale_dropins+=("$dst")
   done
+  # the install stamp: one `mode sha256 path` line per file above, so a rootless --check can vouch
+  # for the polkit rule it cannot read. It is a table entry itself: a missing or stale stamp is drift.
+  : >"$render/installed.sha256"
+  for entry in "${files[@]}"; do
+    IFS=: read -r src dst mode <<<"$entry"
+    printf '%s %s %s\n' "$mode" "$(sha256sum <"$render/$src" | cut -d' ' -f1)" "$R$dst" >>"$render/installed.sha256"
+  done
+  files+=("installed.sha256:/etc/memguard/installed.sha256:644")
+}
+
+# The install stamp (<R>/etc/memguard/installed.sha256: `mode sha256 path` per shipped file, written
+# by the last root install) lets a rootless run vouch for the one place it cannot read: the polkit
+# rules directory (root:polkitd 0750). Only the rendered content of a file inside it is trusted
+# this way; any other unreadable file stays unverified.
+stamp_file="$R/etc/memguard/installed.sha256"
+rules_dir="$R/etc/polkit-1/rules.d"
+stamp_vouches() {
+  grep -qxF -- "$3 $(sha256sum <"$1" | cut -d' ' -f1) $2" "$stamp_file" 2>/dev/null
 }
 
 # entry_state <rendered> <target> <mode>: same | missing | differs | mode | unreadable.
-# A parent we cannot search (e.g. /etc/polkit-1/rules.d is root:polkitd 0750) hides the file
-# from a rootless run: that is "unreadable" (compared on the real run), never "missing". Only
-# the search bit matters: a 0711 parent still lets the file be opened by name.
+# A parent we cannot search hides the file from a rootless run: that is "unreadable" (never
+# "missing"), unless it is the polkit rules directory and the install stamp holds this exact
+# rendering. Only the search bit matters: a 0711 parent still lets the file be opened by name.
 entry_state() {
   local out=$1 dst=$2 mode=$3 parent
   parent=$(dirname "$dst")
-  if [ -d "$parent" ] && [ ! -x "$parent" ]; then echo unreadable
+  if [ -d "$parent" ] && [ ! -x "$parent" ]; then
+    if [ "$parent" = "$rules_dir" ] && stamp_vouches "$out" "$dst" "$mode"; then echo same; else echo unreadable; fi
   elif [ ! -e "$dst" ]; then echo missing
   elif [ ! -r "$dst" ]; then echo unreadable
   elif ! cmp -s "$dst" "$out"; then echo differs

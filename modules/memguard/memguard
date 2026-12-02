@@ -26,7 +26,8 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-sys.path[:0] = [HERE, "/usr/local/lib/memguard"]
+sys.path.insert(0, HERE)
+sys.path.append("/usr/local/lib/memguard")  # PYTHONPATH wins over the installed copy (tests)
 import memguard_proto as proto  # noqa: E402
 import memguard_swap as ms  # noqa: E402
 

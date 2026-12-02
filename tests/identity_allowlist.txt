@@ -19,6 +19,10 @@ modules/firefox-passkey-qr/tests/test_firefox_passkey_qr.py | tool reference: na
 modules/firefox-policy/firefox-policy | tool reference: the passwords-app extension id it force-installs
 modules/firefox-policy/tests/test_firefox_policy.py | tool reference: the same extension id in expected policy files
 modules/firefox/firefox | tool reference: the passwords-app extension id it builds and signs
+modules/memguard/docker-limited.slice | project reference: Documentation= URL
+modules/memguard/memguard.service | project reference: Documentation= URL
+modules/memguard/tmp-reaper.service | project reference: Documentation= URL
+modules/memguard/tmp-reaper.timer | project reference: Documentation= URL
 modules/passwords-app-polkit/passwords-app-polkit | tool reference: the passwords-app polkit action namespace
 modules/passwords-app-polkit/tests/test_passwords_app_polkit.py | tool reference: the same namespace in fixtures
 modules/passwords-app/module.toml | tool reference: default [source] repo of passwords-app
