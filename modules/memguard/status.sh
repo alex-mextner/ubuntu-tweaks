@@ -34,7 +34,7 @@ for entry in "${files[@]}"; do
   case "$(entry_state "$render/$src" "$R$dst" "$mode")" in
     same) ;;
     missing) bad "? $dst (missing)" ;;
-    unreadable) echo "? $dst (not readable without sudo; compared when run as root)" ;;
+    unreadable) bad "? $dst (not readable without sudo and the install stamp does not vouch for it)" ;;
     differs) bad "~ $dst" ;;
     mode) bad "~ $dst (mode $(stat -c %a "$R$dst"), want $mode)" ;;
   esac

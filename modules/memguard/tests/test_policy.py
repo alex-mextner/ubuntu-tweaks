@@ -254,6 +254,49 @@ class Errors(PolicyDirs):
         with self.assertRaisesRegex(PolicyError, "do"):
             self.load()
 
+    def test_unheeded_kill_unit_resolved_and_killed_actions_parse(self):
+        """Ticket #143: `unheeded -> kill_unit` carries its grace period; `resolved` and `killed` are
+        notify-only stages that a class opts into with its own hook."""
+        self.put(
+            self.sys,
+            "10.toml",
+            '[[class]]\nname = "agents"\nmatch = { comm = "a" }\nactions = [\n'
+            '  { stage = "warn", do = "notify", exec = "h" },\n'
+            '  { stage = "unheeded", do = "kill_unit", grace_s = 600 },\n'
+            '  { stage = "resolved", do = "notify", exec = "h" },\n'
+            '  { stage = "killed", do = "notify", exec = "h" },\n]\n',
+        )
+        cls = self.load().classes[0]
+        self.assertEqual(
+            [(a.stage, a.do, a.grace_s) for a in cls.actions],
+            [
+                ("warn", "notify", None),
+                ("unheeded", "kill_unit", 600),
+                ("resolved", "notify", None),
+                ("killed", "notify", None),
+            ],
+        )
+
+    def test_grace_actions_are_validated(self):
+        for action, word in (
+            ('{ stage = "unheeded", do = "kill_unit" }', "grace_s"),  # no grace period
+            ('{ stage = "unheeded", do = "kill_unit", grace_s = 0 }', "grace_s"),
+            ('{ stage = "unheeded", do = "kill_unit", grace_s = "ten" }', "grace_s"),
+            ('{ stage = "unheeded", do = "kill_unit", grace_s = 999999 }', "grace_s"),
+            ('{ stage = "unheeded", do = "freeze", grace_s = 60 }', "unheeded"),
+            ('{ stage = "warn", do = "kill_unit", grace_s = 60 }', "kill_unit"),
+            ('{ stage = "warn", do = "notify", grace_s = 60 }', "grace_s"),
+            ('{ stage = "resolved", do = "kill" }', "resolved"),
+            ('{ stage = "resolved", do = "notify" }', "exec"),  # the default desktop notice is closed, not repeated
+            ('{ stage = "killed", do = "freeze" }', "killed"),
+        ):
+            with self.subTest(action=action):
+                self.put(
+                    self.sys, "10.toml", f'[[class]]\nname = "x"\nmatch = {{ comm = "a" }}\nactions = [{action}]\n'
+                )
+                with self.assertRaisesRegex(PolicyError, word):
+                    self.load()
+
     def test_missing_name_and_bad_toml(self):
         self.put(self.sys, "10.toml", '[[class]]\nmatch = { comm = "a" }\n')
         with self.assertRaisesRegex(PolicyError, "name"):

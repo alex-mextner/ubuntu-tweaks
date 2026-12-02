@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 # memguard module installer (spec docs/specs/memguard.md § Module layout, § Migration): the
-# daemon and its libs, the CLI, the dialog (user unit), memguard.toml rendered with the owner's
-# ~/.config/ubuntu-tweaks/config.toml overrides, policy.d, the kill layers (systemd-oomd
+# daemon and its libs, the CLI, the dialog (user unit), memguard.toml (the shipped file with the
+# profile's [modules.memguard] options laid over it), policy.d, the kill layers (systemd-oomd
 # drop-ins — the -.slice swap-kill rendered `auto` while /tmp is a tmpfs holding > 2 GB,
 # `kill` once it is on disk —, earlyoom, docker-limited.slice + daemon.json cgroup-parent),
 # swap hygiene (sysctl, the gated swap-drain and its 10-min timer, tmp-reaper), polkit rule,
-# logrotate.
+# logrotate, and /etc/memguard/installed.sha256 (the stamp a rootless --check trusts for the
+# polkit rule it cannot read).
 #
 #   sudo modules/memguard/install.sh        show every change, then apply it
 #   modules/memguard/install.sh --dry-run   only show it (no root needed); exit 3 = changes pending
+#   modules/memguard/install.sh --check     the same comparison for ubuntu-tweak (no footer, no
+#                                           root): exit 0 = installed files, units and group
+#                                           match the repo, 3 = drift
+#
+# The profile's options arrive as JSON in UBUNTU_TWEAK_MODULE_CONFIG (memguard_options.py): in the
+# install and in --check alike; a bad option exits 1 before anything is written.
 #
 # Steps, in order: (0) remove root-fixes/mem-guard.sh's hand-installed swap-drain files (by
 # header, never overwritten in place; its timer and a running service stopped first) (1) group
@@ -30,11 +37,13 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/files.sh"
 
 dry=0
+check=0
 case "${1:-}" in
   --dry-run) dry=1 ;;
+  --check) dry=1; check=1 ;;
   "") ;;
-  -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-  *) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
+  -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "usage: $0 [--dry-run|--check]" >&2; exit 2 ;;
 esac
 if [ -z "$R" ] && [ "$dry" = 0 ] && [ "$(id -u)" != 0 ]; then
   echo "run with sudo (or --dry-run to only see the changes)" >&2
@@ -60,8 +69,11 @@ render=$(mktemp -d)
 trap 'rm -rf "$render"' EXIT
 render_table "$render"
 for who in "$user" "$owner"; do
-  tool getent passwd "$who" >/dev/null || { echo "user '$who' does not exist (memguard.toml [swap] user / SUDO_USER)" >&2; exit 1; }
+  tool getent passwd "$who" >/dev/null || { echo "memguard: user '$who' does not exist" >&2; exit 1; }
 done
+[ "$check" = 1 ] || echo "memguard: desktop user: $user"
+pending=0
+note() { echo "$1"; pending=1; }
 
 # module.toml [deps] apt: the kill layers and the dialog's GTK bindings must be installed
 # (ubuntu-tweak apply installs them; a direct run checks), else step 5 would restart a unit
@@ -71,12 +83,12 @@ for pkg in $(python3 -B -c 'import sys, tomllib; print(" ".join(tomllib.load(ope
   tool dpkg -s "$pkg" >/dev/null 2>&1 || missing_pkgs+=("$pkg")
 done
 if [ "${#missing_pkgs[@]}" -gt 0 ]; then
-  echo "missing packages (module.toml [deps] apt): sudo apt install ${missing_pkgs[*]}" >&2
-  exit 1
+  if [ "$dry" = 0 ]; then
+    echo "missing packages (module.toml [deps] apt): sudo apt install ${missing_pkgs[*]}" >&2
+    exit 1
+  fi
+  note "* apt packages missing (module.toml [deps] apt): sudo apt install ${missing_pkgs[*]}"
 fi
-
-pending=0
-note() { echo "$1"; pending=1; }
 
 # (0) legacy mem-guard.sh files: removed, not overwritten (R2)
 legacy=()
@@ -126,7 +138,7 @@ installed_path() {
 }
 
 # (2) the files table; the -.slice drop-in's ManagedOOMSwap is rendered from /tmp's placement
-echo "oomd swap-kill (-.slice ManagedOOMSwap=$swap_mode): $swap_mode_reason"
+[ "$check" = 1 ] || echo "oomd swap-kill (-.slice ManagedOOMSwap=$swap_mode): $swap_mode_reason"
 changed=()
 for entry in "${files[@]}"; do
   IFS=: read -r src dst mode <<<"$entry"
@@ -137,8 +149,8 @@ for entry in "${files[@]}"; do
   case "$(entry_state "$out" "$cur" "$mode")" in
     same) continue ;;
     unreadable)
-      # not drift: the real (root) run compares it; a dry run with nothing else pending exits 0
-      echo "? $dst: not readable without sudo (compared on the real run)"
+      # a file this run cannot read, and the install stamp does not vouch for it: unverified is drift
+      note "? $dst: not readable without sudo and the install stamp does not vouch for it"
       continue ;;
     missing) note "+ $dst (new, mode $mode, $(wc -l <"$out") lines from modules/memguard/$src)" ;;
     differs)
@@ -262,7 +274,7 @@ if [ "$pending" = 0 ]; then
   echo "memguard: nothing to change"
   [ "$dry" = 1 ] && exit 0
 elif [ "$dry" = 1 ]; then
-  echo "memguard: dry run, nothing changed; apply with: sudo $here/install.sh"
+  [ "$check" = 1 ] || echo "memguard: dry run, nothing changed; apply with: sudo $here/install.sh"
   exit 3
 fi
 

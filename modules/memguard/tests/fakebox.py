@@ -11,7 +11,7 @@ import os
 import shutil
 
 KB = 1024
-MB = 1024 ** 2
+MB = 1024**2
 GB = 1024**3
 PAGE = os.sysconf("SC_PAGE_SIZE")
 FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "cache-heavy-scope")
