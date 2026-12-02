@@ -63,7 +63,6 @@ JOURNAL_LINE_LIMIT = 400
 MAX_JOURNAL_LINES = 15
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _HOME = re.compile(r"/home/[^/\s'\"):;,]+")
-_MONITORS_LOOP = re.compile(r"(?i)monitors\.xml.*errno 40|errno 40.*monitors\.xml")
 MONITORS_FACT = "monitors.xml is unreadable: symlink loop (Errno 40)"
 # A value is masked whole: a quoted string (spaces and escaped quotes included), a gdb ``0xADDR "string"`` pair, or
 # a word whose spaces are escaped with backslashes (apport writes ``--password correct\\ horse``).
@@ -73,23 +72,27 @@ _VALUE = (
     r"""|'(?:[^'\\\n]|\\.)*(?:'|(?=\n)|\Z)"""
     r"""|(?:\\.|[^\s\\])+)"""
 )
-_DONE = r"(?!\[masked)"  # a value an earlier pattern masked is not masked again (it would eat what follows)
-_SECRET_WORDS = r"(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key|credential)"
+_SECRET_WORDS = re.compile(r"(?i)token|secret|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key|credential")
 _BLOB = re.compile(r"[A-Za-z0-9+/]{48,}={0,2}")  # key material or an opaque token on a journal line
+_MASKED = "[masked"  # a value an earlier pattern masked is not masked again (it would eat what follows)
+_VALUE_AT = re.compile(_VALUE)
+# Names are found first and the value is read only for a name that holds a secret word: the cost stays linear
+# on text made of nothing but secret words (a regex ``[a-z0-9_]*token[a-z0-9_]*`` backtracks quadratically).
+_ASSIGNMENT_NAME = re.compile(r"(?i)\b(?P<name>[a-z0-9_]+)(?P<quote>[\"']?)\s*[=:]\s*")
+_FLAG_NAME = re.compile(r"(?i)(?<![a-z0-9_-])(?P<name>--?[a-z0-9_-]+)(?:=|\s+)")
 _SECRET_PATTERNS = (
     # whole PEM blocks first: later patterns would eat the BEGIN marker and leave the body behind
     (
         re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S),
         "[masked-private-key]",
     ),
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@"), r"\1[masked]@"),  # user:password@ of any URL
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,31}://)[^/\s@]+@"), r"\1[masked]@"),  # user:password@ of any URL
     # curl -u user:pass, -uuser:pass, -U, --user user:pass, --proxy-user ...
     (re.compile(rf"(?i)(\s(?:-[uU]|--(?:proxy-)?user)(?:=|\s+|(?=[^\s-])))(?!\[masked\]){_VALUE}"), r"\1[masked]"),
     (re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie)\s*[:=]\s*[^\n]+"), r"\1: [masked]"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}"), r"\1 [masked]"),
-    (re.compile(rf"(?i)(--?[a-z0-9_-]*{_SECRET_WORDS}[a-z0-9_-]*)(?:=|\s+){_DONE}{_VALUE}"), r"\1=[masked]"),
-    (re.compile(rf"(?i)\b([a-z0-9_]*{_SECRET_WORDS}[a-z0-9_]*)([\"']?)\s*[=:]\s*{_DONE}{_VALUE}"), r"\1\2=[masked]"),
-    (re.compile(rf"(?i)\b(password|passwd|pwd)([\"']?)\s*[=:]\s*{_DONE}{_VALUE}"), r"\1\2=[masked]"),
+)
+_TOKEN_PATTERNS = (
     (
         re.compile(
             r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b"
@@ -99,6 +102,29 @@ _SECRET_PATTERNS = (
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "[masked-jwt]"),
     (re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b"), "[masked-bot-token]"),
 )
+
+
+def _holds_secret(name: str) -> bool:
+    return bool(_SECRET_WORDS.search(name)) or name.lower() == "pwd"
+
+
+def _mask_values(text: str, names: re.Pattern[str], assignment: bool) -> str:
+    """Mask the value after every name that holds a secret word (``name=value``, ``name: value``, ``--flag value``)."""
+    out: list[str] = []
+    copied = scanned = 0
+    while (found := names.search(text, scanned)) is not None:
+        scanned = found.end()
+        if not _holds_secret(found["name"]):
+            continue
+        value = _VALUE_AT.match(text, found.end())
+        if value is None or text.startswith(_MASKED, found.end()):
+            continue
+        out.append(text[copied : found.start()])
+        quote = found["quote"] if assignment else ""
+        out.append(f"{found['name']}{quote}=[masked]")
+        copied = scanned = value.end()
+    out.append(text[copied:])
+    return "".join(out)
 
 
 @dataclass(frozen=True)
@@ -122,6 +148,9 @@ def mask(text: str, home: Path | None = None) -> str:
     text = _CONTROL.sub("", text)
     for pattern, replacement in _SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
+    text = _mask_values(_mask_values(text, _FLAG_NAME, False), _ASSIGNMENT_NAME, True)
+    for pattern, replacement in _TOKEN_PATTERNS:
+        text = pattern.sub(replacement, text)
     if home is not None and str(home) not in ("", "/"):
         text = text.replace(str(home), "~")
     return _HOME.sub("~", text)
@@ -131,11 +160,16 @@ def clean_line(text: str, limit: int) -> str:
     return clip(" ".join(mask(text).split()), limit)
 
 
+def _is_monitors_loop(line: str) -> bool:
+    lowered = line.lower()
+    return "monitors.xml" in lowered and "errno 40" in lowered
+
+
 def _without_monitors_loop(text: str) -> tuple[str, int]:
     kept: list[str] = []
     dropped = 0
     for line in text.splitlines():
-        if _MONITORS_LOOP.search(line):
+        if _is_monitors_loop(line):
             dropped += 1
         else:
             kept.append(line)

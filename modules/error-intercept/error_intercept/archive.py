@@ -5,9 +5,12 @@ Accessed via: ``apport_source`` (``.crash`` reports), ``spool`` (event files) an
 Moving the file out of ``/var/crash`` is what makes apport unable to show it and ``whoopsie`` unable to upload it
 (the ``.upload`` / ``.uploaded`` stamps next to it are removed too). The order protects the report:
 
-1. **claim** it: rename it into the private subdirectory ``.ei-claims`` of its own directory (same file system, same
-   name, so no name-length limit is touched; the sticky bit lets the owner create it). Apport may write a NEW
-   report under the old name while we compress; only the claimed inode is ever deleted;
+1. **claim** it: rename it into the per-user private subdirectory ``.ei-claims-<uid>`` of its own directory (same
+   file system, same name, so no name-length limit is touched; the sticky bit lets the owner create it). The
+   directory must be a real directory (no link), owned by the user and mode 0700, else the claim is refused and the
+   report stays where it is. Apport may write a NEW report under the old name while we work; only the claimed
+   inode is ever deleted. The ingester claims BEFORE it reads the report (``archive_file(..., claimed=...)`` takes
+   over such a claim), so a replacement report is never archived unpublished;
 2. gzip the claimed file to a short temporary name in the archive, ``fsync`` it, link it to its final name (never
    replacing an earlier archive: a second report with the same name and second gets ``.1``, ``.2``, ...) and
    ``fsync`` the archive directory (the crash directory may be on another file system: a power cut must not keep
@@ -16,15 +19,16 @@ Moving the file out of ``/var/crash`` is what makes apport unable to show it and
 
 Any failure before step 3 puts the report back (``release``); when apport already created a new report under the name,
 the old one is put back under ``<stem>.r<N>.crash``, so BOTH reports are ingested. A process that died between the
-steps leaves its claim in ``.ei-claims``; ``recover_claims`` restores such files at the next scan the same way.
+steps leaves its claim in its claim directory; ``recover_claims`` restores such files at the next scan the same way.
 
 Public API:
 
-- ``archive_file(source, archive_dir, mtime, target=None, *, use_claim=True) -> Path`` and ``free_archive_path(archive_dir, source, mtime)``
+- ``claim(source) -> Path``, ``release(claimed, source) -> Path``, ``claim_dir_name(uid)``,
+  ``archive_file(source, archive_dir, mtime, target=None, *, use_claim=True, claimed=None) -> Path`` and ``free_archive_path(archive_dir, source, mtime)``
   (the name the next ``archive_file`` will use: bounded to 240 bytes whatever the report's name);
 - ``recover_claims(directory, uid) -> list[Path]``: the restored reports;
 - ``remove_upload_stamps(report) -> list[Path]``: delete ``<report>.upload`` and ``.uploaded`` beside a ``.crash``;
-- ``list_archive(archive_dir) -> list[Path]``, newest first; ``CLAIM_DIR``.
+- ``list_archive(archive_dir) -> list[Path]``, newest first; ``CLAIM_PREFIX``.
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ import gzip
 import hashlib
 import os
 import shutil
+import stat
 import time
 from pathlib import Path
 
@@ -41,7 +46,7 @@ from error_intercept.durable import fsync_dir, short_temporary
 
 STAMP_SUFFIXES = (".upload", ".uploaded")
 COMPRESS_LEVEL = 3  # a crash report is mostly an already-compressed core dump: speed over ratio
-CLAIM_DIR = ".ei-claims"
+CLAIM_PREFIX = ".ei-claims-"
 NAME_LIMIT = 240  # bytes of an archive file name (the file system allows 255)
 KEPT_STEM_BYTES = 180
 
@@ -62,9 +67,27 @@ def free_archive_path(archive_dir: Path, source: Path, mtime: float) -> Path:
     return archive_dir / name
 
 
+def claim_dir_name(uid: int) -> str:
+    return f"{CLAIM_PREFIX}{uid}"
+
+
+def _check_claim_dir(claims: Path, uid: int) -> None:
+    """``claims`` must be a directory of ``uid`` that nobody else can enter; a group-readable one of ours is tightened."""
+    info = os.lstat(claims)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+        raise PermissionError(f"{claims} is not a directory owned by uid {uid}: refusing to use it for claims")
+    if info.st_mode & 0o077:
+        os.chmod(claims, 0o700)
+
+
 def _claim_dir(directory: Path) -> Path:
-    claims = directory / CLAIM_DIR
-    claims.mkdir(mode=0o700, exist_ok=True)
+    uid = os.geteuid()
+    claims = directory / claim_dir_name(uid)
+    try:
+        claims.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    _check_claim_dir(claims, uid)
     return claims
 
 
@@ -120,19 +143,28 @@ def _publish_archive(partial: Path, target: Path) -> Path:
 
 
 def archive_file(
-    source: Path, archive_dir: Path, mtime: float, target: Path | None = None, *, use_claim: bool = True
+    source: Path,
+    archive_dir: Path,
+    mtime: float,
+    target: Path | None = None,
+    *,
+    use_claim: bool = True,
+    claimed: Path | None = None,
 ) -> Path:
+    """Archive ``source``. ``claimed``: the caller already claimed it (and releases it on failure itself)."""
     archive_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = target or free_archive_path(archive_dir, source, mtime)
     partial = short_temporary(target)
-    claimed = claim(source) if use_claim else source  # a private directory (the spool) has no apport to race with
+    owns_claim = claimed is None and use_claim
+    if claimed is None:
+        claimed = claim(source) if use_claim else source  # a private directory (the spool) has no apport to race with
     try:
         _compress(claimed, partial)
         final = _publish_archive(partial, target)
         fsync_dir(archive_dir)
     except BaseException:
         partial.unlink(missing_ok=True)
-        if use_claim:
+        if owns_claim:
             release(claimed, source)
         raise
     claimed.unlink()
@@ -141,8 +173,9 @@ def archive_file(
 
 def recover_claims(directory: Path, uid: int) -> list[Path]:
     """Restore the reports of ``uid`` that a crashed run had claimed (under an ``.rN`` name when the name is taken)."""
-    claims = directory / CLAIM_DIR
+    claims = directory / claim_dir_name(uid)
     try:
+        _check_claim_dir(claims, uid)
         entries = list(os.scandir(claims))
     except OSError:
         return []
