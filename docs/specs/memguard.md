@@ -493,14 +493,14 @@ kernel headers and Secure Boot off for the HID module; never the workstation) ca
 
 Manual checklist, as root in the disposable machine, from a checkout of this repo:
 
-- [ ] `sudo modules/memguard/install.sh` exits 0 and prints `installed` for the seven files plus
+- [x] `sudo modules/memguard/install.sh` exits 0 and prints `installed` for the seven files plus
       `installed /etc/memguard/installed.sha256`.
-- [ ] `ls -l /etc/memguard/installed.sha256 /usr/local/sbin/swap-drain` shows `root root`;
+- [x] `ls -l /etc/memguard/installed.sha256 /usr/local/sbin/swap-drain` shows `root root`;
       `cat /etc/memguard/installed.sha256` has seven `mode sha256 path` lines.
-- [ ] `modules/memguard/install.sh --check` as an unprivileged user exits 0
+- [x] `modules/memguard/install.sh --check` as an unprivileged user exits 0
       (`memguard: nothing to change`); `echo $?` prints 0.
-- [ ] `sudo modules/memguard/install.sh` again prints `memguard: nothing to change`.
-- [ ] `systemctl is-enabled swap-drain.timer` prints `enabled`; `systemctl list-timers swap-drain`
+- [x] `sudo modules/memguard/install.sh` again prints `memguard: nothing to change`.
+- [x] `systemctl is-enabled swap-drain.timer` prints `enabled`; `systemctl list-timers swap-drain`
       shows the next run.
 - [ ] `sudo modules/apple-hid-battery/install.sh` exits 0, then
       `modules/apple-hid-battery/install.sh --check` exits 0 and
@@ -508,7 +508,26 @@ Manual checklist, as root in the disposable machine, from a checkout of this rep
       (skip on a kernel >= 7.3: the check then wants the module absent).
 - [ ] `sudo modules/apple-hid-battery/install.sh` again prints `apple-hid-battery: nothing to change`.
 
-Ticket #26 stays open until that checklist has run on a disposable root.
+**Run record, 2026-11-03** (Docker containers of the Ubuntu 26.04 image on the workstation, sudo-rs as Ubuntu
+26.04 ships it; the workstation itself was not touched):
+
+- memguard, in a privileged container with systemd as PID 1 and a fresh user: `sudo modules/memguard/install.sh`
+  exited 0 and printed `installed` for the seven files and the stamp, a second run printed `memguard: nothing to
+  change`, the unprivileged `install.sh --check` exited 0 (`/etc/polkit-1/rules.d` is root-only there too),
+  `swap-drain.timer` was `enabled` and `active`, and the closing dry-run decision ran as the user. Through the
+  engine the same install is `ubuntu-tweak apply --commit --only memguard` (status 3 before, `1 changed`, then
+  status 0 and `0 changed`). Appending a line to `/usr/local/bin/memguard` makes `--check` exit 3 with the diff
+  and `sudo install.sh` repairs it. All of the checklist items above for memguard are therefore ticked.
+- apple-hid-battery, in an **unprivileged** container (no `CAP_SYS_MODULE`, so it cannot load anything into the
+  workstation's kernel) with `linux-headers-7.0.0-38-generic`: `sudo modules/apple-hid-battery/install.sh`
+  built the real `.ko` against the running kernel's headers (`vermagic: 7.0.0-38-generic SMP preempt
+  mod_unload modversions`, `livepatch: Y`), installed it to `/lib/modules/7.0.0-38-generic/updates/` and wrote
+  `/etc/modules-load.d/livepatch-hid-battery-offset.conf`; it then stopped with `modprobe: ERROR: could not
+  insert ... Operation not permitted` (exit 1), which is the container, not the installer: a container shares
+  the host's kernel, so the load, the `enabled` flag and the second run can only be seen on a real machine or VM
+  with that kernel. `--check` correctly exits 3 (`livepatch ... is not loaded and enabled`).
+
+Ticket #26 stays open for the load step of apple-hid-battery (kernel >= 7.3 skips it).
 
 ### Per-machine profile: `machines/msi-pulse-gl66/`
 
