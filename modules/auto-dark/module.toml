@@ -1,0 +1,27 @@
+description = "Light and dark mode switch by themselves at sunset and sunrise (macOS \"Auto\"): color-scheme and the matching Yaru gtk-theme, a user timer, no extension, no root"
+enabled = true       # on by default; [modules.auto-dark] schedule = "off" stops it, enabled = false only stops managing it
+order = 87           # after thumbnailers (86): user level, no root
+manual = "run `ubuntu-tweak apply --commit` again from a desktop login session: the user systemd manager (systemctl --user) did not answer here, so the timer could not be enabled"
+
+# GNOME 50 has no schedule for the dark style (only Night Light has one), so the module is a user timer that runs
+# `auto-dark tick` every five minutes; spec: docs/specs/auto-dark.md. Options under [modules.auto-dark]:
+#   schedule = "auto" | "manual" | "off"        default "auto": sunrise/sunset, else the Night Light hours
+#   latitude = 44.8, longitude = 20.5            the place for "auto" (a city is its coordinates)
+#   dark_from = "20:00", light_from = "06:00"    the hours for "manual", and the fallback of "auto"
+[source]
+kind = "system"
+root = false
+install = "auto-dark install"
+check = "auto-dark check"
+preview = "auto-dark plan"
+outlook = "auto-dark outlook"       # `ubuntu-tweak status` shows the schedule and the next switch
+
+# gsettings, which the tick runs
+[deps]
+apt = ["libglib2.0-bin"]
+
+# The two keys flip twice a day by design: coverage must not flag them as untracked changes.
+[[coverage]]
+match = ["dconf:/org/gnome/desktop/interface/color-scheme", "dconf:/org/gnome/desktop/interface/gtk-theme"]
+class = "tracked"
+reason = "switched at sunset and sunrise by modules/auto-dark"

@@ -1,0 +1,74 @@
+#!/usr/bin/python3 -B
+"""autoupdate module: the umbrella follows its releases by itself (a user timer), and undoes a release that fails.
+
+    autoupdate check            exit 0 satisfied, 3 unsatisfied (read-only)
+    autoupdate status           the same facts, one line each
+    autoupdate plan             what install would change
+    autoupdate install          as the desktop user: the user timer (or its removal when the channel is off)
+    autoupdate run [--channel release|main|off] [--mode auto-apply|notify] [--interval 1d] [--dry-run]
+                                what the timer runs: look for a newer release, then notify or update and apply.
+                                Run by hand it applies a release the timer only announced (the defaults are the
+                                module's own: channel release, mode auto-apply) and looks at once; the timer's own
+                                --interval makes a login-triggered run that comes too soon do nothing.
+
+Options come from `[modules.autoupdate]` in profile.toml (UBUNTU_TWEAK_MODULE_CONFIG). Spec: docs/specs/autoupdate.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from autoupdate_lib import CHANNELS, MODES, AutoUpdate, parse_interval  # noqa: E402
+
+from ubuntu_tweaks.checkout import stable_checkout  # noqa: E402
+from ubuntu_tweaks.errors import UbuntuTweakError  # noqa: E402
+from ubuntu_tweaks.module_script import ModuleError, invoking_account, main, module_config  # noqa: E402
+from ubuntu_tweaks.process import Process  # noqa: E402
+
+
+def build() -> AutoUpdate:
+    if os.geteuid() == 0:
+        raise ModuleError("autoupdate acts for the desktop user: run it as that user, not as root")
+    checkout = stable_checkout(Path(__file__).resolve().parents[2], os.environ).root
+    return AutoUpdate(
+        invoking_account(os.environ).home, Process(), module_config(os.environ), checkout=checkout, env=os.environ
+    )
+
+
+def interval(text: str) -> str:
+    try:
+        return parse_interval(text)
+    except ModuleError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def run(module: AutoUpdate, argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="autoupdate run", add_help=False)
+    parser.add_argument("--channel", choices=CHANNELS, default="release")
+    parser.add_argument("--mode", choices=MODES, default="auto-apply")
+    parser.add_argument("--interval", type=interval, default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    options = parser.parse_args(argv)
+    try:
+        return module.run(options.channel, options.mode, dry_run=options.dry_run, interval=options.interval)
+    except (UbuntuTweakError, ModuleError, OSError) as error:
+        sys.stderr.write(f"autoupdate: {error}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    try:
+        module = build()
+    except ModuleError as error:
+        sys.stderr.write(f"autoupdate: {error}\n")
+        sys.exit(1)
+    if sys.argv[1:2] == ["run"]:
+        sys.exit(run(module, sys.argv[2:]))
+    sys.exit(main(module, sys.argv[1:], out=sys.stdout, err=sys.stderr))

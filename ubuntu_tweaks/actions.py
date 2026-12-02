@@ -49,11 +49,13 @@ Public API:
 - ``Plan.render(*, no_sudo=False) -> str``: the preview text; root actions carry ``[sudo]`` and,
   with ``no_sudo``, say they are skipped. In a terminal (``ui.rich()``) it is the explained
   preview: badge, ``[sudo]``, what, and a dim ``why`` (``Action.why()``) with the module.
-- ``Plan.execute(*, no_sudo=False, on_start=None) -> ExecutionResult``: runs the actions in
+- ``Plan.execute(*, no_sudo=False, on_start=None, on_skip=None) -> ExecutionResult``: runs the actions in
   order, skips root actions when ``no_sudo``, skips (without counting) an action that became
   satisfied since ``build`` (an earlier action or another process did its work), verifies
   ``check()`` after each ``run()`` and raises ``ActionFailed`` (exit 1) when it still fails.
-  ``on_start`` is called with each action before it runs, ``on_done`` after it ran and verified. While an action
+  ``on_start`` is called with each action before it runs, ``on_done`` after it ran and verified, ``on_skip`` with
+  an action that is not started after all (satisfied by now, its check raised, or blocked): a progress counter
+  uses it to shrink its total. While an action
   runs it is reported to ``observer`` as ``running`` (its stall, if any, again as ``running`` with the detail
   ``stalled: ...``) and every command it streams is watched under its ``step_name()`` (``process.watching``).
 - ``ExecutionResult(changed, skipped, manual)``, ``ExecutionResult.render_skipped() -> str`` (the
@@ -197,6 +199,23 @@ class Action(ABC):
     def describe(self) -> str:
         """One line saying what ``run()`` will do, e.g. ``set /org/x/key = 5``."""
 
+    def reason(self) -> str:
+        """Why the profile declares this (the comment next to the entry in packages.toml / system.toml), or ``""``.
+        Shown after the description in every preview; a settings key carries its own reason inside ``describe()``."""
+        return ""
+
+    def line(self) -> str:
+        """``describe()`` followed by the one-line ``reason()``, the text of a plain preview line."""
+        text = self.describe()  # first: a reason may be worked out from the state ``describe()`` observed
+        reason = self.reason()
+        return f"{text}  # {ui.clip(reason, ui.REASON_LIMIT)}" if reason else text
+
+    def display(self, *, full: bool = True) -> str:
+        """The text an interactive terminal shows for this action. ``full=False`` is the short form of
+        ``status``, which lists everything missing at once. Default: ``line()``; an action whose ``describe()``
+        carries machine detail (the argv of an installer with its options) overrides it."""
+        return self.line()
+
     def why(self) -> str:
         """One sentence on why this kind of action exists (shown in interactive output); the default is the
         per-kind wording of ``ui.kind_why``. Override for an action whose reason depends on its state."""
@@ -243,10 +262,10 @@ class ExecutionResult:
             lines = [ui.section(ui.t("skipped.title"), len(self.skipped), "manual")]
             lines += ui.wrap(ui.t("skipped.fix"), indent=2)
             for action in self.skipped:
-                lines += ui.wrap(action.describe(), first=f"  {ui.symbol('manual')} ", names=())
+                lines += ui.wrap(action.display(), first=f"  {ui.symbol('manual')} ", names=())
             return "\n".join(lines)
         lines = [f"Skipped {len(self.skipped)} root action(s) because of --no-sudo:"]
-        lines += [f"  [{action.kind}] {action.describe()}" for action in self.skipped]
+        lines += [f"  [{action.kind}] {action.line()}" for action in self.skipped]
         return "\n".join(lines)
 
     def render_manual(self) -> str:
@@ -329,7 +348,7 @@ class Plan:
             marker = ""
             if action.needs_root:
                 marker = "[sudo, skipped: --no-sudo] " if no_sudo else "[sudo] "
-            lines.append(f"{number:>3}. {marker}[{action.kind}] {action.describe()}")
+            lines.append(f"{number:>3}. {marker}[{action.kind}] {action.line()}")
         return "\n".join(lines)
 
     def _render_rich(self, no_sudo: bool) -> str:
@@ -348,12 +367,12 @@ class Plan:
             if action.needs_root:
                 tag = "[sudo" + (", " + ui.t("apply.skipped_root") if skipped else "") + "] "
             lead = f"{ui.style(f'{number:>3}.', 'dim')} {ui.symbol('manual' if skipped else 'need')} "
-            lines += ui.wrap(action.describe(), first=lead, names=(), accent=tag)
+            lines += ui.wrap(action.display(), first=lead, names=(), accent=tag)
             reason = " ".join(
                 part
                 for part in (
                     f"{ui.t('why')} {action.why()}" if action.why() else "",
-                    f"(module {action.scope})" if action.scope else "",
+                    ui.t("scope.module", name=action.scope) if action.scope else "",
                 )
                 if part
             )
@@ -367,6 +386,7 @@ class Plan:
         no_sudo: bool = False,
         on_start: Callable[[Action], None] | None = None,
         on_done: Callable[[Action], None] | None = None,
+        on_skip: Callable[[Action], None] | None = None,
         policy: RetryPolicy | None = None,
         requires: Mapping[str, Collection[str]] | None = None,
         observer: Observer | None = None,
@@ -379,6 +399,7 @@ class Plan:
             requires=requires or {},
             on_start=on_start,
             on_done=on_done,
+            on_skip=on_skip,
             observer=observer,
             on_retry=on_retry,
         )
@@ -404,6 +425,7 @@ class _Execution:
         requires: Mapping[str, Collection[str]],
         on_start: Callable[[Action], None] | None,
         on_done: Callable[[Action], None] | None,
+        on_skip: Callable[[Action], None] | None,
         observer: Observer | None,
         on_retry: Callable[[Action, int, float, str], None] | None,
     ) -> None:
@@ -412,6 +434,7 @@ class _Execution:
         self.requires = requires
         self.on_start = on_start
         self.on_done = on_done
+        self.on_skip = on_skip
         self.observer = observer
         self.on_retry = on_retry
         self.changed = 0
@@ -519,15 +542,25 @@ class _Execution:
             tried.append(f"{alternative.describe()} ({error or 'check still fails'})")
         return False
 
+    def _skipped(self, action: Action) -> None:
+        """``action`` will not be started (already satisfied by an earlier one, failed its check, or blocked), so a
+        progress counter that counted it in its total can drop it. A root action under ``no_sudo`` was never counted
+        (``reconcile``'s ``runnable``), so dropping it would lower the total below the steps that run."""
+        if self.on_skip is not None and not (action.needs_root and self.no_sudo):
+            self.on_skip(action)
+
     def step(self, action: Action) -> None:
         try:
             if action.check():
+                self._skipped(action)
                 return
         except Exception as error:
+            self._skipped(action)
             self._fail(action, error, 1, ())
             return
         blocker = self._blocker(action)
         if blocker is not None:
+            self._skipped(action)
             self.blocked.append(Blocked(action, blocker))
             if action.scope is not None:
                 self.unhealthy.setdefault(action.scope, blocker)

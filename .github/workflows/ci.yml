@@ -1,16 +1,21 @@
 name: CI
 
+# Any branch push and any PR base run CI (stacked branches included). A PR from a branch of this repository
+# is already covered by the push of that branch, so the pull_request run is skipped for it (job `if` below):
+# one run per update. The skipped pull_request variant is named differently from the push job: GitHub reports a skipped
+# job as success, and a skipped job also called `check` could satisfy a required `check` while the push run is red.
+# PRs from forks have no push in this repository and run through pull_request.
 on:
   push:
-    branches: [main]
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
   check:
+    name: ${{ github.event_name == 'push' && 'check' || 'check (fork PR)' }}
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

@@ -48,6 +48,7 @@ from ubuntu_tweaks.show.values import Rendered, humanize
 PANEL_OTHER = "other"
 _HARD_CLASSES = frozenset({"secret", "identity", "hardware"})
 _GROUP_FROM = 4  # instances of one relocatable key before they fold into a single row
+_STATUS_PRECEDENCE: tuple[Status, ...] = ("changed", "override", "default")  # what a folded row reports
 
 
 @dataclass(frozen=True)
@@ -145,13 +146,36 @@ def _row(
     key_text = texts.lookup(schema, source.key, source.full)
     explanation, translated = _explain(key_text, meta, resolved is not None)
     path = source.full
-    if _hidden(rules, source.full, [source.user, source.override, format_value(effective) if effective else None]):
+    # the schema default is printed in the default column too, so it is scanned like the values
+    shown = [source.user, source.override, *(format_value(variant) for variant in (effective, default) if variant)]
+    if _hidden(rules, source.full, shown):
         # the path of a hidden key can carry an identity too (a device id, a connection uuid): keep the key name only
-        return Row(f"…/{source.key}", schema, source.key, status, explanation, translated, (HIDDEN,), (HIDDEN,), True)
+        return Row(
+            path=f"…/{source.key}",
+            schema=schema,
+            key=source.key,
+            status=status,
+            explanation=explanation,
+            translated=translated,
+            value=(HIDDEN,),
+            default=(HIDDEN,),
+            hidden=True,
+            masked=(True,),
+            default_masked=True,
+        )
     value = _render(effective, key_text)
     shown_default = _render(default, key_text) if default is not None else Rendered(("нет схемы — не с чем сравнить",))
     return Row(
-        path, schema, source.key, status, explanation, translated, value.lines, shown_default.lines, False, value.swatch
+        path=path,
+        schema=schema,
+        key=source.key,
+        status=status,
+        explanation=explanation,
+        translated=translated,
+        value=value.lines,
+        default=shown_default.lines,
+        hidden=False,
+        swatch=value.swatch,
     )
 
 
@@ -175,19 +199,22 @@ def _fold(rows: list[Row], index: SchemaIndex) -> list[Row]:
                 f"{m.path.rstrip('/').rsplit('/', 2)[-2]}: {' / '.join(m.value)}" if not m.hidden else HIDDEN
                 for m in members
             )
-            status: Status = "changed" if any(m.status == "changed" for m in members) else members[0].status
+            visible_default = next((m.default for m in members if not m.hidden), None)
+            status: Status = next(s for s in _STATUS_PRECEDENCE if any(m.status == s for m in members))
             result.append(
                 Row(
-                    f"{row.schema} × {len(members)}",
-                    row.schema,
-                    row.key,
-                    status,
-                    row.explanation,
-                    row.translated,
-                    lines,
-                    next((m.default for m in members if not m.hidden), (HIDDEN,)),
-                    all(m.hidden for m in members),
-                )  # fmt: skip
+                    path=f"{row.schema} × {len(members)}",
+                    schema=row.schema,
+                    key=row.key,
+                    status=status,
+                    explanation=row.explanation,
+                    translated=row.translated,
+                    value=lines,
+                    default=(HIDDEN,) if visible_default is None else visible_default,
+                    hidden=any(m.hidden for m in members),  # one hidden instance is enough to count the row as hidden
+                    masked=tuple(m.hidden for m in members),
+                    default_masked=visible_default is None,
+                )
             )
     return result
 

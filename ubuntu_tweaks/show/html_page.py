@@ -13,7 +13,7 @@ from __future__ import annotations
 from html import escape
 
 from ubuntu_tweaks.show.model import STATUS_LABELS, Entry, ExtraSection, PanelSection, Report, Row
-from ubuntu_tweaks.show.render import summary_line
+from ubuntu_tweaks.show.render import printable, summary_line
 
 _CSS = """
 :root{color-scheme:light dark;--bg:#fafafa;--fg:#1d1d1f;--mute:#6b6b70;--card:#fff;--line:#dcdce0;--accent:#2a6df4;
@@ -45,12 +45,15 @@ footer{color:var(--mute);font-size:.85rem;margin-top:2rem}
 """
 
 
-def _lines(lines: tuple[str, ...], swatch: str | None = None, hidden: bool = False) -> str:
+def _lines(lines: tuple[str, ...], swatch: str | None = None, masked: tuple[bool, ...] = ()) -> str:
     mark = f'<span class="sw" style="background:{swatch}"></span>' if swatch and len(lines) == 1 else ""
-    cls = ' class="hidden"' if hidden else ""
-    if len(lines) == 1:
-        return f'<ul class="one"><li{cls}>{mark}{escape(lines[0])}</li></ul>'
-    return "<ul>" + "".join(f"<li{cls}>{mark}{escape(line)}</li>" for line in lines) + "</ul>"
+
+    def item(number: int, line: str) -> str:
+        cls = ' class="hidden"' if number < len(masked) and masked[number] else ""
+        return f"<li{cls}>{mark}{escape(line)}</li>"
+
+    body = "".join(item(number, line) for number, line in enumerate(lines))
+    return f'<ul class="one">{body}</ul>' if len(lines) == 1 else f"<ul>{body}</ul>"
 
 
 def _row(row: Row) -> str:
@@ -59,8 +62,8 @@ def _row(row: Row) -> str:
         "<tr>"
         f'<td class="k"><code>{escape(row.title)}</code><small>{escape(row.path)}</small></td>'
         f"<td>{escape(row.explanation)}{translated}</td>"
-        f"<td>{_lines(row.value, row.swatch, row.hidden)}</td>"
-        f"<td>{_lines(row.default, None, row.hidden)}</td>"
+        f"<td>{_lines(row.value, row.swatch, row.masked)}</td>"
+        f"<td>{_lines(row.default, None, (row.default_masked,))}</td>"
         f'<td><span class="badge {row.status}">{escape(STATUS_LABELS[row.status])}</span></td>'
         "</tr>"
     )
@@ -88,6 +91,7 @@ def _extra(section: ExtraSection) -> str:
 
 
 def render_html(report: Report) -> str:
+    report = printable(report)
     mode = "все параметры" if report.mode == "all" else "только изменённое"
     toc = "".join(
         f'<li><a href="#panel-{escape(p.id)}">{escape(p.title)}</a> ({len(p.rows)})</li>' for p in report.panels

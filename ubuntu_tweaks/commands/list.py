@@ -26,8 +26,10 @@ def _source_label(manifest: Manifest) -> str:
     if source.kind is SourceKind.SYSTEM:
         where = f"{manifest.name}/{source.install[0]}"
         run_as = "root" if source.root else "user"
-        return f"profile module {where} ({run_as})" if manifest.origin == "profile" else f"modules/{where} ({run_as})"
-    return source.path or "(settings only)"
+        if manifest.origin == "profile":
+            return ui.local("list.profile_module", where=where, run_as=run_as)
+        return f"modules/{where} ({run_as})"
+    return source.path or ui.local("list.settings_only")
 
 
 def _render_rich(rows: list[tuple[str, str, str, str]]) -> str:
@@ -36,20 +38,18 @@ def _render_rich(rows: list[tuple[str, str, str, str]]) -> str:
         (
             ui.style(name, "bold"),
             ui.style(kind, "dim"),
-            (ui.badge("ok", word=False) + " on") if on == "yes" else ui.style("- off", "dim"),
+            (ui.badge("ok", word=False) + " " + ui.t("list.on")) if on == "yes" else ui.style(ui.t("list.off"), "dim"),
             ui.style(source, "dim"),
         )
         for name, kind, on, source in rows
     ]
-    lines = [ui.heading(f"ubuntu-tweak modules ({len(rows)})")]
-    lines += ui.wrap(
-        "A module is one tweak (an extension, a settings preset or a system installer). "
-        "Enabled comes from the module default, overridden by profile.toml, then machine.toml.",
-        indent=2,
-    )
+    lines = [ui.heading(ui.t("list.title", n=len(rows)))]
+    lines += ui.wrap(ui.t("list.intro"), indent=2)
+    lines += ui.wrap(ui.t("list.kinds"), indent=2)
     lines.append("")
-    lines += ui.table(("MODULE", "KIND", "ENABLED", "SOURCE"), shown)
-    lines += ["", f"  {ui.style(f'{enabled} enabled, {len(rows) - enabled} disabled', 'dim')}"]
+    headers = tuple(ui.t(f"list.col.{name}") for name in ("module", "kind", "enabled", "source"))
+    lines += ui.table(headers, shown)
+    lines += ["", f"  {ui.style(ui.t('list.counts', on=enabled, off=len(rows) - enabled), 'dim')}"]
     return "\n".join(lines)
 
 
@@ -68,7 +68,7 @@ def render(ctx: Context) -> str:
         if ctx.selects(manifest.name)
     ]
     if not rows:
-        return "No modules."
+        return ui.local("list.none")
     if ui.rich():
         return _render_rich(rows)
     table = [("MODULE", "KIND", "ENABLED", "SOURCE"), *rows]

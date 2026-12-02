@@ -229,7 +229,7 @@ class SecretScanTests(unittest.TestCase):
             self.assertEqual(scan_value(value), (), value)
 
     def test_a_long_mixed_case_path_is_not_a_base64_token(self) -> None:
-        self.assertEqual(scan_value("'file:///home/Alex/Pictures/Wallpapers/2024/Mountains.jpg'"), ())
+        self.assertEqual(scan_value("'file:///home/Alice/Pictures/Wallpapers/2024/Mountains.jpg'"), ())
         self.assertEqual(scan_text("Exec=/opt/MyApp2/bin/Launcher/run/x/y/z-app-startup\n"), ())
 
     def test_lan_ip_is_an_identity_flag_and_public_ip_is_clean(self) -> None:
@@ -609,6 +609,36 @@ class SystemScanTests(TempDirCase):
         plan, _rules = make_plan(self)
         assert plan.packages is not None
         self.assertEqual({i.name: i.mark for i in plan.packages if i.manager == "apt"}["tmux"], "=")
+
+    def test_reasons_of_entries_already_in_the_profile_reach_the_plan_and_the_report(self) -> None:
+        long_reason = "because " + "x" * 120
+        write(
+            self.tmp / "profile/packages.toml",
+            f'apt = [\n  "tmux",  # keeps sessions alive\n  "ripgrep",  # {long_reason}\n]\n',
+        )
+        write(self.tmp / "profile/system.toml", '# the team locale\nlocale = "en_US.UTF-8"\n')
+        plan, _rules = make_plan(self)
+        assert plan.packages is not None and plan.system is not None
+        self.assertEqual(
+            {i.name: i.reason for i in plan.packages if i.manager == "apt"},
+            {"libssl-dev": "", "ripgrep": long_reason, "tmux": "keeps sessions alive"},
+        )
+        self.assertEqual({i.key: i.reason for i in plan.system}["locale"], "the team locale")
+        self.assertEqual({i.key: i.reason for i in plan.system}["keyboard.model"], "")
+        for markdown in (False, True):
+            render = render_markdown if markdown else render_text
+            report = render(build_document(plan, machine="testbox", commit=False, verbose=True))
+            self.assertIn("tmux (keeps sessions alive)", report)
+            self.assertIn("ripgrep (" + long_reason[:79] + "…)", report)  # ui.clip(reason, 80)
+            self.assertIn("why: the team locale", report)
+        quiet = render_text(build_document(plan, machine="testbox", commit=False, verbose=False))
+        self.assertNotIn("keeps sessions alive", quiet)  # '=' entries stay out of the non-verbose report
+
+    def test_entries_without_a_reason_render_as_before(self) -> None:
+        write(self.tmp / "profile/packages.toml", 'apt = ["tmux"]\n')
+        plan, _rules = make_plan(self)
+        report = render_text(build_document(plan, machine="testbox", commit=False, verbose=True))
+        self.assertIn("= apt: tmux\n", report)
 
 
 class FilesScanTests(TempDirCase):

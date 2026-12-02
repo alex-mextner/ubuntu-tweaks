@@ -1,6 +1,8 @@
 """The submodule, schemas, extension_links and toggle planners (they need PyGObject)."""
 
+import json
 import os
+import shutil
 import subprocess
 import time
 import unittest
@@ -12,13 +14,16 @@ from tests.util import write
 
 try:
     from tests.actions_scenario import Scenario
+    from ubuntu_tweaks import ui
     from ubuntu_tweaks.actions import ManualStepRequired, Plan
     from ubuntu_tweaks.context import Context
     from ubuntu_tweaks.errors import ConfigError
     from ubuntu_tweaks.extension import extension_modules
     from ubuntu_tweaks.profile import Profile
     from ubuntu_tweaks.planners import extension_links, schemas, submodule, toggle
+    from ubuntu_tweaks.planners import migrations as migrations_planner
     from ubuntu_tweaks.planners import build_actions as discovered_build_actions
+    from ubuntu_tweaks.process import FakeProcess
     from ubuntu_tweaks.settings import FakeBackend
 except ImportError as error:  # pragma: no cover - PyGObject is a distro package
     raise unittest.SkipTest(f"PyGObject unavailable: {error}") from error
@@ -227,6 +232,8 @@ class SubmoduleTests(Scenario):
         self.git(inside, "commit", "-m", "dev work")
         head = self.git(inside, "rev-parse", "HEAD").strip()
         self.assertEqual(len(Plan.build(submodule.build(self.context(), self.backend()))), 0)
+        ui.configure(color="always", lang="ru")  # `status --json` carries extras as data: English whatever the terminal
+        self.addCleanup(ui.configure)
         (line,) = submodule.extras(self.context(), self.backend())
         self.assertIn(head[:12], line)
         self.assertIn("never resets", line)
@@ -300,6 +307,39 @@ class ToggleTests(Scenario):
         with self.assertRaisesRegex(ManualStepRequired, "its sources are missing"):
             action.run()
 
+    def test_the_dock_is_kept_and_one_manual_step_reported_while_the_replacement_sources_are_missing(self) -> None:
+        (self.repo / "gnome-extensions/hyperdock").mkdir()
+        self.add_module(
+            "hyperdock",
+            kind="submodule",
+            path="gnome-extensions/hyperdock",
+            extension='[extension]\nconflicts = ["ubuntu-dock@ubuntu.com"]\n',
+        )
+        backend = self.backend()
+        backend.set_user("org.gnome.shell", None, "enabled-extensions", "['ubuntu-dock@ubuntu.com']")
+        with mock.patch.dict(os.environ, {toggle.ASSUME_LOADED_ENV: "1"}):
+            result = Plan.build(toggle.build(self.context(), backend), only={"hyperdock"}).execute()
+        self.assertEqual([action.scope for action, _ in result.manual], ["hyperdock"])
+        self.assertEqual((result.failed, result.blocked), ((), ()), "a manual step is not a failure: exit 0, not 7")
+        self.assertIn("ubuntu-dock@ubuntu.com", self.user(backend, "enabled-extensions"))
+        self.assertNotIn("ubuntu-dock@ubuntu.com", self.user(backend, "disabled-extensions"))
+
+    def test_with_the_hyperdock_source_present_hyperdock_is_enabled_and_the_ubuntu_dock_disabled(self) -> None:
+        self.add_extension("gnome-extensions/hyperdock", "hyperdock@example")
+        self.add_module(
+            "hyperdock",
+            path="gnome-extensions/hyperdock",
+            extension='[extension]\nconflicts = ["ubuntu-dock@ubuntu.com"]\n',
+        )
+        backend = self.backend()
+        backend.set_user("org.gnome.shell", None, "enabled-extensions", "['ubuntu-dock@ubuntu.com']")
+        with mock.patch.dict(os.environ, {toggle.ASSUME_LOADED_ENV: "1"}):
+            result = Plan.build(toggle.build(self.context(), backend), only={"hyperdock"}).execute()
+        self.assertEqual((result.manual, result.failed), ((), ()))
+        self.assertIn("hyperdock@example", self.user(backend, "enabled-extensions"))
+        self.assertNotIn("ubuntu-dock@ubuntu.com", self.user(backend, "enabled-extensions"))
+        self.assertIn("ubuntu-dock@ubuntu.com", self.user(backend, "disabled-extensions"))
+
     def test_extras_list_enabled_extensions_no_module_declares(self) -> None:
         backend = self.backend()
         backend.set_user("org.gnome.shell", None, "enabled-extensions", "['hyper@x', 'gsconnect@x', 'lamp@x']")
@@ -352,6 +392,53 @@ class SystemExtensionToggleTests(Scenario):
         self.add_module("dock", path="gnome-extensions/dock", extension='[extension]\nenable = ["other@x"]\n')
         with self.assertRaisesRegex(Exception, "'enable' is for builtin modules"):
             self.context().manifests()
+
+
+class BundledExtensionMigrationTests(Scenario):
+    """The shipped english-in-overview module: a machine that still has its legacy uuid enabled and linked."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        shipped = Path(__file__).resolve().parent.parent
+        shutil.copytree(shipped / "modules/english-in-overview", self.repo / "modules/english-in-overview")
+        (manifest,) = self.context().manifests()
+        self.old_uuid = manifest.migrations[0].from_uuid
+        assert manifest.source.path is not None
+        shutil.copytree(shipped / manifest.source.path, self.repo / manifest.source.path)
+        self.new_uuid = json.loads((self.repo / manifest.source.path / "metadata.json").read_text())["uuid"]
+        self.backend_ = self.backend()
+        self.backend_.set_user("org.gnome.shell", None, "enabled-extensions", f"['{self.old_uuid}', 'keep@x']")
+        self.extensions_dir.mkdir(parents=True)
+        self.old_link = self.extensions_dir / self.old_uuid
+        self.old_link.symlink_to(self.repo / "gnome-extensions" / self.old_uuid)  # the pre-rename location, gone now
+
+    def actions(self) -> list:
+        ctx = self.context()
+        return [
+            *migrations_planner.build(ctx, self.backend_, process=FakeProcess(), extension_root=self.extensions_dir),
+            *extension_links.build(ctx, self.backend_),
+            *toggle.build(ctx, self.backend_),
+        ]
+
+    def test_the_neutral_uuid_names_nobody_and_the_old_one_is_the_migration_source(self) -> None:
+        self.assertNotEqual(self.old_uuid, self.new_uuid)
+        self.assertEqual(self.new_uuid, "english-in-overview@ubuntu-tweaks")
+
+    def test_apply_moves_the_machine_to_the_new_uuid_and_a_second_apply_is_a_no_op(self) -> None:
+        result = Plan.build(self.actions()).execute()
+        self.assertEqual((result.manual, result.failed), ((), ()))
+        self.assertFalse(self.old_link.is_symlink())
+        self.assertEqual(
+            os.path.realpath(self.extensions_dir / self.new_uuid),
+            str((self.repo / "gnome-extensions" / self.new_uuid).resolve()),
+        )
+        self.assertEqual(toggle.user_list(self.backend_, toggle.ENABLED), ["keep@x", self.new_uuid])
+        self.assertEqual(len(Plan.build(self.actions())), 0)
+
+    def test_an_already_migrated_machine_plans_no_migration(self) -> None:
+        self.old_link.unlink()
+        self.backend_.set_user("org.gnome.shell", None, "enabled-extensions", f"['{self.new_uuid}']")
+        self.assertEqual([a for a in Plan.build(self.actions()).actions if a.kind == "migrate"], [])
 
 
 class DiscoveryTests(Scenario):

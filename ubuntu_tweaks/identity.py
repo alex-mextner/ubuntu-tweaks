@@ -8,8 +8,10 @@ Assumptions: every command goes through an injected ``Process`` (tests pass a ``
 missing or logged-out ``gh`` is a ``manual`` hint (``gh auth login``), never a prompt and never an
 exception. The only thing written is ``<state>/ubuntu-tweaks/dotfiles.json`` (``$XDG_STATE_HOME``, else
 ``~/.local/state``): the discovery cache (``gh`` is asked once per ``CACHE_TTL_SECONDS``, not on every
-command; ``--refresh`` forces it; an unreachable GitHub is remembered for ``FAILURE_TTL_SECONDS`` so an
-offline machine does not wait on every command) and the checkout the dotfiles module recorded. A checkout
+command; ``--refresh`` forces it; an unreachable GitHub and a logged-out ``gh`` are remembered for
+``FAILURE_TTL_SECONDS`` (a login can fail while gh's files do not change, e.g. a locked keyring in a timer or ssh
+session); a missing ``gh`` is remembered until gh's presence changes, so a machine without gh does not spawn it on
+every command) and the checkout the dotfiles module recorded. A checkout
 whose ``origin`` is another repository than the requested one is never read as a profile.
 
 Order of discovery (first hit wins):
@@ -49,9 +51,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -80,7 +83,11 @@ FAILURE_TTL_SECONDS = 60
 CACHE_FILE = "dotfiles.json"
 LIST_LIMIT = 300
 GH_TIMEOUT_SECONDS = 15
-GH_LIST_TIMEOUT_SECONDS = GH_TIMEOUT_SECONDS  # a module check is killed at 60 s: discovery must fit inside it
+GH_LIST_TIMEOUT_SECONDS = GH_TIMEOUT_SECONDS
+# The dotfiles module's check is killed at 60 s (planners.system_modules.CHECK_TIMEOUT_SECONDS) and runs the
+# whole discovery inside it: login, listing and up to one view per name would add to 90 s with every call at its
+# own limit. The calls share this budget instead, which leaves the check room to finish and report.
+DISCOVERY_BUDGET_SECONDS = 45
 REPO_FIELDS = "name,nameWithOwner,isPrivate,isArchived,isFork,defaultBranchRef"
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+")
 _LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
@@ -188,6 +195,9 @@ class Discovery:
     notes: tuple[str, ...] = ()
     manual: str | None = None  # a step the user must do; the run goes on without a repository
     transient: bool = False  # manual is about connectivity, not about a login or an install
+    gh_missing: bool = (
+        False  # gh is not installed: the one failure remembered long, installing gh changes the cache key
+    )
 
     @property
     def repo(self) -> Candidate | None:
@@ -199,23 +209,21 @@ def _first_line(text: str) -> str:
     return lines[0] if lines else ""
 
 
-def _gh_login(process: Process) -> tuple[str | None, str | None, bool]:
-    """``(login, None, False)``, or ``(None, manual_message, transient)``; transient = GitHub could not be reached
-    (worth remembering for a minute so an offline machine does not wait on every command)."""
-    result = process.query(["gh", "api", "user", "-q", ".login"], timeout=GH_TIMEOUT_SECONDS)
+def _gh_login(process: Process, budget: _Budget) -> tuple[str, None] | tuple[None, Discovery]:
+    """``(login, None)``, or ``(None, the Discovery that says why there is none)``; transient = GitHub could not
+    be reached (worth remembering for a minute so an offline machine does not wait on every command)."""
+    result = process.query(["gh", "api", "user", "-q", ".login"], timeout=budget.allow(GH_TIMEOUT_SECONDS))
     if result.returncode == 127:
-        return None, f"gh is not installed (module git-gh installs it); then run `{GH_LOGIN_COMMAND}`", False
+        manual = f"gh is not installed (module git-gh installs it); then run `{GH_LOGIN_COMMAND}`"
+        return None, Discovery(manual=manual, gh_missing=True)
     login = result.stdout.strip()
     if result.returncode == 0 and _LOGIN.fullmatch(login):
-        return login, None, False
+        return login, None
     detail = _first_line(result.stderr)
     if result.returncode == 4 or GH_LOGIN_COMMAND in result.stderr or "not logged in" in result.stderr.lower():
-        return None, f"not logged in to GitHub: run `{GH_LOGIN_COMMAND}`", False
-    return (
-        None,
-        f"GitHub could not be asked ({detail or f'gh exited {result.returncode}'}); run again when online",
-        True,
-    )
+        return None, Discovery(manual=f"not logged in to GitHub: run `{GH_LOGIN_COMMAND}`")
+    manual = f"GitHub could not be asked ({detail or f'gh exited {result.returncode}'}); run again when online"
+    return None, Discovery(manual=manual, transient=True)
 
 
 def _candidate(entry: object, login: str) -> Candidate | None:
@@ -234,13 +242,30 @@ def _candidate(entry: object, login: str) -> Candidate | None:
     )
 
 
-def discover_via_gh(process: Process) -> Discovery:
-    login, manual, transient = _gh_login(process)
-    if login is None:
-        return Discovery(manual=manual, transient=transient)
+class _Budget:
+    """The time left for the ``gh`` calls of one discovery (``DISCOVERY_BUDGET_SECONDS`` in all)."""
+
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self._clock = clock
+        self._deadline = clock() + DISCOVERY_BUDGET_SECONDS
+
+    def left(self) -> float:
+        return self._deadline - self._clock()
+
+    def allow(self, limit: float) -> float:
+        """``limit``, or what is left of the budget when that is less (never zero: a spent budget gets one second,
+        enough for ``gh`` to fail fast, not to start a long call)."""
+        return max(1.0, min(limit, self.left()))
+
+
+def discover_via_gh(process: Process, clock: Callable[[], float] = time.monotonic) -> Discovery:
+    budget = _Budget(clock)
+    login, failure = _gh_login(process, budget)
+    if failure is not None:
+        return failure
     listed = process.query(
         ["gh", "repo", "list", login, "--json", REPO_FIELDS, "--limit", str(LIST_LIMIT)],
-        timeout=GH_LIST_TIMEOUT_SECONDS,
+        timeout=budget.allow(GH_LIST_TIMEOUT_SECONDS),
     )
     if listed.returncode != 0:
         detail = _first_line(listed.stderr) or f"gh exited {listed.returncode}"
@@ -263,11 +288,15 @@ def discover_via_gh(process: Process) -> Discovery:
             by_name.setdefault(found.slug.rsplit("/", 1)[-1].lower(), found)
     truncated = len(entries) >= LIST_LIMIT  # a long list may hide a match: ask for each missing name
     matches: list[Candidate] = []
+    outranked = False  # a name that comes first stayed unasked, so a later match is not known to be the one
     for name in DOTFILES_NAMES:
         found = by_name.get(name.lower())
-        if found is None and truncated:
+        if found is None and truncated and budget.left() <= 0:
+            outranked = outranked or not matches  # unasked: say so rather than call it "no repository"
+        elif found is None and truncated:
             viewed = process.query(
-                ["gh", "repo", "view", f"{login}/{name}", "--json", REPO_FIELDS], timeout=GH_TIMEOUT_SECONDS
+                ["gh", "repo", "view", f"{login}/{name}", "--json", REPO_FIELDS],
+                timeout=budget.allow(GH_TIMEOUT_SECONDS),
             )
             if viewed.returncode == 0:
                 try:
@@ -276,6 +305,12 @@ def discover_via_gh(process: Process) -> Discovery:
                     found = None
         if found is not None:
             matches.append(found)
+    if outranked:
+        return Discovery(
+            login=login,
+            manual=f"GitHub answered too slowly to look through the repositories of {login}; run again",
+            transient=True,
+        )
     notes: tuple[str, ...] = ()
     if len(matches) > 1:
         names = ", ".join(match.slug for match in matches)
@@ -328,11 +363,13 @@ def _gh_account(home: Path, env: Mapping[str, str]) -> str:
     )
     token = env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or env.get("GH_ENTERPRISE_TOKEN") or ""
     token_part = f":{hashlib.sha256(token.encode()).hexdigest()[:16]}" if token else ""
+    # installing gh changes the answer of a remembered "gh is not installed" without touching hosts.yml
+    installed = "gh" if shutil.which("gh", path=env.get("PATH")) else "no-gh"
     try:
         info = (Path(config) / "hosts.yml").stat()
     except OSError:
-        return f"no-hosts-file{token_part}"
-    return f"{info.st_mtime_ns}:{info.st_size}{token_part}"
+        return f"no-hosts-file:{installed}{token_part}"
+    return f"{info.st_mtime_ns}:{info.st_size}:{installed}{token_part}"
 
 
 def _cached(state: Mapping[str, object], now: float, account: str) -> Discovery | None:
@@ -344,8 +381,13 @@ def _cached(state: Mapping[str, object], now: float, account: str) -> Discovery 
     if not isinstance(checked, int | float) or now < checked:
         return None
     failure = stored.get("failure")
-    if isinstance(failure, str):  # GitHub could not be reached a moment ago: do not wait for it again yet
-        return Discovery(manual=failure, transient=True) if now - checked < FAILURE_TTL_SECONDS else None
+    if isinstance(failure, str):
+        # only a missing gh lasts: its presence is in the fingerprint above. A login can fail without any file of
+        # gh changing (a locked keyring in a timer or ssh session), so that verdict, like an unreachable GitHub, is
+        # asked again after a minute; an entry written before this field existed is short-lived too.
+        lasting = stored.get("gh_missing") is True
+        verdict = Discovery(manual=failure, transient=stored.get("transient") is not False, gh_missing=lasting)
+        return verdict if now - checked < _failure_ttl(lasting) else None
     slugs = stored.get("candidates")
     if not isinstance(slugs, list) or now - checked >= CACHE_TTL_SECONDS:
         return None
@@ -362,13 +404,23 @@ def _cached(state: Mapping[str, object], now: float, account: str) -> Discovery 
     )
 
 
-def _store(state: dict[str, object], discovery: Discovery, now: float, account: str) -> bool:
-    """Put a discovery into ``state``; False when it is not worth remembering (a login or install is missing)."""
+def _failure_ttl(gh_missing: bool) -> int:
+    return CACHE_TTL_SECONDS if gh_missing else FAILURE_TTL_SECONDS
+
+
+def _store(state: dict[str, object], discovery: Discovery, now: float, account: str) -> None:
+    """Put a discovery into ``state``. A failure is remembered too: with gh missing, logged out or offline every
+    command would otherwise spawn ``gh`` again for the same answer; ``account`` (gh's files and presence)
+    invalidates it."""
     if discovery.manual is not None:
-        if not discovery.transient:
-            return False
-        state["discovery"] = {"checked_at": now, "failure": discovery.manual, "account": account}
-        return True
+        state["discovery"] = {
+            "checked_at": now,
+            "failure": discovery.manual,
+            "transient": discovery.transient,
+            "gh_missing": discovery.gh_missing,
+            "account": account,
+        }
+        return
     state["discovery"] = {
         "checked_at": now,
         "account": account,
@@ -376,7 +428,6 @@ def _store(state: dict[str, object], discovery: Discovery, now: float, account: 
         "candidates": [{"slug": c.slug, "private": c.private} for c in discovery.candidates],
         "notes": list(discovery.notes),
     }
-    return True
 
 
 def remember(
@@ -501,7 +552,8 @@ def locate(
     from_cache = discovery is not None
     if discovery is None:
         discovery = discover_via_gh(runner)
-        if _store(state, discovery, clock, account) and persist:
+        _store(state, discovery, clock, account)
+        if persist:
             _write_state(state_path, state)
     found = Source.CACHE if from_cache else Source.GH
     chosen = discovery.repo

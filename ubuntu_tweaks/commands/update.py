@@ -61,30 +61,30 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
 
         if _is_git_checkout(ctx):
             if ui.rich():
-                print(ui.heading("ubuntu-tweak update") + " " + ui.style("(preview)", "dim"))
-                print(f"  {ui.style('would run in', 'dim')} {ctx.repo_root}:")
+                print(ui.heading("ubuntu-tweak update") + " " + ui.style(ui.t("update.preview"), "dim"))
+                print(f"  {ui.style(ui.t('update.would_run'), 'dim')} {ctx.repo_root}:")
                 print(f"    {ui.command(' '.join(PULL))}")
                 print(f"    {ui.command(' '.join(SUBMODULES))}")
-                _note("Plan for the current checkout (computed before the pull; the pull may change it):")
+                _note(ui.t("update.plan_current"))
             else:
                 print(f"Would run in {ctx.repo_root}:\n  {' '.join(PULL)}\n  {' '.join(SUBMODULES)}")
                 print("Plan for the current checkout (computed before the pull):")
         else:
-            _note(f"{ctx.repo_root} is not a git checkout: nothing to pull, no submodules to update. Plan:")
+            _note(ui.local("update.not_git_plan", root=ctx.repo_root))
         return reconcile.apply(
-            ctx, commit=False, no_sudo=args.no_sudo, title="", preview_footer="update.preview_footer"
+            ctx, commit=False, no_sudo=args.no_sudo, title="", preview_footer="update.preview_footer", command="update"
         )
 
     if not _is_git_checkout(ctx):
-        _note(f"{ctx.repo_root} is not a git checkout: skipping the pull and the submodule update.", kind="manual")
+        _note(ui.local("update.not_git_skip", root=ctx.repo_root), kind="manual")
         return run_streamed(apply_command(ctx, no_sudo=args.no_sudo))
     before = _code_state(ctx)
     if ui.rich():
-        _note(f"Step 1/2: {' '.join(PULL)}; {' '.join(SUBMODULES)}")
+        _note(ui.t("update.step1", commands=f"{' '.join(PULL)}; {' '.join(SUBMODULES)}"))
     run_command(PULL, cwd=ctx.repo_root)
     run_command(SUBMODULES, cwd=ctx.repo_root)
     if ui.rich():
-        _note("Step 2/2: apply --commit with the updated code")
+        _note(ui.t("update.step2"))
     code = run_streamed(apply_command(ctx, no_sudo=args.no_sudo))
     if _code_state(ctx) != before:
         _note(RELOGIN_HINT, kind="manual")

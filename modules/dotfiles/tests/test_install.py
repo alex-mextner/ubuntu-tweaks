@@ -44,7 +44,10 @@ case "$1 $2" in
       sep=,
     done
     printf ']\n' ;;
-  "repo clone") exec git clone -q -- "$FAKE_GH_ORIGIN" "$4" ;;
+  "repo clone")
+    git clone -q -- "$FAKE_GH_ORIGIN" "$4" || exit $?
+    # the real gh stores its own spelling of the remote (https://github.com/o/n.git or git@github.com:o/n.git)
+    [ -z "${FAKE_GH_STORED_URL:-}" ] || git -C "$4" remote set-url origin "$FAKE_GH_STORED_URL" ;;
   *) exit 1 ;;
 esac
 """
@@ -106,6 +109,9 @@ class Base(unittest.TestCase):
             "XDG_STATE_HOME": self.state,
             "FAKE_GH_LOG": self.gh_log,
             "FAKE_GH_ORIGIN": self.origin,
+            # never the network and never a prompt on the terminal: an unmapped remote fails at once
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_SSH_COMMAND": "false",
         }
         environment.pop("UBUNTU_TWEAK_DOTFILES_REPO", None)
         if gh is not None:
@@ -317,6 +323,26 @@ class DotfilesInstall(Base):
         self.assertEqual(res.returncode, 10)
         self.assertIn("remote set-url origin", res.stderr)
 
+    def test_plan_reports_a_checkout_whose_origin_is_not_the_configured_repo_like_install_does(self):
+        self.assertEqual(self.run_install().returncode, 0)
+        other = os.path.join(self.tmp, "x", "dotfiles.git")
+        before = tree(self.home)
+        plan = self.run_install("--plan", options={"repo": other})
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertIn(f"needs manual: {self.dir} has origin {self.origin}, not {other}", plan.stdout)
+        self.assertIn("remote set-url origin", plan.stdout)
+        self.assertNotIn("fast-forward", plan.stdout)
+        self.assertEqual(tree(self.home), before)
+        install = self.run_install(options={"repo": other})  # the preview and the run agree
+        self.assertEqual(install.returncode, 10)
+        self.assertIn(f"needs manual: {self.dir} has origin {self.origin}, not {other}", install.stderr)
+
+    def test_plan_of_a_checkout_with_the_configured_origin_still_promises_the_fast_forward(self):
+        self.assertEqual(self.run_install().returncode, 0)
+        plan = self.run_install("--plan")
+        self.assertIn("fast-forward", plan.stdout)
+        self.assertNotIn("needs manual", plan.stdout)
+
     def test_check_is_drift_for_a_directory_that_is_not_a_checkout(self):
         os.makedirs(self.dir)
         res = self.run_install("--check")
@@ -378,6 +404,26 @@ class DotfilesDiscovery(Base):
         res = self.run_install("--check", gh={"login": ""})  # logged out, nothing to ask
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(self.gh_calls(), [])
+
+    def test_a_gh_clone_keeps_matching_whatever_url_spelling_gh_stored(self):
+        gh = {"login": "alice", "repos": ["dotfiles"]}
+        for stored in ("https://github.com/alice/dotfiles.git", "git@github.com:alice/dotfiles.git"):
+            with self.subTest(stored=stored):
+                shutil.rmtree(self.dir, ignore_errors=True)
+                # the fetch of the last pass must reach the local origin, not github.com
+                local = {
+                    "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": f"url.{self.origin}.insteadOf",
+                    "GIT_CONFIG_VALUE_0": stored,
+                }
+                res = self.run_install(gh=gh, FAKE_GH_STORED_URL=stored, **local)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                for args in (("--check",), ("--plan",), ()):
+                    again = self.run_install(*args, gh=gh, FAKE_GH_STORED_URL=stored, **local)
+                    self.assertEqual(again.returncode, 0, (args, again.stdout, again.stderr))
+                    self.assertNotIn("needs manual", again.stdout + again.stderr)
+                    self.assertNotIn("drift", again.stdout)
+                    self.assertNotIn("offline", again.stdout + again.stderr)  # the fetch really reached the origin
 
     def test_the_flag_variable_selects_the_repository_and_skips_discovery(self):
         gh = {"login": "alice", "repos": [".files"]}

@@ -28,6 +28,7 @@ from ubuntu_tweaks.context import Context
 from ubuntu_tweaks.errors import ConfigError
 
 if TYPE_CHECKING:
+    from ubuntu_tweaks.capture.report import Document
     from ubuntu_tweaks.capture.system_scan import Runner
     from ubuntu_tweaks.settings import SettingsBackend
 
@@ -76,6 +77,7 @@ def execute(
     from ubuntu_tweaks.capture.plan import build_plan
     from ubuntu_tweaks.capture.report import build_document, render_markdown, render_text
     from ubuntu_tweaks.capture.rules import load_rules
+    from ubuntu_tweaks.capture.wording import Wording, class_help
 
     if args.dry_run and args.report:
         raise ConfigError("--report writes a file; a --dry-run writes nothing (drop one of them)")
@@ -92,27 +94,35 @@ def execute(
         module_enabled=module_gate(ctx.modules_dir, ctx.profile),
         **sources,
     )
-    document = build_document(
-        plan,
-        machine=ctx.profile.machine,
-        commit=args.commit,
-        verbose=args.verbose,
-        dry_run=args.dry_run,
-        summary_only=args.summary,
-    )
+
+    def document_in(lang: str) -> Document:
+        return build_document(
+            plan,
+            machine=ctx.profile.machine,
+            commit=args.commit,
+            verbose=args.verbose,
+            dry_run=args.dry_run,
+            summary_only=args.summary,
+            lang=lang,
+        )
+
+    # Only the interactive output speaks the chosen language: a pipe, --plain and the markdown file stay English.
+    shown_lang = ui.lang() if ui.rich() else "en"
+    words = Wording(shown_lang)
+    document = document_in(shown_lang)
     print(ui.decorate(render_text(document), "capture"), end="")
     if ui.rich() and not args.summary:
         print()
-        print("\n".join(ui.capture_class_help()))
+        print("\n".join(class_help()))
     if args.report:
         report = Path(args.report)
         report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text(render_markdown(document), encoding="utf-8")
-        print(ui.say("info", f"report written to {report}"))
+        report.write_text(render_markdown(document if shown_lang == "en" else document_in("en")), encoding="utf-8")
+        print(ui.say("info", words("report.written", path=report)))
     if args.commit:
         for line in commit(plan, email_exempt_keys=rules.email_exempt_keys, home=home, now=now, state_home=state_home):
-            print(ui.say("ok", line))
-        print(ui.say("info", f"nothing was committed to git: review `git diff` in {ctx.profile.root}"))
+            print(ui.say("ok", words.commit_line(line)))
+        print(ui.say("info", words("commit.nothing_committed", root=ctx.profile.root)))
     return 0
 
 

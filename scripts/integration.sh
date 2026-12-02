@@ -61,7 +61,7 @@ scratch_repo="$root/repo"
 mkdir -p "$scratch_repo/modules" "$scratch_repo/gnome-extensions"
 cp -a "$repo/bin" "$repo/ubuntu_tweaks" "$scratch_repo/"
 cp -a "$repo/modules/english-in-overview" "$scratch_repo/modules/"
-cp -a "$repo/gnome-extensions/english-in-overview@ultra" "$scratch_repo/gnome-extensions/"
+cp -a "$repo/gnome-extensions/english-in-overview@ubuntu-tweaks" "$scratch_repo/gnome-extensions/"
 mkdir -p "$scratch_repo/modules/scratch-demo"
 cat >"$scratch_repo/modules/scratch-demo/module.toml" <<'EOF'
 description = "integration fixture: a module settings preset"
@@ -133,10 +133,10 @@ second="$(tweak apply --commit "${flags[@]}")"
 echo "$second"
 grep -qx '0 changed' <<<"$second" || fail "second apply was not a no-op"
 
-link="$XDG_DATA_HOME/gnome-shell/extensions/english-in-overview@ultra"
+link="$XDG_DATA_HOME/gnome-shell/extensions/english-in-overview@ubuntu-tweaks"
 [[ -L "$link" ]] || fail "extension link missing: $link"
 enabled="$(/usr/bin/gsettings get org.gnome.shell enabled-extensions)"
-[[ "$enabled" == *"english-in-overview@ultra"* ]] || fail "not enabled in scratch dconf: $enabled"
+[[ "$enabled" == *"english-in-overview@ubuntu-tweaks"* ]] || fail "not enabled in scratch dconf: $enabled"
 
 interface=org.gnome.desktop.interface
 [[ "$(/usr/bin/gsettings get $interface clock-show-seconds)" == true ]] || fail "module preset key not applied"

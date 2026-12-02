@@ -210,6 +210,13 @@ class WrapTests(UiCase):
         lines = ui.wrap("first line\nrun: sudo chown -R me /opt/x", first="  1. ", names=())
         self.assertEqual(lines, ["  1. first line", "     run: sudo chown -R me /opt/x"])
 
+    def test_a_nested_later_line_keeps_its_depth_relative_to_the_shallowest(self) -> None:
+        text = "head\n        - a\n            context\n        - b"
+        self.assertEqual(
+            ui.wrap(text, indent=2, names=()),
+            ["  head", "    - a", "        context", "    - b"],
+        )
+
     def test_an_accent_is_measured_unstyled_and_never_split(self) -> None:
         text = "x" * 30 + " " + "y" * 30
         for columns in (60, 80):
@@ -412,7 +419,7 @@ class StatusLayoutTests(UiCase):
         ctx.profile.root = Path("/p")
         ctx.only = frozenset({"dock"})
         ui.configure(lang="ru")
-        document = json.loads(status._json(ctx, missing, modified, EXTRAS, WARNINGS))
+        document = json.loads(status._json(ctx, missing, modified, None, WARNINGS))
         self.assertIsNone(document["extra"])
         self.assertIn("apt/snap/flatpak packages", document["missing"][0]["why"])
 
@@ -492,6 +499,11 @@ class DecorateTests(UiCase):
         text = "## SUMMARY\nclasses: secret 1"
         self.assertEqual(ui.decorate(text, "capture"), text)
 
+    def test_the_skipped_default_line_is_colored_in_both_languages(self) -> None:
+        ui.configure(color="always")
+        for line in ("at schema default (not listed): 3", "равны умолчанию (не перечислены): 3"):
+            self.assertIn("\x1b[", ui.decorate(line, "capture"), line)
+
     def test_decorate_colors_headings_and_counts_with_color(self) -> None:
         ui.configure(color="always")
         out = ui.decorate("## SUMMARY\nclasses: secret 1\nplain line", "capture")
@@ -500,26 +512,91 @@ class DecorateTests(UiCase):
         self.assertEqual(out.splitlines()[2], "plain line")
         self.assertEqual(strip(out), "## SUMMARY\nclasses: secret 1\nplain line")
 
-    def test_capture_class_help_names_every_class(self) -> None:
-        from ubuntu_tweaks.capture.rules import SKIP_CLASSES
-
-        ui.configure(color="never")
-        text = "\n".join(ui.capture_class_help())
-        for name in SKIP_CLASSES:
-            self.assertIn(name, text)
-
     def test_every_family_colors_the_lines_it_was_written_for(self) -> None:
         ui.configure(color="always")
         samples = {
             "show": "═══ Питание [power] — 1 ═══",
-            "machine": "modules:",
-            "bundles": "CONFLICTS (different values in two bundles of one layer; apply refuses with exit 2):",
             "bundle": "# bundle power merged for machine home: shared",
             "capture": "### captured, per destination bundle",
         }
         self.assertEqual(set(samples), set(ui._DECORATIONS))
         for family, line in samples.items():
             self.assertNotEqual(ui.decorate(line, family), line, family)
+
+
+class ReasonedAction(FakeAction):
+    def __init__(self, text: str, reason: str, *, satisfied: bool = False) -> None:
+        super().__init__("package", text)
+        self._reason = reason
+        self.satisfied = satisfied
+
+    def reason(self) -> str:
+        return self._reason
+
+    def check(self) -> bool:
+        return self.satisfied
+
+
+class ReasonAndProgressTests(UiCase):
+    """A reason written next to an entry in packages.toml / system.toml is shown wherever the entry is listed."""
+
+    def test_a_plain_preview_line_ends_with_the_reason_clipped_to_one_line(self) -> None:
+        action = ReasonedAction("apt: install jq", "needed by the capture scripts " + "and more " * 20)
+        line = Plan.build([action]).render().splitlines()[1]
+        self.assertTrue(line.startswith("  1. [package] apt: install jq  # needed by the capture scripts"), line)
+        self.assertTrue(line.endswith("…"), line)
+        self.assertLessEqual(len(line.split("  # ", 1)[1]), ui.REASON_LIMIT)
+
+    def test_an_action_without_a_reason_prints_exactly_what_it_did_before(self) -> None:
+        self.assertEqual(
+            Plan.build([ReasonedAction("apt: install jq", "")]).render().splitlines()[1],
+            "  1. [package] apt: install jq",
+        )
+
+    def test_status_lists_a_missing_item_with_its_reason_in_both_layouts(self) -> None:
+        action = ReasonedAction("apt: install jq", "capture scripts")
+        ui.configure(color="always")
+        self.assertIn(
+            "apt: install jq  # capture scripts", strip("\n".join(status._item_lines(action, show_why=False)))
+        )
+        ui.configure(color="never")
+        self.assertIn("apt: install jq  # capture scripts", "\n".join(status._item_lines(action, show_why=False)))
+
+    def test_a_reason_is_part_of_the_skipped_list_of_a_no_sudo_run(self) -> None:
+        action = ReasonedAction("apt: install jq", "capture scripts")
+        action.needs_root = True
+        result = Plan.build([action]).execute(no_sudo=True)
+        self.assertIn("apt: install jq  # capture scripts", result.render_skipped())
+
+    def test_a_root_action_under_no_sudo_never_leaves_a_total_it_was_not_in(self) -> None:
+        """``reconcile`` leaves root actions out of the total under ``--no-sudo``; skipping one must not drop it again."""
+        satisfied = ReasonedAction("apt: install jq", "")
+        satisfied.needs_root, satisfied.satisfied = True, True
+        counted = ReasonedAction("uv: install x", "")
+        counted.satisfied = True
+        skipped: list[str] = []
+        Plan((satisfied, counted)).execute(no_sudo=True, on_skip=lambda action: skipped.append(action.describe()))
+        self.assertEqual(skipped, ["uv: install x"])
+
+    def test_an_action_an_earlier_one_satisfied_leaves_the_progress_total(self) -> None:
+        class Satisfying(FakeAction):
+            def __init__(self, other: ReasonedAction) -> None:
+                super().__init__("package", "first")
+                self.other, self.done = other, False
+
+            def check(self) -> bool:
+                return self.done
+
+            def run(self) -> None:
+                self.done = self.other.satisfied = True
+
+        later = ReasonedAction("second", "")
+        skipped: list[str] = []
+        started: list[str] = []
+        result = Plan((Satisfying(later), later)).execute(
+            on_start=lambda action: started.append(action.describe()), on_skip=lambda a: skipped.append(a.describe())
+        )
+        self.assertEqual((started, skipped, result.changed), (["first"], ["second"], 1))
 
 
 if __name__ == "__main__":
