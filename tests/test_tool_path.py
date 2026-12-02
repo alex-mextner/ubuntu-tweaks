@@ -17,7 +17,20 @@ class AddUserToolDirsTests(unittest.TestCase):
         self._temp = tempfile.TemporaryDirectory()
         self.addCleanup(self._temp.cleanup)
         self.root = Path(self._temp.name)
-        self.uid = self.root.stat().st_uid  # the owner of every directory the test makes
+        self.uid = 4242  # not root, whoever runs the suite: every directory of the test appears to belong to it
+        self.owners: dict[str, int] = {}  # path prefix -> owner, for the tests that want another one
+        real_stat = os.stat
+
+        def stat_as_user(path: str, *arguments: object, **options: object) -> os.stat_result:
+            fields = list(real_stat(path, *arguments, **options))
+            fields[stat.ST_UID] = next(
+                (uid for prefix, uid in self.owners.items() if str(path).startswith(prefix)), self.uid
+            )
+            return os.stat_result(fields)
+
+        patcher = mock.patch.object(os, "stat", stat_as_user)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.home = self.root / "home"
         self.brew = self.root / "brew"
         for patcher in (
@@ -62,20 +75,18 @@ class AddUserToolDirsTests(unittest.TestCase):
 
     def test_a_directory_owned_by_another_account_is_not_trusted(self) -> None:
         self.make("home/.local/bin", "brew/bin")
+        self.owners[str(self.brew)] = self.uid + 1
         environ = {"PATH": SYSTEMD_DEFAULT}
-        real = os.stat
-
-        def brew_belongs_to_someone_else(path: str, *arguments: object, **options: object) -> os.stat_result:
-            found = real(path, *arguments, **options)
-            if str(path).startswith(str(self.brew)):
-                fields = list(found)
-                fields[stat.ST_UID] = self.uid + 1
-                return os.stat_result(fields)
-            return found
-
-        with mock.patch.object(os, "stat", brew_belongs_to_someone_else):
-            tool_path.add_user_tool_dirs(environ, self.home)
+        tool_path.add_user_tool_dirs(environ, self.home)
         self.assertEqual(environ["PATH"], f"{self.home / '.local/bin'}:{SYSTEMD_DEFAULT}")
+
+    def test_a_world_writable_directory_is_not_trusted_but_a_group_writable_one_is(self) -> None:
+        self.make("home/.local/bin", "home/.cargo/bin", "home/.bun/bin")
+        (self.home / ".cargo/bin").chmod(0o757)
+        (self.home / ".bun/bin").chmod(0o775)
+        environ = {"PATH": SYSTEMD_DEFAULT}
+        tool_path.add_user_tool_dirs(environ, self.home)
+        self.assertEqual(environ["PATH"], f"{self.home / '.local/bin'}:{self.home / '.bun/bin'}:{SYSTEMD_DEFAULT}")
 
     def test_a_dotdot_spelling_is_not_taken_for_the_directory_it_might_reach(self) -> None:
         self.make("home/.local/bin")
@@ -87,7 +98,7 @@ class AddUserToolDirsTests(unittest.TestCase):
     def test_a_directory_the_user_cannot_search_is_skipped_not_fatal(self) -> None:
         self.make("home/.local/bin", "home/.cargo/bin")
         environ = {"PATH": SYSTEMD_DEFAULT}
-        real = os.stat
+        real = os.stat  # the fixture's
 
         def refuse_cargo(path: str, *arguments: object, **options: object) -> os.stat_result:
             if str(path).startswith(str(self.home / ".cargo")):

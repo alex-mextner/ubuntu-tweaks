@@ -1306,7 +1306,7 @@ are neither listed by coverage nor touched by `apply`. Two different specs of on
 fallback (`uv` and `pipx`, `npm` and `bun`), which share one installed-check. Managers are never installed
 by this file: see *Plan and actions*. They must be on the `PATH` of the `apply` process. At start the CLI puts the user's
 tool directories on `PATH` (`ubuntu_tweaks/tool_path.py`): `~/.local/bin`, `~/.cargo/bin`, the Homebrew prefix's `bin` and
-`sbin` and `~/.bun/bin`, in that order and in front, each only when it exists, belongs to the user and is not on `PATH` already (one the caller
+`sbin` and `~/.bun/bin`, in that order and in front, each only when it exists, belongs to the user, is not world-writable and is not on `PATH` already (one the caller
 placed keeps its position). Why: `autoheal` runs at login and as a missed timer run, within a second of the user's systemd
 manager starting after a boot, before the desktop session has given the manager its `PATH`; with systemd's default `PATH`
 `uv`, `npm` and `bun` looked not installed and the run ended with exit 7 (ticket #268). A manager a module installs

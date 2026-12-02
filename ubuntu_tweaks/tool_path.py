@@ -42,14 +42,16 @@ def _spelled(entry: str) -> str:
 
 
 def _usable(path: Path, euid: int) -> bool:
-    """Whether ``path`` is a directory this user owns: one owned by another account (a Homebrew prefix of a second
-    user) could hold a ``git`` that account planted. A directory that cannot be examined is not usable.
+    """Whether ``path`` is a directory this user owns and nobody else can write: one owned by another account (a
+    Homebrew prefix of a second user) or open to every account could hold a ``git`` that another account planted. Group
+    write is allowed: with a private group per user (Ubuntu's default umask 002) every home directory has it. A directory
+    that cannot be examined is not usable.
     ``os.stat``, not ``Path.is_dir``: before Python 3.14 the latter raises on a parent the user cannot search."""
     try:
         found = os.stat(path)
     except OSError:
         return False
-    return stat.S_ISDIR(found.st_mode) and found.st_uid == euid
+    return stat.S_ISDIR(found.st_mode) and found.st_uid == euid and not found.st_mode & stat.S_IWOTH
 
 
 def add_user_tool_dirs(environ: MutableMapping[str, str], home: Path) -> None:
