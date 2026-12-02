@@ -1,17 +1,23 @@
-"""HTML files: a static web-page card (title, description, first heading) instead of rendering the page.
+"""HTML files: the rendered page when the system's WebKitGTK can draw it in the sandbox, else a static card.
 
-Rendering HTML needs a browser engine and network-free, script-free sandboxing; a card with what the page says it is
-(its ``<title>``) is cheap and safe. A page with neither title nor heading is shown as highlighted source instead.
+``webshot`` renders the page script-less, offline and inside a bubblewrap sandbox of its own (ticket #187). Without WebKitGTK,
+when it fails, times out or draws a blank page, the card shows what the page says it is (its ``<title>``, description and first
+heading). A page with neither title nor heading is shown as highlighted source instead.
 """
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
 from html.parser import HTMLParser
 
 from PIL import Image, ImageDraw
 
 from ..card import finish, font, vertical_gradient, wrap_text
+from ..errors import Unsupported
 from ..files import read_head
+from . import webshot
 from .code import DOTS, highlighted_card
 
 HEAD_BYTES = 64 * 1024
@@ -73,8 +79,48 @@ def describe(text: str) -> tuple[str, str, str]:
     return facts.title, facts.description, facts.heading
 
 
+FULL_PAGE = re.compile(rb"<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]", re.IGNORECASE)
+RENDER_SIZE = 960  # what ``webshot`` draws, in pixels; anything else did not come from it
+
+
+def _looks_like_a_page(head: bytes) -> bool:
+    """A template partial (``*.component.html``, a Jinja block) has no document structure: WebKit would draw small text on white."""
+    return FULL_PAGE.search(head[:4096]) is not None
+
+
+def _decoded(png: str) -> Image.Image:
+    """The sandbox's output file, read as untrusted: no symlink, PNG only, exactly the size ``webshot`` draws."""
+    descriptor = os.open(png, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as handle, Image.open(handle, formats=["PNG"]) as shot:
+        if shot.size != (RENDER_SIZE, RENDER_SIZE):
+            raise Unsupported("the page renderer returned a picture of another size")
+        return shot.convert("RGB")
+
+
+def _rendered(path: str, size: int) -> Image.Image | None:
+    """The page as WebKit draws it, or ``None`` when it cannot be drawn or came out blank (one flat colour)."""
+    try:
+        png = webshot.capture(path)
+    except (Unsupported, OSError):
+        return None
+    try:
+        picture = _decoded(png)
+    except (Unsupported, OSError, ValueError, Image.DecompressionBombError):
+        return None
+    finally:
+        shutil.rmtree(os.path.dirname(png), ignore_errors=True)
+    if all(low == high for low, high in picture.getextrema()):
+        return None
+    return finish(picture.resize((size, size), Image.LANCZOS))
+
+
 def render(path: str, size: int, name: str, kind, mime: str) -> Image.Image:
-    text = read_head(path, HEAD_BYTES).decode("utf-8", "replace")
+    head = read_head(path, HEAD_BYTES)
+    if _looks_like_a_page(head):
+        shot = _rendered(path, size)
+        if shot is not None:
+            return shot
+    text = head.decode("utf-8", "replace")
     title, description, heading = describe(text)
     headline = title or heading
     if not headline:
@@ -89,7 +135,9 @@ def render(path: str, size: int, name: str, kind, mime: str) -> Image.Image:
     for index, color in enumerate(DOTS):
         cx = bar * 0.6 + index * bar * 0.42
         draw.ellipse((cx - radius, bar / 2 - radius, cx + radius, bar / 2 + radius), fill=color)
-    draw.rounded_rectangle((bar * 2.1, bar * 0.25, canvas - bar * 0.5, bar * 0.75), radius=bar * 0.25, fill=(246, 247, 249))
+    draw.rounded_rectangle(
+        (bar * 2.1, bar * 0.25, canvas - bar * 0.5, bar * 0.75), radius=bar * 0.25, fill=(246, 247, 249)
+    )
 
     margin = round(canvas * 0.08)
     width = canvas - 2 * margin
@@ -108,7 +156,9 @@ def render(path: str, size: int, name: str, kind, mime: str) -> Image.Image:
         y += canvas * 0.07
     if not body:  # the page's skeleton, so the card does not look unfinished
         for fraction in (0.9, 0.7, 0.8):
-            draw.rounded_rectangle((margin, y, margin + width * fraction, y + canvas * 0.025), radius=canvas * 0.012, fill=(222, 226, 232))
+            draw.rounded_rectangle(
+                (margin, y, margin + width * fraction, y + canvas * 0.025), radius=canvas * 0.012, fill=(222, 226, 232)
+            )
             y += canvas * 0.055
     label_face = font(round(canvas * 0.07), bold=True)
     label = "HTML"
@@ -119,4 +169,3 @@ def render(path: str, size: int, name: str, kind, mime: str) -> Image.Image:
     draw.rounded_rectangle(box, radius=canvas * 0.025, fill=ACCENT)
     draw.text((box[0] + pad, box[1] + pad * 0.3), label, font=label_face, fill=(255, 255, 255))
     return finish(image.resize((size, size), Image.LANCZOS))
-

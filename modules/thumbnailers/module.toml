@@ -13,8 +13,9 @@ install = "thumbnailers install"
 check = "thumbnailers check"
 preview = "thumbnailers plan"
 
+# libheif-plugin-libde265: the HEVC decoder libheif lacks without it; an iPhone .HEIC fails in heif-thumbnailer and glycin ("Decoder plugin generated an error")
 [deps]
-apt = ["python3-pil", "python3-pygments", "shared-mime-info", "gnome-font-viewer"]
+apt = ["python3-pil", "python3-pygments", "shared-mime-info", "gnome-font-viewer", "libheif-plugin-libde265"]
 
 [[coverage]]
 match = ["file:~/.local/share/thumbnailers/ubuntu-tweaks-*", "file:~/.local/share/mime/packages/ubuntu-tweaks-previews.xml"]
