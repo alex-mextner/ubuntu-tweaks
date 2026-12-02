@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import dataclasses
 import io
+import os
 import types
 import unittest
 from collections.abc import Callable
@@ -19,11 +20,13 @@ try:
     from ubuntu_tweaks.commands import _support, apply, doctor, init, status, update
     from ubuntu_tweaks.commands import coverage as coverage_command
     from ubuntu_tweaks import process
+    from ubuntu_tweaks.actions import Permanent
     from ubuntu_tweaks.process import CommandError
     from ubuntu_tweaks.context import Context
     from ubuntu_tweaks.elevation import RootSession
     from ubuntu_tweaks.errors import ExitCode, UnknownModuleError
-    from ubuntu_tweaks.extension import RELOGIN_HINT
+    from ubuntu_tweaks import hot_reload, journal
+    from ubuntu_tweaks.hot_reload import LOGIN_HEADING
     from ubuntu_tweaks.planners import extension_links, schemas, submodule, toggle
     from ubuntu_tweaks.identity import Location, RepoRef, Source
     from ubuntu_tweaks.profile import Profile
@@ -257,11 +260,11 @@ class ApplyTests(CommandScenario):
         code, out = self.run_apply(commit=True)
         self.assertEqual(code, 0)
         self.assertIn("3 changed", out)
-        self.assertIn(RELOGIN_HINT, out)
+        self.assertIn(LOGIN_HEADING, out)
         self.assertTrue(self.link.is_symlink())
         code, out = self.run_apply(commit=True)
         self.assertIn("0 changed", out)
-        self.assertNotIn(RELOGIN_HINT, out)
+        self.assertNotIn(LOGIN_HEADING, out)
         self.assertIn("Nothing to do", out)
 
     def test_commit_without_code_changes_prints_no_relogin_hint(self) -> None:
@@ -269,7 +272,134 @@ class ApplyTests(CommandScenario):
         self.link.symlink_to(self.source)
         _, out = self.run_apply(commit=True)
         self.assertIn("2 changed", out)
-        self.assertNotIn(RELOGIN_HINT, out)
+        self.assertNotIn(LOGIN_HEADING, out)
+
+    def test_the_first_install_of_the_extension_asks_for_a_login_and_names_the_reason(self) -> None:
+        _, out = self.run_apply(commit=True)
+        flat = " ".join(out.split())
+        self.assertIn(LOGIN_HEADING, flat)
+        self.assertIn("the extension code this run installed", flat)
+        self.assertIn("no session bus", flat)  # the tests have none: the exact reason is shown
+
+    def test_commit_loads_what_changed_into_the_running_shell_and_asks_for_no_login(self) -> None:
+        reloaded = hot_reload.SyncResult(
+            (hot_reload.Outcome("eng@example", hot_reload.Status.RELOADED, "active, load 1"),)
+        )
+        with mock.patch.object(hot_reload, "sync", return_value=reloaded) as sync:
+            code, out = self.run_apply(commit=True)
+        self.assertEqual(code, 0)
+        sync.assert_called_once_with(("eng@example",), code_changed=True, host_enabled=False)
+        self.assertIn("no logout needed", out)
+        self.assertIn("reloaded eng@example (active, load 1)", out)
+        self.assertNotIn(LOGIN_HEADING, out)
+
+    def test_a_second_apply_with_nothing_new_syncs_with_code_changed_false(self) -> None:
+        self.run_apply(commit=True)
+        with mock.patch.object(hot_reload, "sync", return_value=hot_reload.SyncResult()) as sync:
+            _, out = self.run_apply(commit=True)
+        sync.assert_called_once_with(("eng@example",), code_changed=False, host_enabled=False)
+        self.assertNotIn(LOGIN_HEADING, out)
+
+    def test_an_extension_the_shell_refuses_is_a_failure_of_the_run_in_the_failed_block_and_the_exit_code(self) -> None:
+        broken = hot_reload.SyncResult((hot_reload.Outcome("eng@example", hot_reload.Status.FAILED, "SyntaxError: x"),))
+        with mock.patch.object(hot_reload, "sync", return_value=broken):
+            code, out = self.run_apply(commit=True)
+        self.assertEqual(code, int(ExitCode.PARTIAL))
+        self.assertIn("[shell-extension] load eng@example into the running Shell: SyntaxError: x", out)
+        self.assertIn("next: ubuntu-tweak apply --commit", out)
+
+    def test_a_failed_extension_is_recorded_as_failed_in_the_run_journal(self) -> None:
+        broken = hot_reload.SyncResult((hot_reload.Outcome("eng@example", hot_reload.Status.FAILED, "SyntaxError: x"),))
+        with mock.patch.object(hot_reload, "sync", return_value=broken):
+            self.run_apply(commit=True)
+        run = journal.previous(journal.journal_path())
+        self.assertIsNotNone(run)
+        assert run is not None
+        shell = [entry for entry in run.entries if entry.kind == "shell-extension"]
+        self.assertEqual([(entry.status, entry.detail) for entry in shell], [("failed", "SyntaxError: x")])
+        self.assertEqual((run.finished, run.exit_code), (True, int(ExitCode.PARTIAL)))
+
+    def test_a_link_that_failed_is_not_extension_code_this_run_installed(self) -> None:
+        with (
+            mock.patch.object(extension_links.ExtensionLink, "run", side_effect=Permanent("the link failed")),
+            mock.patch.object(hot_reload, "sync", return_value=hot_reload.SyncResult()) as sync,
+        ):
+            self.run_apply(commit=True)
+        sync.assert_called_once_with(("eng@example",), code_changed=False, host_enabled=False)
+
+    def test_the_conflicting_extension_is_switched_off_in_the_run_that_loads_its_replacement(self) -> None:
+        known: list[str] = []
+
+        class FakeProcess:
+            def query(self, argv, timeout=None):
+                return types.SimpleNamespace(ok=True, stdout=" ".join(known))
+
+        def load(uuids, **_kwargs):
+            known.extend(uuids)  # the host Scan loaded it: the Shell now lists it
+            return hot_reload.SyncResult((hot_reload.Outcome("eng@example", hot_reload.Status.LOADED, "active"),))
+
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch.object(toggle, "Process", FakeProcess),
+            mock.patch.object(hot_reload, "sync", side_effect=load),
+        ):
+            os.environ.pop(toggle.ASSUME_LOADED_ENV, None)
+            _, out = self.run_apply(commit=True)
+        self.assertIn("dock@x", toggle.user_list(self.fake, toggle.DISABLED))
+        self.assertNotIn("stays enabled until the running shell has loaded", out)  # no manual step is left over
+
+    def test_the_conflicting_extension_stays_on_when_the_replacement_loaded_into_error(self) -> None:
+        class FakeProcess:
+            def query(self, argv, timeout=None):
+                return types.SimpleNamespace(ok=True, stdout="")  # not known at plan time: the step waits
+
+        broken = hot_reload.SyncResult((hot_reload.Outcome("eng@example", hot_reload.Status.FAILED, "SyntaxError: x"),))
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch.object(toggle, "Process", FakeProcess),
+            mock.patch.object(hot_reload, "sync", return_value=broken),
+        ):
+            os.environ.pop(toggle.ASSUME_LOADED_ENV, None)
+            self.run_apply(commit=True)
+        self.assertNotIn("dock@x", toggle.user_list(self.fake, toggle.DISABLED))  # no dock must not be the result
+
+    def test_the_conflicting_extension_stays_on_when_nothing_was_loaded(self) -> None:
+        class FakeProcess:
+            def query(self, argv, timeout=None):
+                return types.SimpleNamespace(ok=True, stdout="")
+
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch.object(toggle, "Process", FakeProcess),
+            mock.patch.object(hot_reload, "sync", return_value=hot_reload.SyncResult()),
+        ):
+            os.environ.pop(toggle.ASSUME_LOADED_ENV, None)
+            _, out = self.run_apply(commit=True)
+        self.assertNotIn("dock@x", toggle.user_list(self.fake, toggle.DISABLED))
+        self.assertIn("stays enabled until the running shell has loaded", out)
+
+    def test_a_broken_shell_check_does_not_skip_the_summary_and_the_journal(self) -> None:
+        with mock.patch.object(hot_reload, "managed", side_effect=RuntimeError("boom")):
+            code, out = self.run_apply(commit=True)
+        self.assertEqual(code, int(ExitCode.PARTIAL))
+        self.assertIn("the Shell extensions could not be checked: boom", out)
+        self.assertIn("3 changed", out)
+
+    def test_a_pending_shell_package_upgrade_is_reported_once(self) -> None:
+        note = "A GNOME Shell / mutter package upgrade is installed but the running Shell (pid 1) still runs the old files."
+        with (
+            mock.patch.object(hot_reload, "pending_shell_restart", return_value=note) as pending,
+            mock.patch.object(hot_reload, "sync", return_value=hot_reload.SyncResult()),
+        ):
+            _, out = self.run_apply(commit=True)
+        pending.assert_called_once_with()
+        self.assertEqual(out.count(note), 1)
+
+    def test_preview_never_touches_the_shell(self) -> None:
+        with mock.patch.object(hot_reload, "sync") as sync, mock.patch.object(hot_reload, "managed") as managed:
+            self.run_apply(commit=False)
+        sync.assert_not_called()
+        managed.assert_not_called()
 
     def test_settings_phase_runs_after_a_fresh_backend_when_code_was_installed(self) -> None:
         log: list[object] = []
@@ -460,7 +590,7 @@ class InitCommandTests(CommandScenario):
         code, out = self.run_init(commit=True)
         self.assertEqual(code, 0)
         self.assertIn("1 changed", out)
-        self.assertNotIn(RELOGIN_HINT, out)
+        self.assertNotIn(LOGIN_HEADING, out)
         self.assertNotIn("planned after those actions ran", out)
         self.assertEqual(self.factory_calls - before, 1)  # no staged second pass
 
@@ -679,7 +809,6 @@ class UpdateTests(CommandScenario):
         self.assertIn("Plan: ", out)
 
     def test_commit_pulls_updates_submodules_then_applies_in_a_fresh_interpreter(self) -> None:
-        states = iter(["old", "new"])
         calls: list[object] = []
 
         def fake_run(argv: tuple[str, ...] | list[str], **kwargs: object) -> str:
@@ -688,7 +817,6 @@ class UpdateTests(CommandScenario):
 
         with (
             mock.patch.object(update, "run_command", side_effect=fake_run),
-            mock.patch.object(update, "_code_state", side_effect=lambda ctx: next(states)),
             mock.patch.object(update, "run_streamed", return_value=0) as spawn,
         ):
             code, out = self.run_update(commit=True, no_sudo=True)
@@ -703,14 +831,12 @@ class UpdateTests(CommandScenario):
         self.assertIn("--no-sudo", command)
         self.assertEqual(command[command.index("--machine") + 1], "home")
         self.assertEqual(command[command.index("--profile") + 1], str(self.profile_root))
-        self.assertIn(RELOGIN_HINT, out)
 
     def test_commit_runs_git_even_when_this_interpreter_lacks_pygobject(self) -> None:
         # The child `apply` guards itself; the parent must not refuse (or pull) based on its own gi.
         with (
             mock.patch.object(_support, "has_gi", return_value=False),
             mock.patch.object(update, "run_command", return_value="") as run_command,
-            mock.patch.object(update, "_code_state", return_value="same"),
             mock.patch.object(update, "run_streamed", return_value=0) as spawn,
         ):
             code, _ = self.run_update(commit=True)
@@ -718,15 +844,13 @@ class UpdateTests(CommandScenario):
         self.assertEqual(run_command.call_count, 2)
         spawn.assert_called_once()
 
-    def test_commit_propagates_apply_failure_and_skips_hint_when_nothing_changed(self) -> None:
+    def test_commit_propagates_the_exit_code_of_the_child_apply(self) -> None:
         with (
             mock.patch.object(update, "run_command", return_value=""),
-            mock.patch.object(update, "_code_state", return_value="same"),
             mock.patch.object(update, "run_streamed", return_value=3),
         ):
-            code, out = self.run_update(commit=True)
+            code, _ = self.run_update(commit=True)
         self.assertEqual(code, 3)
-        self.assertNotIn(RELOGIN_HINT, out)
 
     def test_a_tree_without_dot_git_skips_the_git_steps_and_still_applies(self) -> None:
         (Path(self.repo) / ".git").rmdir()

@@ -1,0 +1,81 @@
+#!/usr/bin/python3 -B
+"""shell-hot-reload finish step: the one log out and in that loads the hot-reload host (spec, *Finish*).
+
+    finish check    exit 0 once the host owns its name on the session bus (read-only)
+
+The host is a GNOME Shell extension, and the Shell on Wayland loads extension code only at login, so the first install
+has to wait for one login. There is nothing a command could do for that, so the step has no `run`: it is listed until
+`check` passes.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from typing import Protocol
+
+sys.dont_write_bytecode = True
+
+BUS_NAME = "org.ubuntu_tweaks.ShellHotReload"
+
+
+class Runner(Protocol):
+    def capture(self, argv: Sequence[str], env: Mapping[str, str]) -> tuple[int, str]: ...
+
+
+class SystemRunner:
+    def capture(self, argv: Sequence[str], env: Mapping[str, str]) -> tuple[int, str]:
+        try:
+            done = subprocess.run(
+                list(argv),
+                env=dict(env),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=20,
+                check=False,
+            )
+        except FileNotFoundError:
+            return 127, f"{argv[0]}: not found"
+        except subprocess.TimeoutExpired:
+            return 124, f"{argv[0]}: no answer within 20s"
+        return done.returncode, (done.stdout + done.stderr).strip()
+
+
+def check(runner: Runner, env: Mapping[str, str]) -> int:
+    code, text = runner.capture(
+        [
+            "gdbus",
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.DBus",
+            "--object-path",
+            "/org/freedesktop/DBus",
+            "--method",
+            "org.freedesktop.DBus.NameHasOwner",
+            BUS_NAME,
+        ],
+        env,
+    )
+    if code == 0 and "true" in text:
+        return 0
+    if code == 0:
+        print("the hot-reload host is not loaded in this session yet: log out and back in to load it")
+    else:
+        print(f"cannot ask the session bus ({text}): run this from the desktop session")
+    return 1
+
+
+def main(argv: Sequence[str], env: Mapping[str, str] | None = None, runner: Runner | None = None) -> int:
+    if list(argv) != ["check"]:
+        print("usage: finish check", file=sys.stderr)
+        return 2
+    return check(runner or SystemRunner(), os.environ if env is None else env)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -8,8 +8,8 @@ Steps: ``doctor`` -> the ``apply`` plan extended with the symlink ``~/.local/bin
 ``--commit`` the missing apt packages are installed first, with no question (``--commit`` is the consent;
 ``--no-sudo`` skips the install and goes on). A missing *default* profile is not an error: the header says which dotfiles repository gh
 found, none, or ``needs manual: ... gh auth login`` (``reconcile.header_lines``) and the plan covers the modules only. The CLI link has its own kinds
-(``cli-link``, ``cli-link-replace``): it is not extension code, so it triggers neither the re-login
-hint nor the staged settings pass; ``--only`` limits ``init`` to the named modules, so it drops the
+(``cli-link``, ``cli-link-replace``): it is not extension code, so it triggers neither a Shell reload
+nor the staged settings pass; ``--only`` limits ``init`` to the named modules, so it drops the
 CLI link. Re-running is safe (every action is idempotent). With ``--commit`` (and no ``--no-sudo``) root is obtained
 once, through one ``elevation.RootSession`` shared by the apt install and the plan (exit 6 when it cannot be).
 

@@ -8,6 +8,8 @@ a git worktree never resolves to the developer's main checkout (``ubuntu_tweaks.
 removes it where resolution is the subject). A test that wants a terminal passes a stream with ``fake_tty = True``
 (``tests.test_ui.Tty``) or selects the layout with ``ui.configure(color="always")``.
 
+Also leaves ``hot_reload`` with no session bus and no ``/proc``: a test that needs a Shell hands ``sync`` a fake host and a fake proc.
+
 Also points the session log of ``cli.main`` at a temporary directory (``UBUNTU_TWEAK_LOG_DIR``): every ``main`` call
 writes a log, and none may land in the developer's real ``~/.local/state``.
 """
@@ -19,7 +21,7 @@ import tempfile
 from pathlib import Path
 from typing import TextIO
 
-from ubuntu_tweaks import ui
+from ubuntu_tweaks import hot_reload, ui
 
 
 def _only_fake_ttys(stream: TextIO) -> bool:
@@ -51,3 +53,13 @@ if os.environ.get("UBUNTU_TWEAKS_SCRATCH") != "1":
 
 # No test may ask the developer's running GNOME Shell anything (`gnome-extensions list` goes over the live bus).
 os.environ["UBUNTU_TWEAK_SHELL_LOADED"] = "1"
+
+
+# Nor may a test reach the hot-reload host of the developer's live Shell (a reload there would reload real extensions)
+# or read the developer's /proc: ``apply`` finds no session and no running Shell unless a test hands it a fake.
+def _no_session(*_ignored: object) -> hot_reload.Host:
+    raise hot_reload.HostUnavailable("no session bus (a test process has none)")
+
+
+hot_reload.open_host = _no_session
+hot_reload.PROC = Path("/nonexistent-proc-for-tests")

@@ -116,6 +116,12 @@ as any behavior change.
     туда все новые патчи. Запиши в agents md» — every change to the system or the home directory is a declarative
     module or profile patch applied by `ubuntu-tweak apply`, never a hand-made change; the rule is recorded in the
     repository's `AGENTS.md` (`CLAUDE.md` links to it).
+28. (3 Nov 2026, ticket [#207](https://github.com/alex-mextner/ubuntu-tweaks/issues/207)) «мне не нравится
+    перелогиниваться для обновления оболочки. надо чтобы это не требовалось» — a change to the Shell's customisations
+    (a new extension, changed extension code, schema or stylesheet) takes effect in the running session with no
+    logout: a permanent host extension loads and reloads them on `ubuntu-tweak apply` / `update` / autoheal
+    (*Shell hot reload*); only what cannot be loaded that way (the host itself, the Shell and mutter packages) still
+    asks for a login, with the exact reason.
 
 ## Requirements
 
@@ -194,8 +200,8 @@ Covered by `tests/test_launcher.py`.
 
 | Command | What it does |
 |---|---|
-| `init [--commit] [--no-sudo]` | Fresh system. Runs `doctor` (read-only without `--commit`; with `--commit` it installs the missing apt packages as part of the run, with no question: `--commit` is the consent, the preview names the packages; `--no-sudo` skips that install and goes on), then plans `git submodule update --init --recursive` and a symlink of the CLI into `~/.local/bin` (kinds `cli-link` / `cli-link-replace`: not extension code, so no re-login hint), then the `apply` plan; without `--commit` it only prints all of that, with `--commit` it executes it (*Repair in one command*). `--only` limits it to the named modules (no CLI link). A missing default profile directory is not an error: `init` says which dotfiles repository gh found (or what was looked for, or `needs manual: ... gh auth login`), the `dotfiles` module clones it with `--commit` and the same run applies it (*Profile discovery*); without one the plan covers the modules only. Re-running is safe. |
-| `apply [--commit] [--no-sudo]` | Prints the plan: every action needed to make the system match modules + profile, the `N changed` count after `--commit`, and the re-login hint. Without `--commit` it changes nothing and says so. In a terminal: badges, `[sudo]` marks, a reason per action, numbered progress and a summary (*Output*). |
+| `init [--commit] [--no-sudo]` | Fresh system. Runs `doctor` (read-only without `--commit`; with `--commit` it installs the missing apt packages as part of the run, with no question: `--commit` is the consent, the preview names the packages; `--no-sudo` skips that install and goes on), then plans `git submodule update --init --recursive` and a symlink of the CLI into `~/.local/bin` (kinds `cli-link` / `cli-link-replace`: not extension code, so no Shell reload), then the `apply` plan; without `--commit` it only prints all of that, with `--commit` it executes it (*Repair in one command*). `--only` limits it to the named modules (no CLI link). A missing default profile directory is not an error: `init` says which dotfiles repository gh found (or what was looked for, or `needs manual: ... gh auth login`), the `dotfiles` module clones it with `--commit` and the same run applies it (*Profile discovery*); without one the plan covers the modules only. Re-running is safe. |
+| `apply [--commit] [--no-sudo]` | Prints the plan: every action needed to make the system match modules + profile, the `N changed` count after `--commit`, and what happened to the Shell extensions (*Shell hot reload*). Without `--commit` it changes nothing and says so. In a terminal: badges, `[sudo]` marks, a reason per action, numbered progress and a summary (*Output*). |
 | `apply --commit` | Executes the plan. Idempotent: a second run reports `0 changed`. When the plan holds root actions (and not `--no-sudo`), root is obtained once before the first of them runs (*Elevation*); when it cannot be, the run finishes all user-level work, lists the root remainder and exits 6 (*Reconcile and failover*). When the plan installs code that adds new schemas (submodule init, schema compile, extension link), the plan is rebuilt once the earlier actions ran, so settings of a fresh extension are applied in the same invocation (at most three passes); the preview says so. |
 | `status [--explain\|-v] [--json]` | Drift both ways (see *Drift*, *Output*), grouped as Missing / Modified / Extra / Manual, with a verdict line, a definition of each group and the next command in a terminal; compact text when piped; `--json` for scripts. Exit 3 when anything declared is Missing or Modified; extras and manual items alone exit 0. |
 | `update [--commit] [--no-sudo]` | `git pull --ff-only` of the umbrella, `git submodule update --init --recursive`, then `apply`. Without `--commit` it prints the two git commands it would run and the `apply` preview of the current checkout. Channel and schedule come from #19. |
@@ -220,8 +226,9 @@ action failed or was blocked (*Reconcile and failover*). The constants live in o
 (unknown command or flag) is argparse's own exit 2. A name in `--only` that no module
 declares is exit 4.
 
-After any action that adds or changes extension code, the CLI says that a re-login is
-needed: Shell on Wayland loads extension code only at login.
+After an action that adds or changes extension code, `apply --commit` loads it into the running Shell and reports it
+per extension (*Shell hot reload*); it asks for a re-login only for what cannot be loaded that way, naming the exact
+reason.
 
 ### Checkout
 
@@ -315,7 +322,7 @@ one `--commit` run, in order, with one `RootSession` for the whole run:
    be built (it cannot without `python3-gi`: exit 3).
 2. The plan runs as before (*Plan and actions*): root is already held, so the plan's own `[sudo]` actions never
    ask again; rebuilt plans (a profile cloned by this run, extension code that adds schemas) run in the same call.
-3. The run ends with `N changed`, the re-login hint and the manual steps with their reasons; `status` afterwards
+3. The run ends with `N changed`, the per-extension Shell reload report and the manual steps with their reasons; `status` afterwards
    is the check (exit 0 when nothing declared is left).
 
 Without `--commit` (or with `--dry-run`) nothing is installed or applied and no sudo is asked; the preview lists
@@ -579,7 +586,7 @@ manual = "how the user completes the step a `system` installer reports as manual
   expired token still ends with brew installed and `gh-login` in the list.
 - **The closing `Manual steps` block.** `apply --commit` and `init --commit` end with one block listing every
   manual step of the run, numbered, one line each (`  1. [gh-login] gh auth login (...)`), after `N changed`,
-  the `--no-sudo` skip list and the re-login hint. A module's installer that exits 10 contributes its
+  the `--no-sudo` skip list and the Shell reload report. A module's installer that exits 10 contributes its
   manifest `manual` text (how the user finishes it); the installer's own `needs manual: <what>` line is above
   in the output. Every manual step a module can end with is in the table *Manual steps* below.
 
@@ -623,7 +630,7 @@ submodule directory counts as present and an empty one is a manual step (never a
 `metadata.json`'s, so `enable` is refused there): the toggle planner then enables those uuids in the user's
 `enabled-extensions` (and removes them from `disabled-extensions`) while the module is enabled, exactly as for a code
 module, and `status` does not list them as extensions no module declares. The code comes from the module's
-`[install] apt`; the Shell reads new extension code at login, so a fresh install needs one re-login.
+`[install] apt`; the running Shell loads it through the hot-reload host (*Shell hot reload*), and only the first install of the host needs a login.
 
 | Module | What | Default |
 |---|---|---|
@@ -631,6 +638,81 @@ module, and `status` does not list them as extensions no module declares. The co
 | `allowlockedremotedesktop` | the 3 KB extension `allowlockedremotedesktop@kamens.us` by Jonathan Kamens (GPL-2.0-or-later, vendored in `gnome-extensions/` with its `COPYING`; upstream https://github.com/jikamens/allow-locked-remote-desktop) as a `local` module: it keeps GNOME Remote Desktop connections alive while the screen is locked. That weakens the lock screen for anybody who can reach the remote desktop port, so it is off unless a profile asks for it. | off |
 
 Both exist because the laptop `home` had them enabled (found by reading it live on 23 Oct).
+
+### Shell hot reload (`shell-hot-reload`)
+
+Request 28. On Wayland the Shell cannot restart, scans the extension directories once at login and imports each
+extension module once per process, so every code change used to end with "log out and back in". The `local` module
+`shell-hot-reload` installs the permanent **host** extension `shell-hot-reload@ubuntu-tweaks`
+(`gnome-extensions/shell-hot-reload@ubuntu-tweaks`); `ubuntu_tweaks/hot_reload.py` is its client. The evidence for the
+design, the measurements and the list of what stays non-hot-updatable are in
+[`docs/shell-hot-reload.md`](../shell-hot-reload.md).
+
+- **Interface.** The host owns `org.ubuntu_tweaks.ShellHotReload` on the session bus (object
+  `/org/ubuntu_tweaks/ShellHotReload`, interface `org.ubuntu_tweaks.ShellHotReload1`, read-only property `Protocol`,
+  now 1). Every method answers one JSON string. `Scan()` loads the extension directories the Shell has not seen, in
+  the user's extensions directory and in the system ones the Shell itself reads (`$XDG_DATA_DIRS`: a package such as
+  gsconnect fills them while the Shell runs), and enables one the user's `enabled-extensions` lists; `Reload(uuid)`
+  disables, unloads and loads again an extension the Shell knows, through a fresh module path so the new code, schema
+  and stylesheet are read; `State(uuid)` gives the Shell's state, `degraded` and `stale`: true when a file of the
+  extension, or the link that is the extension's directory, changed (ctime or mtime, so a package install, a
+  relink or a copy that kept its mtime counts) after the code in the session was loaded. No method takes a path or
+  evaluates code: a call names an extension by its uuid (a plain file name), and the directory is the one the Shell
+  already uses for it, or a child of a directory the Shell reads at login (the system ones are root-owned). Calls are
+  served one at a time.
+- **Degrade.** `enable()` checks the private `ExtensionManager` members it uses; when a Shell release renamed one, every
+  mutating method answers with the exact name, `State` reports it as `degraded`, and the planner asks for a login with
+  that reason.
+- **Planner.** `apply --commit` (so `init`, `update` and the autoheal timer, which end in it) runs `hot_reload.sync`
+  after the plan, for every extension the enabled modules install (a `local` / `submodule` module's `metadata.json`
+  uuid, a `builtin` module's `[extension] enable`), whatever `--only` selects: what is reloaded is decided by the
+  files' times, not by this run's plan, so `update --only X` still brings in the code the pull changed elsewhere (a
+  module's unreadable `metadata.json` is skipped unless the module is selected). The login text for "the extension code
+  this run installed" counts only a link or submodule action that finished. It reads `Protocol` first (a host of another protocol is left
+  alone), calls `State` for each uuid, `Scan` once only when one is unknown to the Shell, and `Reload` for a `stale`
+  one, or one the host flags `retry` (enabled, in `ERROR`, and the host's last load of it did not end in `ERROR`: it failed
+  at login, or the Shell's own disable/enable broke a good one; each reload keeps a copy of the code in memory, so a
+  still-broken extension is reloaded again only when its files change). The state of each extension is read again after
+  anything was loaded or reloaded, because a reload makes the Shell disable and enable the extensions loaded after it.
+  While the screen is locked the host loads nothing and the run lists the extensions as "not reloaded now (nothing is
+  wrong)": not a failure and not a login It prints one line per
+  extension that was loaded or reloaded and per one that needs a login. An extension the Shell holds in `ERROR` or
+  `OUT_OF_DATE` (found at login, or after a load), or skipped for a reason a login would not change (a session-mode
+  uuid, a broken `metadata.json`), is a **failure of the run**, reported on every run until the Shell runs it: it is
+  in the Failed block with the Shell's message, in the run journal (`finish` explains it), and the run exits 7. When
+  the run loaded or reloaded something, the steps that waited for "the Shell has loaded the replacement" (the Ubuntu
+  dock stays on until the new dock runs) are tried again from a rebuilt plan when the replacement was loaded or reloaded
+  and is ACTIVE, so the old dock goes off in the same run that starts the new one (never while the new one is in ERROR). A host
+  that does not answer one call in 90 s counts as gone for the rest of the run: what is known to be current stays so,
+  the rest is listed as needing a login instead of queueing behind it. `update` prints nothing of its own: the child
+  `apply` sees what the pull changed. A preview never calls the host.
+- **A host that ran at login but is not on the bus yet** (the Shell takes the bus name asynchronously after `enable()`;
+  autoheal runs while the session starts, and a run may have just switched the host back on) is waited for, up to 10
+  seconds, before anything is concluded.
+- **A login is asked for, with the exact reason, only when** the host is not in the session and was installed after
+  it started (the first install: this login also loads the host), the host itself changed (an extension cannot reload
+  itself), the host speaks another protocol, is degraded or stopped answering, a user copy shadows a loaded system
+  extension, or a uuid has characters the host refuses. In every case without a working host, an extension directory
+  (user or system) with a file or link changed after the Shell started, or a link of an extension module created by
+  this run, is what is named; extensions that did not change are not listed. Two cases are not a login: a host module
+  switched off in the profile (the text says to enable it), and a host that is not installed because the run left its
+  module out (`--only`) or its link failed (the text says to run `apply --commit` without `--only`).
+- **A host that does not run although it was installed before the session started** (switched off with
+  `disable-user-extensions`, out of date for this Shell, or in `ERROR`) is one failure of the run, naming it and
+  pointing to `gnome-extensions info shell-hot-reload@ubuntu-tweaks`; another login would not change it, so the
+  extensions that changed are listed as waiting for the login without a second failure each.
+- **Shell and mutter packages.** The running Shell keeps the files it started with. After the plan, `/proc/<pid>/maps`
+  of the user's `gnome-shell` (not a nested `--headless` one) is read; when it maps a replaced (`(deleted)`) Shell,
+  mutter, GJS or mozjs library (matched by file name), `apply` prints once that a session restart is the only way to
+  run the upgrade and that it never restarts the Shell itself. GNOME Shell 50.1 has no `--replace`, and the Wayland
+  compositor is the session, so no session-preserving restart exists (`docs/shell-hot-reload.md`).
+- **Finish.** The module's `hot-reload-login` step lists the one login until the host owns its bus name.
+- **Tests.** `tests/test_hot_reload.py` (the contract against a fake host, the rules without a host, the restart
+  note), `tests/test_hot_reload_finish.py`, the wiring in `tests/test_apply_commands.py`; the real Shell is exercised by
+  `scripts/nested-hot-reload.sh` (a new directory discovered, new code, schema and stylesheet live after a reload, a
+  broken edit reported and recovered, 20 reloads of each of five real extensions with a clean log and no growth of
+  signal handlers or actors beyond what the Shell's own off/on of the same extension does; an extension with a known
+  leak of its own is listed with its ticket and held to that bound).
 
 ### Quick Look (`quicklook`)
 
@@ -2280,7 +2362,7 @@ Elsewhere: `apply` preview = *What will change* with a summary line, per action 
 `[sudo, skipped: --no-sudo]`), the description, a dim `why:` (`Action.why()`, default from the kind) and
 the module, a footer saying plainly that nothing changed and which command applies it; `apply --commit`
 prints `[3/21] → <what>` before and `[3/21] ✓ done` after each action, then a *Summary* (changed / need
-you / skipped), the re-login hint, the skipped root actions and the *Manual steps* block with how to
+you / skipped), the Shell reload report, the skipped root actions and the *Manual steps* block with how to
 finish each. `init` numbers its two steps (`Step 1/2: check required tools`, `Step 2/2: apply the plan`)
 and ends with the same Manual steps block; `doctor` is a table of ✓/…/✗ rows with why each tool is
 needed; `update`, `list`, `machine`, `bundles`, `capture` (summary block colored, plus a legend of the

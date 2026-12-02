@@ -57,7 +57,7 @@ class DockGateTests(Scenario):
         self.assertIn("waits until the shell has loaded hyper", action.describe())
         result = plan.execute()
         self.assertEqual(len(result.manual), 2 - 1)  # the disable only; the enable ran
-        self.assertIn("stays enabled until the shell has loaded hyper", result.manual[0][1])
+        self.assertIn("stays enabled until the running shell has loaded hyper", result.manual[0][1])
         self.assertNotIn(CONFLICT, toggle.user_list(self.backend_, toggle.DISABLED))
 
     def test_the_dock_is_disabled_once_the_shell_knows_the_replacement(self) -> None:

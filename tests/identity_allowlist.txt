@@ -10,6 +10,7 @@
 README.md | project reference: the project's own repository URL and the bundled hyperdock extension
 docs/specs/mac-dock.md | project reference: issue links, the hyperdock repository, verbatim requests
 docs/specs/ubuntu-tweak-cli.md | project reference: the project's issue links; tool reference: author-published tools; verbatim requests
+docs/shell-hot-reload.md | project reference: the project's issue link
 gnome-extensions/english-in-overview@ultra/metadata.json | live extension uuid, kept on purpose: renaming it needs a migration (ticket for a neutral uuid)
 modules/english-in-overview/module.toml | path of the extension directory named by its live uuid (see metadata.json)
 modules/firefox-autologin/firefox-autologin | tool reference: the passwords-app extension id
@@ -25,7 +26,9 @@ modules/passwords-app/module.toml | tool reference: default [source] repo of pas
 modules/passwords-app/passwords-app | tool reference: passwords-app's bus name, object path, native host and extension id
 modules/passwords-app/tests/test_passwords_app.py | tool reference: the same identifiers in expectations
 scripts/bootstrap.sh | project reference: default URL of the project's own repository
+scripts/nested-hot-reload.sh | project reference: the live uuid of the bundled hyperdock extension and the project's issue link
 scripts/integration.sh | live extension uuid of english-in-overview (see its metadata.json)
 ubuntu_tweaks/panels.toml | tool reference: dconf path of passwords-app's settings, a panel rule
 ubuntu_tweaks/show/descriptions_ru.toml | tool reference: explanations of passwords-app's settings keys
 tests/golden/init_empty_machine.txt | tool reference: the default [source] repo URLs of passwords-app and firefox-passkey-qr shown in the init preview
+tests/nested/hot_reload_scenario.py | project reference: the project's issue link of a known leak

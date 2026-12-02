@@ -5,8 +5,9 @@ Accessed via: ``bin/ubuntu-tweak update``.
 With ``--commit``: ``git pull --ff-only`` of the umbrella checkout, ``git submodule update --init
 --recursive`` (the only command that moves a submodule that is checked out at another commit),
 then ``apply --commit`` in a **fresh interpreter** (the pull may have changed this very package),
-carrying over ``--machine``, ``--profile`` and ``--only``; the re-login hint is printed when the pull
-or the submodule update changed anything. The child ``apply --commit`` obtains root itself, once, before its
+carrying over ``--machine``, ``--profile`` and ``--only``. The child ``apply`` loads the code the pull changed into the
+running Shell (``hot_reload``) and says, per extension, what it did or why a login is needed; ``update`` prints no hint of
+its own. The child ``apply --commit`` obtains root itself, once, before its
 first root action (``elevation``); its exit code, 6 included, is ``update``'s. Without ``--commit`` it prints
 the two git commands it would run and the ``apply`` preview of the *current* checkout (what the plan will be after the pull is not
 knowable before it). A tree that is not a git checkout (a tarball or a copied directory: no ``.git``)
@@ -21,7 +22,6 @@ import argparse
 from ubuntu_tweaks import ui
 from ubuntu_tweaks.commands._support import apply_command
 from ubuntu_tweaks.context import Context
-from ubuntu_tweaks.extension import RELOGIN_HINT
 from ubuntu_tweaks.process import run as run_command, run_streamed
 
 PULL = ("git", "pull", "--ff-only")
@@ -39,13 +39,6 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
 
 def _is_git_checkout(ctx: Context) -> bool:
     return (ctx.repo_root / ".git").exists()  # a directory, or a file in a worktree or submodule
-
-
-def _code_state(ctx: Context) -> str:
-    """HEAD plus the commit of every submodule: changes whenever the code does."""
-    repo = ["git", "-C", str(ctx.repo_root)]
-    head = run_command([*repo, "rev-parse", "HEAD"], capture=True)
-    return head + run_command([*repo, "submodule", "status"], capture=True)
 
 
 def _note(text: str, *, kind: str = "info") -> None:
@@ -78,14 +71,10 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     if not _is_git_checkout(ctx):
         _note(f"{ctx.repo_root} is not a git checkout: skipping the pull and the submodule update.", kind="manual")
         return run_streamed(apply_command(ctx, no_sudo=args.no_sudo))
-    before = _code_state(ctx)
     if ui.rich():
         _note(f"Step 1/2: {' '.join(PULL)}; {' '.join(SUBMODULES)}")
     run_command(PULL, cwd=ctx.repo_root)
     run_command(SUBMODULES, cwd=ctx.repo_root)
     if ui.rich():
         _note("Step 2/2: apply --commit with the updated code")
-    code = run_streamed(apply_command(ctx, no_sudo=args.no_sudo))
-    if _code_state(ctx) != before:
-        _note(RELOGIN_HINT, kind="manual")
-    return code
+    return run_streamed(apply_command(ctx, no_sudo=args.no_sudo))
