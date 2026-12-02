@@ -2,4 +2,9 @@ description = "Switches the keyboard layout to us whenever the launcher opens"
 
 [source]
 kind = "local"
-path = "gnome-extensions/english-in-overview@ultra"
+path = "gnome-extensions/english-in-overview@ubuntu-tweaks"
+
+# The extension first shipped under an author-specific uuid: apply drops that uuid from enabled-extensions and removes
+# the stale symlink into this repo; the toggle and link planners then enable and link the neutral uuid.
+[[migrations]]
+from_uuid = "english-in-overview@ultra"

@@ -73,6 +73,15 @@ class ProfileModuleTests(TempDirCase):
         self.engine("alpha")
         self.assertEqual([m.name for m in self.context().manifests()], ["alpha"])
 
+    def test_a_context_reads_the_modules_once_until_it_is_told_to_reload(self) -> None:
+        self.engine("alpha")
+        ctx = self.context()
+        first = ctx.manifests()
+        self.mine("beta")
+        self.assertIs(ctx.manifests(), first)  # every planner and check asks: the disk is read once per command
+        ctx.reload()
+        self.assertEqual([m.name for m in ctx.manifests()], ["alpha", "beta"])
+
     def test_a_profile_that_does_not_exist_supplies_no_modules(self) -> None:
         self.engine("alpha")
         absent = Profile(self.tmp / "no-profile", "box")

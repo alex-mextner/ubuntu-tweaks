@@ -3,10 +3,14 @@ extras and the ssh runner. No live system access: the backend is a FakeBackend, 
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
+import os
 import re
+import unicodedata
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 from tests.util import TempDirCase, no_dotfiles_discovery
@@ -19,7 +23,7 @@ from ubuntu_tweaks.show.catalog import KeyMeta, StaticCatalog
 from ubuntu_tweaks.show.collect import collect_panels
 from ubuntu_tweaks.show.descriptions import load_descriptions
 from ubuntu_tweaks.show.html_page import render_html
-from ubuntu_tweaks.show.model import HIDDEN, Report
+from ubuntu_tweaks.show.model import HIDDEN, PanelSection, Report
 from ubuntu_tweaks.show.render import render_markdown, render_text
 from ubuntu_tweaks.show.system import ModuleState, collect_extras, describe_monitors, parse_mimeapps
 from ubuntu_tweaks.show.values import (
@@ -29,6 +33,7 @@ from ubuntu_tweaks.show.values import (
     format_duration_ms,
     humanize,
     normalize_color,
+    visible,
 )
 
 SECRET = (
@@ -416,7 +421,11 @@ class ExtrasTests(unittest.TestCase):
         self.assertEqual(counts["apt: установлено всего"], ("нет данных",))
 
     def test_autostart_entries_show_state_not_commands(self) -> None:
-        listing = "./a.desktop:Seen=1\n./a.desktop:Name=Alpha\n./b.desktop:Seen=1\n./b.desktop:Name=Beta\n./b.desktop:Hidden=true\n./c.desktop:Seen=1\n"
+        listing = (
+            "./a.desktop:Seen=1\n./a.desktop:[Desktop Entry]\n./a.desktop:Name=Alpha\n"
+            "./b.desktop:Seen=1\n./b.desktop:[Desktop Entry]\n./b.desktop:Name=Beta\n./b.desktop:Hidden=true\n"
+            "./c.desktop:Seen=1\n"
+        )
 
         def run(argv):
             return listing if argv[:2] == ["sh", "-c"] and ".config/autostart" in argv[2] else None
@@ -444,7 +453,8 @@ class SshRunnerTests(unittest.TestCase):
         self.assertEqual(argv[7:], ["alice@host", "cat '/a b'"])
 
     def test_failures_are_no_data(self) -> None:
-        with mock.patch.object(ssh_module.subprocess, "run", return_value=mock.Mock(returncode=255, stdout="")):
+        failed = mock.Mock(returncode=255, stdout="", stderr="")
+        with mock.patch.object(ssh_module.subprocess, "run", return_value=failed):
             self.assertIsNone(ssh_module.ssh_runner("host")(["true"]))
         with mock.patch.object(ssh_module.subprocess, "run", side_effect=OSError):
             self.assertIsNone(ssh_module.ssh_runner("host")(["true"]))
@@ -589,6 +599,265 @@ class RobustnessTests(TempDirCase):
             with self.assertRaises(CommandError):
                 show_command.run(mock.Mock(), args)
         self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+
+    def test_a_schema_default_that_is_private_hides_the_row(self) -> None:
+        backend = FakeBackend(
+            [FakeSchema("org.example.leaky", {"endpoint": FakeKey("s", f"'{SECRET}'")}, "/org/example/leaky/")]
+        )
+        backend.set_user("org.example.leaky", None, "endpoint", "'https://example.org'")  # harmless user value
+        panels, _, counts = collect_panels(
+            user={"org/example/leaky": {"endpoint": "'https://example.org'"}},
+            override={},
+            backend=backend,
+            catalog=StaticCatalog({}),
+            rules=load_rules(),
+            texts=load_descriptions(),
+        )
+        (row,) = panels[0].rows
+        self.assertEqual((row.hidden, row.value, row.default), (True, (HIDDEN,), (HIDDEN,)))
+        self.assertEqual(counts["hidden"], 1)
+        report = Report("t", "локально", "changed", panels, (), counts)
+        for text in (render_text(report), render_markdown(report), render_html(report)):
+            self.assertNotIn(SECRET, text)
+
+    def test_a_non_finite_number_of_seconds_or_minutes_is_text_not_a_crash(self) -> None:
+        for unit in ("seconds", "minutes"):
+            for number in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(unit=unit, number=number):
+                    (line,) = humanize(number, ValueSpec(unit)).lines
+                    self.assertIn(f"{number:g}", line)
+                    self.assertIn("не конечное число", line)
+
+    def test_the_report_is_written_private_even_when_fchmod_fails_and_closes_the_fd(self) -> None:
+        from ubuntu_tweaks.commands import show as show_command
+        from ubuntu_tweaks.process import CommandError
+
+        panels, untouched, counts = scenario()
+        report = Report("t", "локально", "changed", panels, (), counts, untouched)
+        args = mock.Mock(format="html", output=str(self.tmp / "chmod.html"))
+        opened: list[int] = []
+        real_open = show_command.os.open
+
+        def recording_open(*call_args, **call_kwargs) -> int:
+            descriptor = real_open(*call_args, **call_kwargs)
+            opened.append(descriptor)
+            return descriptor
+
+        with (
+            mock.patch.object(show_command, "build", return_value=report),
+            mock.patch.object(show_command.os, "open", side_effect=recording_open),
+            mock.patch.object(show_command.os, "fchmod", side_effect=PermissionError(1, "Operation not permitted")),
+            self.assertRaises(CommandError),
+        ):
+            show_command.run(mock.Mock(), args)
+        (descriptor,) = opened
+        with self.assertRaises(OSError):
+            os.fstat(descriptor)  # closed: the descriptor does not leak
+
+
+def control_report() -> Report:
+    """A report built from a fake dump whose values, key name and system strings carry terminal control bytes."""
+    evil = "\x1b[2Jboom\nline2\r\x9b31m\u202e"
+    panels, untouched, counts = collect_panels(
+        user={"org/example/app": {"greeting": f"'{evil}'", f"na{chr(27)}me": "1"}},
+        override={},
+        backend=scenario_backend(),
+        catalog=StaticCatalog({}),
+        rules=load_rules(),
+        texts=load_descriptions(),
+    )
+    listing = f"./a.desktop:Seen=1\n./a.desktop:[Desktop Entry]\n./a.desktop:Name={evil}\n"
+    extras = collect_extras(
+        lambda argv: listing if argv[:2] == ["sh", "-c"] and ".config/autostart" in argv[2] else None, None
+    )
+    return Report(f"host{evil}", "локально", "changed", panels, extras, counts, untouched)
+
+
+class ControlCharacterTests(unittest.TestCase):
+    def test_no_renderer_prints_a_raw_control_character(self) -> None:
+        report = control_report()
+        for name, render in (("text", render_text), ("md", render_markdown), ("html", render_html)):
+            with self.subTest(format=name):
+                out = render(report)
+                raw = {char for char in out if unicodedata.category(char) == "Cc" or char in "\u2028\u2029\u202e"}
+                self.assertLessEqual(raw, {"\n"})
+                self.assertIn("\\x1b[2Jboom\\nline2\\r\\x9b31m\\u202e", out)  # visibly escaped, not dropped
+
+    def test_markdown_labels_titles_and_explanations_cannot_inject_markup(self) -> None:
+        report = control_report()
+        for label in ("<img src=x onerror=1>", "[x](javascript:alert(1))"):
+            entry = replace(report.extras[0].entries[0], label=label)
+            section = replace(report.extras[0], title=label, about=label, entries=(entry,))
+            hostile = replace(report, extras=(section,), untouched=(label,))
+            out = render_markdown(hostile)
+            with self.subTest(label=label):
+                prose = re.sub(r"`[^`]*`", "", out)  # code spans are literal; the rest must carry no live markup
+                self.assertIsNone(re.search(r"(?<!\\)[<\[]", prose), prose)
+
+    def test_markdown_row_title_and_path_cannot_close_their_code_span(self) -> None:
+        report = control_report()
+        hostile_key = "k`<img src=x onerror=1>`"
+        panel = report.panels[0]
+        row = replace(panel.rows[0], key=hostile_key, path=f"/org/x/{hostile_key}/")
+        hidden = replace(row, hidden=True, path=f"…/{hostile_key}", value=(HIDDEN,), masked=(True,))
+        hostile = replace(report, panels=(replace(panel, rows=(row, hidden)),))
+        out = render_markdown(hostile)
+        prose = re.sub(r"`[^`\n]*`", "", out)
+        self.assertIsNone(re.search(r"(?<!\\)[<\[]", prose), prose)
+        self.assertNotIn("`<img", out)
+
+    def test_visible_escapes_only_control_characters(self) -> None:
+        self.assertEqual(visible("Привет, мир — ok\t"), "Привет, мир — ok\\t")
+        self.assertEqual(visible("a\x07b"), "a\\x07b")
+
+
+class CommandHardeningTests(unittest.TestCase):
+    def _args(self, **overrides) -> argparse.Namespace:
+        fields = {"panel": None, "ssh": None, "ssh_option": [], "all": False, "format": "text", "output": None}
+        return argparse.Namespace(**{**fields, **overrides})
+
+    def test_panel_is_validated_against_the_rules_panel_ids(self) -> None:
+        from ubuntu_tweaks.commands import show as show_command
+
+        with self.assertRaises(ConfigError) as caught:
+            show_command.build(mock.Mock(), self._args(panel="nope"))
+        message = str(caught.exception)
+        for known in (*load_rules().panels, "other"):
+            self.assertIn(known, message)
+
+    def test_ssh_option_without_ssh_is_invalid_config(self) -> None:
+        from ubuntu_tweaks.commands import show as show_command
+
+        with self.assertRaises(ConfigError) as caught:
+            show_command.build(mock.Mock(), self._args(ssh_option=["StrictHostKeyChecking=no"]))
+        self.assertIn("--ssh-option needs --ssh", str(caught.exception))
+
+    def test_a_failed_dconf_probe_reports_what_ssh_said(self) -> None:
+        from ubuntu_tweaks.commands import show as show_command
+        from ubuntu_tweaks.process import CommandError
+
+        failed = mock.Mock(returncode=255, stdout="", stderr="alice@host: Permission denied (publickey).\x1b[2J\n")
+        with (
+            mock.patch.object(ssh_module.subprocess, "run", return_value=failed),
+            self.assertRaises(CommandError) as caught,
+        ):
+            show_command.build(mock.Mock(), self._args(ssh="alice@host"))
+        message = str(caught.exception)
+        self.assertIn("Permission denied (publickey).", message)
+        self.assertNotIn("\x1b", message)
+        self.assertIn("`dconf dump /` failed по ssh alice@host", message)
+
+    def test_a_silent_ssh_failure_names_the_exit_status(self) -> None:
+        runner = ssh_module.ssh_runner("host")
+        with mock.patch.object(ssh_module.subprocess, "run", return_value=mock.Mock(returncode=255, stderr="")):
+            self.assertIsNone(runner(["true"]))
+        self.assertEqual(runner.last_error, "exit status 255")
+
+    def test_last_error_describes_only_the_latest_call(self) -> None:
+        runner = ssh_module.ssh_runner("host")
+        with mock.patch.object(ssh_module.subprocess, "run", return_value=mock.Mock(returncode=255, stderr="")):
+            runner(["true"])
+        with mock.patch.object(ssh_module.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="ok")):
+            self.assertEqual(runner(["true"]), "ok")
+        self.assertEqual(runner.last_error, "")
+
+
+class FoldedRowTests(unittest.TestCase):
+    def _fold(self, users: dict[str, str | None], overrides: dict[str, str], show_all: bool = True):
+        """Four instances of one relocatable key; ``users`` gives each letter's user text (None: none)."""
+        backend = scenario_backend()
+        user: dict[str, dict[str, str]] = {}
+        for letter, text in users.items():
+            path = f"/org/gnome/desktop/notifications/application/{letter}/"
+            if text is not None:
+                backend.set_user("org.gnome.desktop.notifications.application", path, "application-id", text)
+                user[path.strip("/")] = {"application-id": text}
+        override = {
+            f"org/gnome/desktop/notifications/application/{letter}": {"application-id": text}
+            for letter, text in overrides.items()
+        }
+        panels, _, counts = collect_panels(
+            user=user,
+            override=override,
+            backend=backend,
+            catalog=StaticCatalog({}),
+            rules=load_rules(),
+            texts=load_descriptions(),
+            show_all=show_all,
+        )
+        (row,) = (row for panel in panels for row in panel.rows if row.key == "application-id")
+        return row, counts
+
+    def test_a_folded_row_with_one_hidden_instance_counts_as_hidden(self) -> None:
+        row, counts = self._fold({"a": f"'{SECRET}'", "b": "'b.desktop'", "c": "'c.desktop'", "d": "'d.desktop'"}, {})
+        self.assertTrue(row.hidden)
+        self.assertEqual(counts["hidden"], 1)
+        self.assertEqual(row.value[0], HIDDEN)
+        self.assertNotIn(SECRET, "".join(row.value + row.default))
+
+    def test_only_the_hidden_lines_of_a_folded_row_are_masked_in_the_html(self) -> None:
+        row, _ = self._fold({"a": f"'{SECRET}'", "b": "'b.desktop'", "c": "'c.desktop'", "d": "'d.desktop'"}, {})
+        self.assertEqual(row.masked, (True, False, False, False))
+        self.assertFalse(row.default_masked)
+        counts = {"keys": 1, "changed": 1, "override": 0, "default": 0, "hidden": 1, "no-schema": 0}
+        report = Report("host", "локально", "changed", (PanelSection("p", "P", "", (row,)),), (), counts)
+        self.assertEqual(render_html(report).count('<li class="hidden">'), 1)
+
+    def test_a_folded_row_takes_the_strongest_status_of_its_instances(self) -> None:
+        same = {letter: "''" for letter in "abd"}  # a user value equal to the schema default: status "default"
+        row, _ = self._fold({**same, "c": None}, {"c": "'x.desktop'"})
+        self.assertEqual(row.status, "override")  # not members[0].status, which is "default"
+        row, _ = self._fold({**same, "c": "'x.desktop'"}, {"a": "'y.desktop'"})
+        self.assertEqual(row.status, "changed")
+        row, _ = self._fold({letter: "''" for letter in "abcd"}, {})
+        self.assertEqual(row.status, "default")
+
+
+class SystemSectionHardeningTests(unittest.TestCase):
+    def test_autostart_reads_only_the_desktop_entry_group(self) -> None:
+        listing = (
+            "./a.desktop:Seen=1\n./a.desktop:[Desktop Entry]\n./a.desktop:Name=Alpha\n"
+            "./a.desktop:[Desktop Action new-window]\n./a.desktop:Name=Open a new window\n./a.desktop:Hidden=true\n"
+            "./b.desktop:Seen=1\n./b.desktop:[Desktop Action first]\n./b.desktop:Name=Not the entry\n"
+            "./b.desktop:[Desktop Entry]\n./b.desktop:Hidden=true\n"
+        )
+
+        def run(argv):
+            return listing if argv[:2] == ["sh", "-c"] and ".config/autostart" in argv[2] else None
+
+        shown = {entry.label: entry.lines for entry in collect_extras(run, None)[0].entries}
+        self.assertEqual(shown["Alpha"], ("a.desktop: включён",))  # an action's Hidden=true does not disable it
+        self.assertEqual(shown["b.desktop"], ("b.desktop: выключен",))  # an action's Name= is not the entry's name
+        self.assertNotIn("Open a new window", shown)
+        self.assertNotIn("Not the entry", shown)
+
+    def test_the_autostart_probe_asks_for_group_headers(self) -> None:
+        seen: list[list[str]] = []
+        collect_extras(lambda argv: seen.append(list(argv)), None)
+        probe = next(argv[2] for argv in seen if argv[:2] == ["sh", "-c"] and ".config/autostart" in argv[2])
+        self.assertIn("\\[", probe)
+
+    def test_locale_overrides_on_continuation_lines_are_kept(self) -> None:
+        status = (
+            "   System Locale: LANG=en_US.UTF-8\n"
+            "                  LC_TIME=sr_RS.UTF-8\n"
+            "                  LC_NUMERIC=de_DE.UTF-8\n"
+            "       VC Keymap: us\n"
+            "      X11 Layout: us,ru\n"
+        )
+        system = collect_extras(fake_runner({"localectl status": status}), None)[1]
+        values = {entry.label: entry.lines for entry in system.entries}
+        self.assertEqual(
+            values["Язык системы (locale)"], ("LANG=en_US.UTF-8", "LC_TIME=sr_RS.UTF-8", "LC_NUMERIC=de_DE.UTF-8")
+        )
+        self.assertEqual(values["Раскладки X11"], ("us,ru",))
+
+    def test_an_absent_or_non_finite_monitor_rate_is_left_out(self) -> None:
+        for replacement in ("", "<rate>nan</rate>", "<rate>inf</rate>", "<rate>-inf</rate>", "<rate></rate>"):
+            with self.subTest(replacement=replacement):
+                (monitor, _disabled) = describe_monitors(MONITORS.replace("<rate>60.0</rate>", replacement))
+                self.assertIn("2560×1600, масштаб 2", monitor)
+                self.assertNotIn("Гц", monitor)
 
 
 if __name__ == "__main__":

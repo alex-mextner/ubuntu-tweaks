@@ -37,7 +37,7 @@ Public API:
   file (no symlink at the end), owned by ``uid``, at most ``limit`` bytes; anything else is ``ModuleError``.
 - ``keyring_secret(process, purpose) -> str | None``: ``secret-tool lookup application ubuntu-tweaks
   purpose <purpose>``; None when absent, empty or ``secret-tool`` is missing. Never printed or logged.
-- ``main(module, argv, *, out, err) -> int``: the ``check`` / ``status`` / ``plan`` / ``install`` dispatcher
+- ``main(module, argv, *, out, err) -> int``: the ``check`` / ``status`` / ``plan`` / ``install`` / ``outlook`` dispatcher
   (``--check`` and ``--dry-run`` are accepted as ``check`` and ``plan``);
   ``Module.plan()`` (default: nothing) is the read-only preview of what ``install`` will do.
 - ``RootedModule(root, *, backup_dir, is_root, clock=None)``: ``Module`` subclass for a module that writes under a
@@ -83,7 +83,7 @@ EXIT_TEMPFAIL = 75
 
 CONFIG_ENV = "UBUNTU_TWEAK_MODULE_CONFIG"
 ALIASES = {"--check": "check", "--dry-run": "plan"}
-USAGE = "usage: {name} check|status|plan|install"
+USAGE = "usage: {name} check|status|plan|install|outlook"
 KEYRING_APPLICATION = "ubuntu-tweaks"
 # What apt-get may not ask for or wait for: debconf, needrestart's dialog and restart, apt-listchanges' pager.
 APT_ENVIRONMENT = {
@@ -139,6 +139,10 @@ class Module(ABC):
     def plan(self) -> list[str]:
         """What ``install`` is going to do, one line each; read-only. Default: nothing to add to the action line."""
         return []
+
+    def outlook(self) -> str | None:
+        """One line ``ubuntu-tweak status`` shows for the module (what it is going to do next), or ``None``."""
+        return None
 
 
 class RootedModule(Module):
@@ -313,7 +317,7 @@ def keyring_secret(process: Process, purpose: str) -> str | None:
 def main(module: Module, argv: Sequence[str], *, out: TextIO, err: TextIO) -> int:
     script = module.name
     words = [ALIASES.get(word, word) for word in argv]
-    if len(words) != 1 or words[0] not in ("check", "status", "plan", "install"):
+    if len(words) != 1 or words[0] not in ("check", "status", "plan", "install", "outlook"):
         err.write(USAGE.format(name=script) + "\n")
         return EXIT_USAGE
     command = words[0]
@@ -323,6 +327,11 @@ def main(module: Module, argv: Sequence[str], *, out: TextIO, err: TextIO) -> in
             return EXIT_OK
         if command == "plan":
             for line in module.plan():
+                out.write(line + "\n")
+            return EXIT_OK
+        if command == "outlook":
+            line = module.outlook()
+            if line:
                 out.write(line + "\n")
             return EXIT_OK
         findings = module.findings()

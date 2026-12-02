@@ -14,7 +14,9 @@ from ubuntu_tweaks.context import REPO_ROOT
 
 ALLOWLIST = Path(__file__).with_name("identity_allowlist.txt")
 EXEMPT = {"LICENSE", "tests/identity_allowlist.txt", "tests/test_no_identity.py"}
-IDENTIFIERS = re.compile(r"alex-mextner|mextner|\bultra\b|hyperide|65\.21\.40\.51|ubuntu-pc|invntrm", re.IGNORECASE)
+IDENTIFIERS = re.compile(
+    r"alex-mextner|mextner|\balex\b|\bultra\b|ultrabricks|hyperide|65\.21\.40\.51|ubuntu-pc|invntrm", re.IGNORECASE
+)
 
 
 def tracked_files() -> list[str]:
@@ -79,4 +81,5 @@ class NoIdentityTests(unittest.TestCase):
     def test_the_scan_sees_identifiers(self) -> None:
         self.assertTrue(IDENTIFIERS.search("alex-mextner/.files"))
         self.assertTrue(IDENTIFIERS.search("/home/ultra/x"))
-        self.assertFalse(IDENTIFIERS.search("cultural result"))
+        self.assertTrue(IDENTIFIERS.search('owner = "alex"'))
+        self.assertFalse(IDENTIFIERS.search("cultural result, alexa"))

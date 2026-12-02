@@ -8,7 +8,7 @@ init --commit would first install: sudo apt-get install -y dconf-cli libglib2.0-
 apply:
 machine: home (overlay <tmp>/profile/machines/home)
 profile: <tmp>/profile
-Plan: 30 action(s) to run, 2 already satisfied, 7 need root
+Plan: 29 action(s) to run, 3 already satisfied, 7 need root
   1. [sudo] [package] apt: install curl, wget, ca-certificates, git, gnupg, openssh-client, zsh, build-essential, procps, file, zip, unzip, 7zip, xz-utils, bzip2, jq, libsecret-tools, wl-clipboard, xclip, xsel, gh (after apt-get update) [base-tools, clipboard, git-gh, zsh]
   2. [sudo] [login-shell] chsh: set the login shell of alice to /usr/bin/zsh (now unknown)
   3. [gh-login] needs manual: gh auth login (no [git] token_ref set in profile.toml; run `gh auth login`, or set `[git] token_ref` to a keychain item holding a token)
@@ -25,12 +25,12 @@ Plan: 30 action(s) to run, 2 already satisfied, 7 need root
  13. [compile-schemas] compile schemas in <tmp>/repo/gnome-extensions/hyperdock/schemas
  14. [sudo] [package] apt: install gnome-shell-extension-gsconnect, python3-nautilus, sshfs, gnome-sushi, gstreamer1.0-libav (after apt-get update) [gsconnect, quicklook]
  15. [sudo] [system-module] run ssh-server: sudo -- modules/ssh-server/ssh-server install
- 16. [system-module] run passwords-app: env 'UBUNTU_TWEAK_MODULE_CONFIG={"repo":"https://github.com/alex-mextner/passwords-app.git"}' modules/passwords-app/passwords-app install
+ 16. [system-module] run passwords-app: modules/passwords-app/passwords-app install [options: repo]
  17. [sudo] [system-module] run passwords-app-polkit: sudo -- modules/passwords-app-polkit/passwords-app-polkit install
  18. [system-module] run firefox: modules/firefox/firefox install
  19. [sudo] [system-module] run firefox-policy: sudo -- modules/firefox-policy/firefox-policy install
  20. [system-module] run firefox-autologin: modules/firefox-autologin/firefox-autologin install
- 21. [system-module] run firefox-passkey-qr: env 'UBUNTU_TWEAK_MODULE_CONFIG={"repo":"https://github.com/alex-mextner/firefox-passkey-qr.git"}' modules/firefox-passkey-qr/firefox-passkey-qr install
+ 21. [system-module] run firefox-passkey-qr: modules/firefox-passkey-qr/firefox-passkey-qr install [options: repo]
         would install firefox-passkey-qr
  22. [system-module] run rig: modules/rig/install.sh
         would install rig
@@ -39,10 +39,9 @@ Plan: 30 action(s) to run, 2 already satisfied, 7 need root
  25. [cli-link] link ~/.local/bin/ubuntu-tweak -> <tmp>/repo/bin/ubuntu-tweak
  26. [link] link ~/.config/ubuntu-tweaks-demo/config.toml -> files/.config/ubuntu-tweaks-demo/config.toml
  27. [enable] enable hyperdock (uuid known once the submodule is initialized)
- 28. [disable] disable ubuntu-dock@ubuntu.com (conflicts with module hyperdock)
- 29. [enable] enable gsconnect@andyholmes.github.io
- 30. [enable] enable allowlockedremotedesktop@kamens.us
+ 28. [enable] enable gsconnect@andyholmes.github.io
+ 29. [enable] enable allowlockedremotedesktop@kamens.us
 Warnings:
   git: user.name and user.email not set and nothing knows it (profile.toml [git], the dotfiles .gitconfig, gh): not an error, git only asks for it at your first commit. To fix it, set `[git] name` / `email` in profile.toml, or run `git config --global user.name ...` (`gh auth login` lets ubuntu-tweak take both from your GitHub account)
 Note: this plan installs extension code or schemas. Settings that depend on them are planned after those actions ran; `apply --commit` does that in the same invocation.
-Preview only, nothing was changed. Run with --commit to apply.
+Preview only, nothing was changed. Run `ubuntu-tweak init --commit` to apply.

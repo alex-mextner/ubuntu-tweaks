@@ -203,6 +203,56 @@ class RigInstall(unittest.TestCase):
             self.assertEqual(f.read(), "# my change\n")
         self.assertFalse(os.path.exists(os.path.join(self.dir, "NEWS")))
 
+    # -- the origin of an existing checkout -------------------------------------------------------
+    def clone_from_elsewhere(self):
+        """A checkout of ~/dev/rig-cli whose origin is another repository than the configured one."""
+        other = os.path.join(self.tmp, "elsewhere", "rig-cli.git")
+        os.makedirs(os.path.dirname(other))
+        git("clone", "-q", "--bare", self.work, other)
+        git("clone", "-q", other, self.dir)
+        return other
+
+    def test_an_existing_checkout_of_another_origin_is_a_manual_step_and_is_never_fetched(self):
+        other = self.clone_from_elsewhere()
+        with open(os.path.join(self.work, "NEWS"), "w") as f:
+            f.write("x\n")
+        git("add", "-A", cwd=self.work)
+        git("commit", "-q", "-m", "more", cwd=self.work)
+        git("push", "-q", self.origin, "HEAD:main", cwd=self.work)
+        git("push", "-q", other, "HEAD:main", cwd=self.work)
+        tracked = git("rev-parse", "origin/main", cwd=self.dir)
+        res = self.run_install()
+        self.assertEqual(res.returncode, 10, res.stdout + res.stderr)
+        self.assertIn(f"needs manual: {self.dir} has origin {other}, not {self.origin}", res.stderr)
+        self.assertIn("remote set-url origin", res.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "NEWS")))
+        self.assertEqual(git("rev-parse", "origin/main", cwd=self.dir), tracked)  # nothing was fetched
+        self.assertFalse(os.path.lexists(self.link))
+        self.assertEqual(self.calls(), [])
+
+    def test_plan_and_check_report_the_origin_mismatch_where_install_would_stop(self):
+        other = self.clone_from_elsewhere()
+        before = tree(self.home)
+        plan = self.run_install("--plan")
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertIn(f"needs manual: {self.dir} has origin {other}, not {self.origin}", plan.stdout)
+        self.assertNotIn("fast-forward", plan.stdout)
+        self.assertEqual(tree(self.home), before)
+        check = self.run_install("--check")
+        self.assertEqual(check.returncode, 3, check.stdout + check.stderr)
+        self.assertIn(f"drift: {self.dir} has origin {other}, not {self.origin}", check.stdout)
+
+    def test_a_checkout_cloned_from_another_spelling_of_the_repo_is_the_same_repository(self):
+        self.assertEqual(self.run_install().returncode, 0)
+        git("remote", "set-url", "origin", self.origin + "/", cwd=self.dir)
+        self.assertEqual(self.run_install().returncode, 0)
+        self.assertIn("fast-forward", self.run_install("--plan").stdout)
+
+    def test_a_checkout_on_disk_needs_no_repo_option_and_its_origin_is_not_judged(self):
+        self.clone_from_elsewhere()
+        res = self.run_install(options={"repo": ""})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
     # -- needs manual (exit 10) and failures -----------------------------------------------------
     def test_an_unreachable_repo_is_a_manual_step(self):
         res = self.run_install(options={"repo": os.path.join(self.tmp, "nope.git")})

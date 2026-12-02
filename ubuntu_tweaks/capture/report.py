@@ -10,8 +10,11 @@ Section order follows the contract: Settings, Files, Packages and System, Skippe
 ``unmapped`` bucket), Totals. ``verbose`` also lists entries already equal to the profile (``=``),
 already-linked files and every cache-state candidate.
 
-Public API: ``build_document(plan, *, machine, commit, verbose) -> Document``,
-``render_text(document)``, ``render_markdown(document)``, ``totals_line(plan)``.
+Every sentence comes from ``capture/wording.py``; ``build_document(..., lang=...)`` picks the language. The default
+(English) is what piped output and the markdown file use, so those stay byte-stable whatever ``--lang`` says.
+
+Public API: ``build_document(plan, *, machine, commit, verbose, lang="en") -> Document``,
+``render_text(document)``, ``render_markdown(document)``, ``totals_line(plan, wording)``.
 """
 
 from __future__ import annotations
@@ -24,7 +27,9 @@ from ubuntu_tweaks.capture.files_scan import AdoptedFile
 from ubuntu_tweaks.capture.plan import CapturePlan, refusals
 from ubuntu_tweaks.capture.rules import SKIP_CLASSES
 from ubuntu_tweaks.capture.settings_scan import KeyEntry
+from ubuntu_tweaks.capture.wording import Wording
 from ubuntu_tweaks.settings import path_to_section
+from ubuntu_tweaks.ui import REASON_LIMIT, clip
 
 _TEXT_CELL_WIDTH = 80
 _CLASS_ORDER = ("portable-config", "mixed", "secret-bearing", "cache-state")
@@ -68,6 +73,9 @@ class Document:
         self.blocks.append(Table(headers, tuple(rows)))
 
 
+_EN = Wording("en")
+
+
 def _plural(count: int, word: str) -> str:
     return f"{count} {word}{'' if count == 1 else 's'}"
 
@@ -76,40 +84,35 @@ def _destination(target: str, bundle: str, machine: str) -> str:
     return f"settings/{bundle}.ini" if target == "shared" else f"machines/{machine}/settings/{bundle}.ini"
 
 
-_FLAG_NOTE = {
-    "path": "absolute path",
-    "override": "keyfile override also set",
-    "other-machines": "kept off the shared layer: a bundle for other machines sets it",
-}
 _ROUTE_NOTE = {"rule": "[capture.bundles]"}
 
 
-def _settings_section(doc: Document, plan: CapturePlan, machine: str, verbose: bool) -> None:
+def _settings_section(doc: Document, plan: CapturePlan, machine: str, verbose: bool, w: Wording) -> None:
     result = plan.settings
     assert result is not None
-    doc.heading(2, "1. Settings")
+    doc.heading(2, w("settings.title"))
     groups: dict[tuple[str, str], list[KeyEntry]] = {}
     for entry in result.entries:
         groups.setdefault((entry.target, entry.bundle), []).append(entry)
     if not groups:
-        doc.lines("nothing to capture")
+        doc.lines(w("nothing"))
     for (target, bundle), entries in sorted(groups.items(), key=lambda item: (item[0][0] != "shared", item[0][1])):
         destination = _destination(target, bundle, machine)
         shown = [e for e in entries if verbose or e.mark != "="]
         hidden = len(entries) - len(shown)
         if not shown:
-            doc.lines(f"{hidden} in {destination}: already in the profile (= hidden, -v shows them)")
+            doc.lines(w("settings.hidden_group", hidden=hidden, destination=destination))
             continue
-        doc.heading(3, f"{destination} ({target})")
+        doc.heading(3, w("settings.group", destination=destination, target=w(f"target.{target}")))
         rows = []
         for entry in sorted(shown, key=lambda e: (e.directory, e.key)):
-            notes = [f"was {_cell_text(entry.previous)}" if entry.previous is not None else ""]
-            notes.append(f"why: {_cell_text(entry.reason)}" if entry.reason else "")
+            notes = [w("settings.was", value=_cell_text(entry.previous)) if entry.previous is not None else ""]
+            notes.append(w("settings.why", reason=clip(_cell_text(entry.reason), REASON_LIMIT)) if entry.reason else "")
             notes.append(
                 _ROUTE_NOTE.get(entry.route, "")
-                or ("stays in its bundle" if entry.route == "profile" and bundle != entry.panel else "")
+                or (w("settings.stays") if entry.route == "profile" and bundle != entry.panel else "")
             )
-            notes += [_FLAG_NOTE[f] for f in entry.flags]
+            notes += [w(f"flag.{f}") for f in entry.flags]
             rows.append(
                 (
                     entry.mark,
@@ -120,18 +123,14 @@ def _settings_section(doc: Document, plan: CapturePlan, machine: str, verbose: b
                     "; ".join(n for n in notes if n),
                 )
             )
-        doc.table(("", "dconf path", "key", "value", "panel", "note"), rows)
+        doc.table(w.cols("settings"), rows)
         if hidden:
-            doc.lines(f"{hidden} already in the profile (= hidden, -v shows them)")
+            doc.lines(w("settings.hidden", hidden=hidden))
     if result.overrides:
         # The keyfile is the GKeyfile backend's store: only keyfile-backend processes (Homebrew's gsettings) honour it, the
         # dconf session does not. The table reports what such a process would see, so these keys are never frozen.
-        doc.heading(3, "keyfile overrides (not captured), per panel")
-        doc.lines(
-            "~/.config/glib-2.0/settings/keyfile sets these keys to a value that differs from dconf, so their "
-            "effective value comes from the override. They are never frozen into the profile; the keyfile itself is "
-            "captured as a file."
-        )
+        doc.heading(3, w("overrides.title"))
+        doc.lines(w("overrides.intro"))
         rows = []
         for override in sorted(result.overrides, key=lambda o: (o.panel or "~", o.full)):
             rows.append(
@@ -140,23 +139,21 @@ def _settings_section(doc: Document, plan: CapturePlan, machine: str, verbose: b
                     Code(override.full),
                     Code("[masked]" if override.masked else _cell_text(override.override_value)),
                     Code("[masked]" if override.masked else _cell_text(override.dconf_value)),
-                    "effective here" if override.active else "not effective in this process",
+                    w("overrides.active") if override.active else w("overrides.inactive"),
                 )
             )
-        doc.table(("panel", "key", "keyfile value", "dconf value or default", "state"), rows)
+        doc.table(w.cols("overrides"), rows)
 
 
-def _file_status(adopted: AdoptedFile) -> str:
-    if adopted.status == "differs":
-        return f"differs (+{adopted.lines_added} -{adopted.lines_removed} lines)"
-    return adopted.status
+def _file_status(adopted: AdoptedFile, w: Wording) -> str:
+    return w.file_status(adopted.status, adopted.lines_added, adopted.lines_removed)
 
 
-def _files_section(doc: Document, plan: CapturePlan, machine: str, verbose: bool) -> None:
+def _files_section(doc: Document, plan: CapturePlan, machine: str, verbose: bool, w: Wording) -> None:
     result = plan.files
     assert result is not None
     profile_root = plan.profile.root
-    doc.heading(2, "2. Files")
+    doc.heading(2, w("files.title"))
     rows = []
     for adopted in result.adopted:
         if adopted.status == "linked" and not verbose:
@@ -166,24 +163,41 @@ def _files_section(doc: Document, plan: CapturePlan, machine: str, verbose: bool
             if adopted.dest.is_relative_to(profile_root)
             else str(adopted.dest)
         )
-        action = "already linked" if adopted.status == "linked" else "backup+symlink"
-        note = "REFUSES --commit: " + ", ".join(sorted({f.kind for f in adopted.findings})) if adopted.findings else ""
+        action = w("files.linked") if adopted.status == "linked" else w("files.action")
+        note = (
+            w("files.refuses", kinds=", ".join(sorted({f.kind for f in adopted.findings}))) if adopted.findings else ""
+        )
         rows.append(
-            (Code(f"~/{adopted.rel}"), f"{adopted.size} B", Code(destination), action, _file_status(adopted), note)
+            (
+                Code(f"~/{adopted.rel}"),
+                f"{adopted.size} {w('unit.bytes')}",
+                Code(destination),
+                action,
+                _file_status(adopted, w),
+                note,
+            )
         )
     if rows:
-        doc.heading(3, "adopted (allow-list)")
-        doc.table(("file", "size", "destination", "action", "vs profile", "note"), rows)
+        doc.heading(3, w("files.adopted"))
+        doc.table(w.cols("files"), rows)
     else:
-        doc.lines("no allow-listed file to adopt")
+        doc.lines(w("files.none"))
     if result.skipped:
-        doc.heading(3, "allow-listed but not adopted")
-        doc.table(("file", "reason"), [(Code(f"~/{s.rel}"), s.reason) for s in result.skipped])
-    doc.heading(3, "candidates (not adopted; add to include_files in the profile's [capture] to promote)")
+        doc.heading(3, w("files.skipped"))
+        doc.table(w.cols("files_skipped"), [(Code(f"~/{s.rel}"), w.reason(s.reason)) for s in result.skipped])
+    doc.heading(3, w("files.candidates"))
     counts = Counter(c.cls for c in result.candidates)
     doc.lines(
         ", ".join(f"{counts.get(cls, 0)} {cls}" for cls in _CLASS_ORDER)
-        + (f"; {_plural(result.symlinks_ignored, 'symlink')} ignored" if result.symlinks_ignored else "")
+        + (
+            w(
+                "files.counts_symlinks",
+                symlinks=result.symlinks_ignored,
+                symlink_count=_plural(result.symlinks_ignored, "symlink"),
+            )
+            if result.symlinks_ignored
+            else ""
+        )
     )
     for cls in _CLASS_ORDER:
         entries = sorted((c for c in result.candidates if c.cls == cls), key=lambda c: c.rel)
@@ -191,50 +205,69 @@ def _files_section(doc: Document, plan: CapturePlan, machine: str, verbose: bool
             continue
         if cls == "cache-state" and not verbose:
             names = [c.rel + ("/" if c.kind == "dir" else "") for c in entries]
-            doc.lines(f"cache-state ({len(entries)}; -v lists reasons): " + ", ".join(names))
+            doc.lines(w("files.cache_state", count=len(entries), names=", ".join(names)))
             continue
         doc.heading(4, cls)
         doc.table(
-            ("path", "size or files", "reason"),
+            w.cols("candidates"),
             [
                 (
                     Code(c.rel + ("/" if c.kind == "dir" else "")),
-                    f"{c.size} B" if c.size is not None else f"{c.entries}+ files" if c.entries is not None else "",
-                    c.reason,
+                    f"{c.size} {w('unit.bytes')}"
+                    if c.size is not None
+                    else w("files.entries", count=c.entries)
+                    if c.entries is not None
+                    else "",
+                    w.reason(c.reason),
                 )
                 for c in entries
             ],
         )
 
 
-def _packages_section(doc: Document, plan: CapturePlan, verbose: bool) -> None:
-    doc.heading(2, "3. Packages and System")
+def _packages_section(doc: Document, plan: CapturePlan, verbose: bool, w: Wording) -> None:
+    doc.heading(2, w("packages.title"))
     if plan.packages is not None:
-        doc.heading(3, "packages.toml proposal")
-        doc.lines(plan.packages_note)
+        doc.heading(3, w("packages.proposal"))
+        doc.lines(w.note(plan.packages_note))
         for manager in ("apt", "snap", "flatpak"):
             items = [i for i in plan.packages if i.manager == manager]
             new = [i.name for i in items if i.mark == "+"]
             doc.lines(
-                f"+ {manager} ({len(new)} new, {len(items) - len(new)} already in the profile): "
-                + (", ".join(new) or "-")
+                w(
+                    "packages.line",
+                    manager=manager,
+                    new=len(new),
+                    known=len(items) - len(new),
+                    names=", ".join(new) or "-",
+                )
             )
             if verbose and len(items) != len(new):
-                doc.lines(f"= {manager}: " + ", ".join(i.name for i in items if i.mark == "="))
+                doc.lines(
+                    w(
+                        "packages.known",
+                        manager=manager,
+                        names=", ".join(_with_reason(i.name, i.reason) for i in items if i.mark == "="),
+                    )
+                )
     if plan.system is not None:
-        doc.heading(3, "system.toml proposal")
+        doc.heading(3, w("system.proposal"))
         if not plan.system:
-            doc.lines("no system settings detected")
+            doc.lines(w("system.none"))
         else:
             doc.table(
-                ("", "key", "value", "goes to", "note"),
+                w.cols("system"),
                 [
                     (
                         i.mark,
                         Code(i.key),
                         Code(i.value),
                         f"machines/{plan.profile.machine}/system.toml" if i.machine else "system.toml",
-                        f"was {i.previous}" if i.previous else "",
+                        w("settings.was", value=i.previous)
+                        if i.previous
+                        else w("settings.why", reason=clip(_cell_text(i.reason), REASON_LIMIT))
+                        if i.reason
+                        else "",
                     )
                     for i in plan.system
                     if verbose or i.mark != "="
@@ -242,47 +275,40 @@ def _packages_section(doc: Document, plan: CapturePlan, verbose: bool) -> None:
             )
 
 
-def _units_section(doc: Document, plan: CapturePlan) -> None:
+def _units_section(doc: Document, plan: CapturePlan, w: Wording) -> None:
     items = plan.units or []
-    doc.heading(2, "3b. Units")
-    doc.heading(3, "units.toml proposal")
+    doc.heading(2, w("units.title"))
+    doc.heading(3, w("units.proposal"))
     new = [i for i in items if i.mark == "+"]
-    doc.lines(
-        f"+ enable ({len(new)} new, {len(items) - len(new)} already in the profile): "
-        + (", ".join(i.name for i in new) or "-")
-    )
+    doc.lines(w("units.line", new=len(new), known=len(items) - len(new), names=", ".join(i.name for i in new) or "-"))
     if new:
-        doc.table(("", "unit", "reason"), [(i.mark, Code(i.name), i.reason) for i in new])
+        doc.table(w.cols("units"), [(i.mark, Code(i.name), i.reason) for i in new])
 
 
-def _skipped_section(doc: Document, plan: CapturePlan) -> None:
+def _skipped_section(doc: Document, plan: CapturePlan, w: Wording) -> None:
     result = plan.settings
     if result is None:
         return
-    doc.heading(2, "4. Skipped")
+    doc.heading(2, w("skipped.title"))
     counts = Counter(s.cls for s in result.skipped)
     doc.lines(
-        "classes: " + ", ".join(f"{cls} {counts.get(cls, 0)}" for cls in SKIP_CLASSES),
-        f"unmapped (user value, no panel owns it; nothing is captured for these): {len(result.unmapped)}",
-        f"at schema default (not listed): {result.at_default}",
+        w("skipped.classes", counts=", ".join(f"{cls} {counts.get(cls, 0)}" for cls in SKIP_CLASSES)),
+        w("skipped.unmapped", count=len(result.unmapped)),
+        w("skipped.default", count=result.at_default),
     )
     for cls in SKIP_CLASSES:
         entries = sorted((s for s in result.skipped if s.cls == cls), key=lambda s: s.full)
         if entries:
             doc.heading(3, f"{cls} ({len(entries)})")
             if cls == "auto":
-                doc.lines(
-                    "keys the system or an app registered by itself (ids, ordering lists, bookkeeping), not "
-                    'choices of yours; promote any of them with `[capture] include = ["<dconf path glob>"]` in '
-                    "profile.toml"
-                )
-            doc.table(("key", "panel", "reason"), [(Code(s.full), s.panel or "-", s.reason) for s in entries])
+                doc.lines(w("skipped.auto"))
+            doc.table(w.cols("skipped"), [(Code(s.full), s.panel or "-", w.reason(s.reason)) for s in entries])
     if result.unmapped:
-        doc.heading(3, f"unmapped ({len(result.unmapped)})")
-        doc.table(("key", "schema"), [(Code(u.full), u.schema) for u in sorted(result.unmapped, key=lambda u: u.full)])
+        doc.heading(3, w("skipped.unmapped_title", count=len(result.unmapped)))
+        doc.table(w.cols("unmapped"), [(Code(u.full), u.schema) for u in sorted(result.unmapped, key=lambda u: u.full)])
 
 
-def totals_line(plan: CapturePlan) -> str:
+def totals_line(plan: CapturePlan, w: Wording = _EN) -> str:
     parts: list[str] = []
     if plan.settings is not None:
         s = plan.settings
@@ -290,38 +316,55 @@ def totals_line(plan: CapturePlan) -> str:
         machine = sum(1 for e in s.entries if e.target == "machine")
         marks = Counter(e.mark for e in s.entries)
         parts.append(
-            f"settings: {len(s.entries)} keys in {_plural(len(bundles), 'bundle')} ({len(s.entries) - machine} shared, {machine} machine; "
-            f"{marks['+']} new, {marks['~']} differ, {marks['=']} same), {len(s.unmapped)} unmapped, {len(s.skipped)} skipped, "
-            f"{len(s.overrides)} keyfile overrides, {s.at_default} at default, {s.user_keys} user keys in scope"
+            w(
+                "totals.settings",
+                keys=len(s.entries),
+                bundles=len(bundles),
+                bundle_count=_plural(len(bundles), "bundle"),
+                shared=len(s.entries) - machine,
+                machine=machine,
+                new=marks["+"],
+                differ=marks["~"],
+                same=marks["="],
+                unmapped=len(s.unmapped),
+                skipped=len(s.skipped),
+                overrides=len(s.overrides),
+                at_default=s.at_default,
+                user_keys=s.user_keys,
+            )
         )
     if plan.files is not None:
         f = plan.files
         todo = sum(1 for a in f.adopted if a.status != "linked")
-        parts.append(f"files: {todo} to adopt, {len(f.skipped)} not adopted, {len(f.candidates)} candidates")
+        parts.append(w("totals.files", todo=todo, skipped=len(f.skipped), candidates=len(f.candidates)))
     if plan.packages is not None:
-        parts.append(f"packages: {sum(1 for i in plan.packages if i.mark == '+')} new")
+        parts.append(w("totals.packages", new=sum(1 for i in plan.packages if i.mark == "+")))
     if plan.system is not None:
-        parts.append(f"system: {sum(1 for i in plan.system if i.mark != '=')} to write")
-    found = len(refusals(plan))
-    parts.append(f"secret findings in adopted items: {found}")
-    return "totals: " + "; ".join(parts)
+        parts.append(w("totals.system", count=sum(1 for i in plan.system if i.mark != "=")))
+    parts.append(w("totals.secrets", count=len(refusals(plan))))
+    return w("totals.line", parts="; ".join(parts))
 
 
-def _summary_section(doc: Document, plan: CapturePlan, machine: str) -> None:
+def _summary_section(doc: Document, plan: CapturePlan, machine: str, w: Wording) -> None:
     """The block that opens the report: every count the user needs before reading a detail table."""
-    doc.heading(2, "SUMMARY")
+    doc.heading(2, w("summary.title"))
     result = plan.settings
     if result is not None:
         counts = Counter(s.cls for s in result.skipped)
         doc.lines(
-            f"dconf user keys in scope: {result.user_keys} = {len(result.entries)} captured + "
-            f"{len(result.skipped)} skipped + {len(result.unmapped)} unmapped + {result.at_default} at schema default "
-            "(values equal to the default are never captured)"
+            w(
+                "summary.scope",
+                user_keys=result.user_keys,
+                captured=len(result.entries),
+                skipped=len(result.skipped),
+                unmapped=len(result.unmapped),
+                at_default=result.at_default,
+            )
         )
         destinations: dict[tuple[str, str], list[KeyEntry]] = {}
         for entry in result.entries:
             destinations.setdefault((entry.target, entry.bundle), []).append(entry)
-        doc.heading(3, "captured, per destination bundle")
+        doc.heading(3, w("summary.destinations"))
         if destinations:
             rows = []
             for (target, bundle), entries in sorted(destinations.items(), key=lambda i: (i[0][0] != "shared", i[0][1])):
@@ -336,17 +379,17 @@ def _summary_section(doc: Document, plan: CapturePlan, machine: str) -> None:
                         ", ".join(sorted({e.panel for e in entries})),
                     )
                 )
-            doc.table(("destination", "keys", "new", "differ", "same", "panels"), rows)
+            doc.table(w.cols("destinations"), rows)
         else:
-            doc.lines("nothing to capture")
-        doc.heading(3, "per Settings panel")
+            doc.lines(w("nothing"))
+        doc.heading(3, w("summary.panels"))
         panels = sorted(
             {e.panel for e in result.entries}
             | {s.panel for s in result.skipped if s.panel}
             | {o.panel for o in result.overrides if o.panel}
         )
         doc.table(
-            ("panel", "captured", "skipped", "keyfile overrides"),
+            w.cols("panels"),
             [
                 (
                     panel,
@@ -357,48 +400,53 @@ def _summary_section(doc: Document, plan: CapturePlan, machine: str) -> None:
                 for panel in panels
             ],
         )
-        doc.heading(3, "not captured, per class")
+        doc.heading(3, w("summary.classes"))
         doc.table(
-            ("class", "keys"),
+            w.cols("classes"),
             [
                 *((cls, str(counts.get(cls, 0))) for cls in SKIP_CLASSES),
-                ("unmapped", str(len(result.unmapped))),
-                ("at schema default", str(result.at_default)),
+                (w("summary.unmapped_row"), str(len(result.unmapped))),
+                (w("summary.default_row"), str(result.at_default)),
             ],
         )
         if result.overrides:
             captured_too = sum(1 for e in result.entries if "override" in e.flags)
-            doc.lines(
-                f"keyfile overrides: {len(result.overrides)} keys have their effective value from "
-                f"~/.config/glib-2.0/settings/keyfile (never written to the profile; {captured_too} of them are also "
-                "captured from dconf and carry the `override` note)"
-            )
+            doc.lines(w("summary.overrides", overrides=len(result.overrides), captured_too=captured_too))
     if plan.files is not None:
         f = plan.files
         todo = sum(1 for a in f.adopted if a.status != "linked")
-        doc.lines(
-            f"files: {todo} to adopt, {len(f.skipped)} allow-listed but not adopted, {len(f.candidates)} candidates "
-            "(never adopted unless promoted)"
-        )
+        doc.lines(w("summary.files", todo=todo, skipped=len(f.skipped), candidates=len(f.candidates)))
     if plan.packages is not None:
         new = Counter(i.manager for i in plan.packages if i.mark == "+")
         doc.lines(
-            f"packages: {sum(new.values())} new ({new['apt']} apt, {new['snap']} snap, {new['flatpak']} flatpak), "
-            f"{sum(1 for i in plan.packages if i.mark != '+')} already in the profile"
+            w(
+                "summary.packages",
+                new=sum(new.values()),
+                apt=new["apt"],
+                snap=new["snap"],
+                flatpak=new["flatpak"],
+                known=sum(1 for i in plan.packages if i.mark != "+"),
+            )
         )
     if plan.system is not None:
         todo_keys = [i.key for i in plan.system if i.mark != "="]
-        doc.lines(f"system: {len(todo_keys)} to write" + (f" ({', '.join(todo_keys)})" if todo_keys else ""))
-    if plan.units or (plan.units is not None and "units" in plan.only):
-        doc.lines(f"units: {sum(1 for i in plan.units if i.mark == '+')} new to enable")
-    doc.lines(f"secret findings in adopted items: {len(refusals(plan))}")
-    if result is not None:
         doc.lines(
-            f"unmapped: {len(result.unmapped)}"
-            + (
-                " (" + ", ".join(sorted({u.schema for u in result.unmapped})) + "; schemas no panel claims)"
-                if result.unmapped
-                else ""
+            w(
+                "summary.system",
+                count=len(todo_keys),
+                keys=w("summary.system_keys", keys=", ".join(todo_keys)) if todo_keys else "",
+            )
+        )
+    if plan.units or (plan.units is not None and "units" in plan.only):
+        doc.lines(w("summary.units", count=sum(1 for i in plan.units if i.mark == "+")))
+    doc.lines(w("summary.secrets", count=len(refusals(plan))))
+    if result is not None:
+        schemas = ", ".join(sorted({u.schema for u in result.unmapped}))
+        doc.lines(
+            w(
+                "summary.unmapped",
+                count=len(result.unmapped),
+                schemas=w("summary.unmapped_schemas", schemas=schemas) if result.unmapped else "",
             )
         )
 
@@ -411,42 +459,48 @@ def build_document(
     verbose: bool,
     dry_run: bool = False,
     summary_only: bool = False,
+    lang: str = "en",
 ) -> Document:
+    """``lang`` is the language of the interactive output; the markdown file and piped text use the default."""
+    w = Wording(lang)
     doc = Document()
-    doc.heading(1, "ubuntu-tweak capture")
-    overlay = "exists" if plan.profile.has_overlay else "does not exist yet"
+    doc.heading(1, w("title"))
     if commit:
-        mode = "COMMIT"
+        mode = w("mode.commit")
     elif dry_run:
-        mode = "dry-run (nothing is written; the same as the default preview)"
+        mode = w("mode.dry_run")
     else:
-        mode = "preview (nothing is written; --commit writes exactly this)"
+        mode = w("mode.preview")
     doc.lines(
-        f"mode: {mode}",
-        f"profile: {plan.profile.root}",
-        f"machine: {machine} (overlay {overlay})",
-        "only: " + (", ".join(sorted(plan.only)) or "everything"),
+        w("header.mode", mode=mode),
+        w("header.profile", path=plan.profile.root),
+        w("header.machine_overlay" if plan.profile.has_overlay else "header.machine_no_overlay", machine=machine),
+        w("header.only", only=", ".join(sorted(plan.only)) or w("header.everything")),
     )
-    _summary_section(doc, plan, machine)
+    _summary_section(doc, plan, machine, w)
     if not summary_only:
         if plan.settings is not None:
-            _settings_section(doc, plan, machine, verbose)
+            _settings_section(doc, plan, machine, verbose, w)
         if plan.files is not None:
-            _files_section(doc, plan, machine, verbose)
+            _files_section(doc, plan, machine, verbose, w)
         if plan.packages is not None or plan.system is not None:
-            _packages_section(doc, plan, verbose)
+            _packages_section(doc, plan, verbose, w)
         if plan.units or (plan.units is not None and "units" in plan.only):
-            _units_section(doc, plan)
-        _skipped_section(doc, plan)
-    doc.heading(2, "5. Totals")
-    doc.lines(totals_line(plan))
+            _units_section(doc, plan, w)
+        _skipped_section(doc, plan, w)
+    doc.heading(2, w("totals.title"))
+    doc.lines(totals_line(plan, w))
     found = refusals(plan)
     if found:
         doc.lines(
-            "--commit would be refused (exit 5): secret finding",
-            *(f"  {where}: {kind} ({cls}) line {line}" for where, kind, cls, line in found),
+            w("refused.head"),
+            *(w("refused.item", where=where, kind=kind, cls=cls, line=line) for where, kind, cls, line in found),
         )
     return doc
+
+
+def _with_reason(name: str, reason: str) -> str:
+    return f"{name} ({clip(_cell_text(reason), REASON_LIMIT)})" if reason else name
 
 
 def _cell_text(cell: str) -> str:

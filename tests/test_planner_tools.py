@@ -122,6 +122,20 @@ class PlanTests(ToolCase):
         )
         self.assertEqual(len(self.plan(machine)), 0)
 
+    def test_the_reason_next_to_a_spec_is_in_the_first_preview_line(self) -> None:
+        write(self.root / "packages.toml", 'uv = [\n  "ruff",  # fast linter\n]\n')
+        machine = ToolMachine({"uv"})
+        (action,) = self.plan(machine).actions
+        self.assertEqual(action.line(), "uv: install ruff  # fast linter")
+        self.assertIn("uv: install ruff  # fast linter", self.plan(machine).render())
+
+    def test_the_reason_does_not_depend_on_describe_having_run_first(self) -> None:
+        write(self.root / "packages.toml", 'uv = [\n  "ruff",  # fast linter\n]\n')
+        (action,) = self.plan(ToolMachine({"uv"})).actions
+        self.assertEqual(action.reason(), "fast linter")
+        action.describe()
+        self.assertEqual(action.reason(), "fast linter")
+
     def test_installs_never_go_through_sudo(self) -> None:
         write(self.root / "packages.toml", 'uv = ["glances"]\ncargo = ["x"]\n')
         machine = ToolMachine({"uv", "cargo"})

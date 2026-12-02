@@ -96,6 +96,7 @@ class Source:
     check: tuple[str, ...] = ()
     root: bool = True
     preview: tuple[str, ...] = ()
+    outlook: tuple[str, ...] = ()  # read-only command whose one line ``status`` shows
     repo: str | None = None
 
 
@@ -332,13 +333,14 @@ def _parse_source(reader: _Reader) -> Source:
         _relative_path(reader, path, "path")
         return Source(kind, path=path)
     if kind is SourceKind.SYSTEM:
-        reader.only("kind", "install", "check", "root", "preview", "repo")
+        reader.only("kind", "install", "check", "root", "preview", "outlook", "repo")
         return Source(
             kind,
             install=_command(reader, "install"),
             check=_command(reader, "check"),
             root=reader.boolean("root", True),
             preview=_command(reader, "preview") if "preview" in reader.table else (),
+            outlook=_command(reader, "outlook") if "outlook" in reader.table else (),
             repo=reader.string("repo"),
         )
     reader.only("kind")

@@ -14,3 +14,15 @@ lint_checks:
     max_cyclomatic: 40 # ratchet down, see rig-cli#798 (worst touched today: reconcile.py _commit 37)
   file_lines:
     error_above: 3100 # ratchet down, see rig-cli#798 (docs/specs/ubuntu-tweak-cli.md is 2951 lines today)
+
+# CI gates installed by `rig apply commit --only ci` into .github/workflows (ticket #18): SAST, secret scan,
+# dependency review and PR-title (commit) lint. ruff, ShellCheck, the unittest suites and the scratch-dconf
+# apply/status run stay in .github/workflows/ci.yml (scripts/ci.sh, scripts/integration.sh). The git hooks are the
+# machine-wide rig dispatcher (git_hooks.dispatcher in the global rig config), not a per-repo file: see README "Checks".
+ci:
+  enabled: true
+  items:
+    secret-scan: {enabled: true}
+    sast: {enabled: true}
+    dependency-review: {enabled: true}
+    pr-title-lint: {enabled: true}

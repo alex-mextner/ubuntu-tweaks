@@ -11,14 +11,15 @@ Public API:
   checkout whose code runs (informational: ``None`` means the same as ``repo_root``), ``profile`` a
   ``Profile`` (already resolved from ``--profile`` / ``--machine``), ``only`` the frozenset
   from ``--only a,b`` (empty = everything); ``modules_dir`` is ``repo_root / "modules"``;
-  ``manifests()`` is every module, the profile's own included (``manifest.discover_modules``);
+  ``manifests()`` is every module, the profile's own included (``manifest.discover_modules``), read once per
+  context (``reload()`` drops the memo);
   ``selects(name)`` is True when ``only`` is empty or contains ``name``;
   ``require_modules(known)`` raises ``UnknownModuleError`` for a ``--only`` name not in ``known``.
 - ``REPO_ROOT``: the checkout this package runs from.
 """
 
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ubuntu_tweaks.errors import UnknownModuleError
@@ -34,6 +35,8 @@ class Context:
     profile: Profile
     only: frozenset[str] = frozenset()
     running_root: Path | None = None
+    # init=False: ``dataclasses.replace`` (a profile that arrived mid-run) starts with an empty cache
+    _manifests: list[tuple[Manifest, ...]] = field(default_factory=list, init=False, repr=False, compare=False)
 
     @property
     def modules_dir(self) -> Path:
@@ -41,8 +44,15 @@ class Context:
 
     def manifests(self) -> tuple[Manifest, ...]:
         """Every module: the engine's ``modules/`` plus the profile's own (a profile module overrides an engine
-        module of the same name)."""
-        return discover_modules(self.modules_dir, self.profile)
+        module of the same name). Read once per command: ``reload()`` after something installed code."""
+        if not self._manifests:
+            self._manifests.append(discover_modules(self.modules_dir, self.profile))
+        return self._manifests[0]
+
+    def reload(self) -> None:
+        """Forget the manifests read so far; ``apply --commit`` calls it between passes, because a pass can install
+        the extension whose ``metadata.json`` or the profile module a later manifest depends on."""
+        self._manifests.clear()
 
     def selects(self, name: str) -> bool:
         return not self.only or name in self.only

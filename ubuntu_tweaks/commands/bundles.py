@@ -38,16 +38,69 @@ def _state(bundle: Bundle) -> str:
     return "active" if bundle.active else f"inactive: {bundle.inactive}"
 
 
+def _render_list_rich(ctx: Context, bundles: BundleSet) -> list[str]:
+    lines = [ui.heading(ui.t("bundles.title", root=ctx.profile.root, machine=ctx.profile.machine))]
+    lines += ui.wrap(ui.t("bundles.intro"), indent=2)
+    lines.append("")
+    if not bundles.bundles:
+        lines.append("  " + ui.style(ui.t("bundles.none"), "dim"))
+    else:
+        rows = []
+        for bundle in bundles.bundles:
+            name = ui.style(bundle.name, "bold" if bundle.active else "dim")
+            rows.append(
+                (
+                    name,
+                    ui.t(f"bundles.origin.{bundle.origin}"),
+                    str(len(bundle.keys)),
+                    ui.style(bundle.description or "-", "dim"),
+                )
+            )
+            if not bundle.active:
+                rows.append(("", "", "", ui.style(ui.t("bundles.inactive", reason=bundle.inactive), "yellow")))
+        headers = tuple(ui.t(f"bundles.col.{name}") for name in ("name", "origin", "keys", "description"))
+        lines += ui.table(headers, rows)
+    if bundles.shadows:
+        lines += ["", ui.style(ui.t("bundles.shadowed"), "yellow", "bold")]
+        for s in bundles.shadows:
+            text = ui.t(
+                "bundles.shadowed_by",
+                key=s.shared.key.full,
+                shared=s.shared.where,
+                shared_value=s.shared.key.value,
+                overlay=s.overlay.where,
+                overlay_value=s.overlay.key.value,
+            )
+            lines += ui.wrap(text + (" " + ui.t("bundles.same_value") if s.same_value else ""), indent=2)
+    if bundles.duplicates:
+        lines += ["", ui.style(ui.t("bundles.duplicated"), "yellow", "bold")]
+        lines += [
+            f"  {ui.t('bundles.duplicated_in', key=c.first.key.full, first=c.first.where, second=c.second.where)}"
+            for c in bundles.duplicates
+        ]
+    if bundles.conflicts:
+        lines += ["", ui.style(ui.t("bundles.conflicts"), "red", "bold")]
+        lines += [
+            "  "
+            + ui.t(
+                "bundles.conflict_in",
+                key=c.first.key.full,
+                first=c.first.where,
+                first_value=c.first.key.value,
+                second=c.second.where,
+                second_value=c.second.key.value,
+            )
+            for c in bundles.conflicts
+        ]
+    return lines
+
+
 def render_list(ctx: Context) -> tuple[str, bool]:
     """``(text, ok)``; ``ok`` is False when two bundles of one layer set the same key to different values."""
     bundles = _load(ctx)
-    lines = [f"bundles of {ctx.profile.root} for machine {ctx.profile.machine}:"]
     if ui.rich():
-        lines += ui.wrap(
-            "A bundle is a named group of GNOME settings that apply together; an overlay bundle "
-            "(this machine only) beats a shared one key by key. `bundles --show NAME` prints the merged result.",
-            indent=2,
-        )
+        return "\n".join(_render_list_rich(ctx, bundles)), not bundles.conflicts
+    lines = [f"bundles of {ctx.profile.root} for machine {ctx.profile.machine}:"]
     if not bundles.bundles:
         lines.append("  (none)")
     else:
@@ -123,5 +176,5 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         print(ui.decorate(render_show(ctx, args.show), "bundle"))
         return int(ExitCode.OK)
     text, ok = render_list(ctx)
-    print(ui.decorate(text, "bundles"))
+    print(text)
     return int(ExitCode.OK if ok else ExitCode.INVALID_CONFIG)
