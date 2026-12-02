@@ -774,7 +774,7 @@ class NotifyTest(unittest.TestCase):
             t.join(10)
         with open(os.path.join(tmp, "argv")) as f:
             argv = f.read().splitlines()
-        self.assertEqual(argv, ["-u", "normal", "-a", "memguard", "Files", "Why: (a) avail 15% < 25%"])
+        self.assertEqual(argv, ["-p", "-u", "normal", "-a", "memguard", "Files", "Why: (a) avail 15% < 25%"])
         with open(os.path.join(tmp, "env")) as f:
             self.assertEqual(f.read().strip(), "wayland-7")
         self.assertTrue(self.notifier.results[SCOPE].channel)
@@ -784,7 +784,74 @@ class NotifyTest(unittest.TestCase):
                 unit(), dict(self.payload, nth=2), Action(stage="warn", do="notify"), {}, name="Files"
             ).join(10)
         with open(os.path.join(tmp, "argv")) as f:
-            self.assertEqual(f.read().splitlines()[4], "Files — warning #2")
+            self.assertEqual(f.read().splitlines()[5], "Files — warning #2")
+
+    def fake_tools(self, notify_out="42"):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        for name, body in (
+            ("notify-send", f"printf '%s\\n' \"$@\" > {tmp}/notify-argv; echo '{notify_out}'"),
+            ("gdbus", f"printf '%s\\n' \"$@\" >> {tmp}/gdbus-argv; echo '()'"),
+        ):
+            path = os.path.join(tmp, name)
+            with open(path, "w") as f:
+                f.write(f"#!/bin/sh\n{body}\n")
+            os.chmod(path, 0o755)
+        patch = mock.patch.dict(os.environ, {"PATH": tmp + os.pathsep + os.environ["PATH"]})
+        patch.start()
+        self.addCleanup(patch.stop)
+        return tmp
+
+    def lines(self, tmp, name):
+        with open(os.path.join(tmp, name)) as f:
+            return f.read().splitlines()
+
+    def test_a_repeat_replaces_the_desktop_notice_and_clear_closes_it(self):
+        """Ticket #143: old notices pile up; the default path keeps the notification id, replaces the
+        notice with `-r <id>` instead of stacking a second one and closes it when the finding resolves."""
+        tmp = self.fake_tools("42")
+        warn = Action(stage="warn", do="notify")
+        self.notifier.notify(unit(), self.payload, warn, {}, name="Files").join(10)
+        self.assertNotIn("-r", self.lines(tmp, "notify-argv"))
+        self.notifier.notify(unit(), dict(self.payload, nth=2), warn, {}, name="Files").join(10)
+        argv = self.lines(tmp, "notify-argv")
+        self.assertEqual(argv[argv.index("-r") + 1], "42")
+        env = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"}
+        self.notifier.clear(unit(), env).join(10)
+        self.assertEqual(
+            self.lines(tmp, "gdbus-argv"),
+            [
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.CloseNotification",
+                "42",
+            ],
+        )
+        self.assertIsNone(self.notifier.clear(unit(), env))  # nothing left to close
+        self.notifier.notify(unit(), self.payload, warn, {}, name="Files").join(10)
+        self.assertNotIn("-r", self.lines(tmp, "notify-argv"))  # a new finding is a new notice
+
+    def test_a_notify_send_that_prints_no_id_is_replaced_by_nothing(self):
+        tmp = self.fake_tools("not a number")
+        warn = Action(stage="warn", do="notify")
+        self.notifier.notify(unit(), self.payload, warn, {}, name="Files").join(10)
+        self.notifier.notify(unit(), dict(self.payload, nth=2), warn, {}, name="Files").join(10)
+        self.assertNotIn("-r", self.lines(tmp, "notify-argv"))
+        self.assertIsNone(self.notifier.clear(unit(), {}))
+
+    def test_a_default_kill_notice_is_critical_and_says_what_was_killed(self):
+        tmp = self.fake_tools()
+        payload = dict(self.payload, stage="killed", killed_pids=[100, 201, 202], grace_s=600)
+        self.notifier.notify(unit(), payload, Action(stage="killed", do="notify"), {}, name="Files").join(10)
+        argv = self.lines(tmp, "notify-argv")
+        self.assertEqual(argv[:5], ["-p", "-u", "critical", "-a", "memguard"])
+        self.assertEqual(argv[5], "Files — stopped")
+        self.assertIn("10 min", argv[6])
+        self.assertIn("3 processes", argv[6])
 
 
 class DisplayTest(unittest.TestCase):

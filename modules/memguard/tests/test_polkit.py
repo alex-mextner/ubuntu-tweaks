@@ -1,6 +1,7 @@
 """The polkit rule allows exactly start/stop of swap-drain.service for the desktop user.
 Evaluated with node or bun against a minimal polkit stand-in (skipped when neither exists);
 the live check after install is in docs/specs/memguard.md § Swap hygiene."""
+
 import json
 import os
 import shutil
@@ -43,8 +44,7 @@ class PolkitRule(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w", suffix=".js") as harness:
             harness.write(HARNESS)
             harness.flush()
-            r = subprocess.run([js, harness.name, RULE, json.dumps(cases)], capture_output=True, text=True,
-                               timeout=30)
+            r = subprocess.run([js, harness.name, RULE, json.dumps(cases)], capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout), ["yes", "yes", None, None, None, None, None])
 

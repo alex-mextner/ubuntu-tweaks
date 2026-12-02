@@ -4,7 +4,7 @@ Source of truth for the `memguard`, `hang-capture`, `apple-hid-battery` and `mac
 request is recorded verbatim under *Requests*; *Requirements* is what they mean for the
 implementation. Change this file in the same commit as any behavior change. The module
 model (`modules/<name>/module.toml`, actions with `check()`/`run()`, `apply --commit`,
-`status`, `doctor`, `~/.config/ubuntu-tweaks/config.toml`) is defined in
+`status`, `doctor`, profile options per module) is defined in
 `docs/specs/ubuntu-tweak-cli.md`; this spec only adds what a system-level module needs.
 
 ## Requests (verbatim, in order)
@@ -118,8 +118,7 @@ swap_blame_gb = 0.5           #     (d) names only a class that itself holds thi
                               #     swap the largest class is often not the one swapped out
 class_max_gb = 16             # (e) one class ≥ 16 GB
 notify_cooldown_s = 180       # per class and per notify target
-repeat_cooldown_s = 900       # a notify with the same reasons and the same footprint (± repeat_delta_gb)
-repeat_delta_gb = 1           # as the last one to that class says nothing new: hold it this long
+resolve_after_s = 300         # a unit with no reason this long has resolved its finding; one notice per finding
 kill_min_gb = 0.5             # a child below this anon RSS is not worth naming as the process to kill
 
 [critical]                    # heuristic f
@@ -130,8 +129,8 @@ resume_countdown_s = 30       # auto-resume countdown once recovered; dialog can
 cooldown_s = 180              # broadcast / notify rate limit at critical
 ```
 
-`~/.config/ubuntu-tweaks/config.toml` `[modules.memguard.config]` overrides these keys; the
-install step renders the merged file. `memguard-dialog` reads the same file for display.
+The profile's `[modules.memguard]` tables (one per section above, see *Per-machine options*) override
+these keys; the install step renders the merged file. `memguard-dialog` reads the same file for display.
 
 #### Units of accounting
 
@@ -249,6 +248,26 @@ protect = true                                                 # never frozen or
   non-protected child; `cgroup.kill` only for an orphan scope (no leader started from outside,
   no protected pid). No shipped policy uses it; it exists so a user policy can make a class
   fail fast instead of freezing.
+- **One notice per finding, grace, report (ticket #143).** Heuristics (a)–(e) flag individual units, so only
+  an offending unit is ever warned. A *finding* is the set of codes a unit is flagged for; it is told
+  once, however long it lasts or grows (`"nth"` rises only when a code not told yet appears, after
+  `notify_cooldown_s`). A unit with no reason for `resolve_after_s` has resolved its finding: the default
+  desktop notice is closed (`notify-send -p` keeps its id; a repeat replaces it with `-r`; `gdbus
+  CloseNotification` closes it), and a class's `{ stage = "resolved", do = "notify", exec = … }` hook gets
+  the payload with `"stage": "resolved"` (an action without `exec` is refused when the policy loads: the
+  default notice is closed, never repeated); a unit that left gets the same, and so does a frozen unit whose
+  scope was replaced at its path (its record is dropped as `exited`). A class opts into the last
+  stage with `{ stage = "unheeded", do = "kill_unit", grace_s = N }` (1 to 86400): a finding still live
+  `N` s after it began takes the whole unit (leader and children, `Cgroup.kill_unit`) with it, once; a
+  protected unit, or one of another uid than a user-tier class's owner, is refused and logged once, a
+  failed kill is retried after 60 s (a stop that found a sampled process gone signalled nothing and is
+  retried on the next tick; a tree is stopped by start times read at that moment). Only time the unit
+  ran counts toward `N`: it starts over when a frozen unit thaws. `resolve_after_s` (300) is never
+  shorter than `notify_cooldown_s`. The `killed` desktop report replaces the warning under its id and
+  releases it, so the later cleanup never closes the report. The daemon logs
+  `unheeded <unit> class=… grace=… pids=…` and tells the class's `{ stage = "killed", do = "notify" }`
+  hooks (payload `"stage": "killed"` plus `killed_pids` and `grace_s`; without such an action a critical
+  desktop notice). Forwarding that report to Telegram is the hook's job (agent-tools' `50-agents.toml`).
 
 How the agent side plugs in (content and CLIs owned by agent-tools, dropped by `rig apply`;
 documented here as the reference use of the extension point):
@@ -460,15 +479,18 @@ files. Installed by `modules/hang-capture/install.sh` (root, idempotent):
     and writes it into the installed `/etc/memguard/memguard.toml` (`user = "..."`) for the
     polkit rule and swap-drain's heavy scan; `--check` compares against that rendering.
 
-  - **Per-machine options** (`[modules.memguard.swap]` in the profile's `profile.toml` or `machines/<host>/machine.toml`).
+  - **Per-machine options** (`[modules.memguard.<section>]`, section = `daemon`, `warn`, `critical` or `swap`, in the
+    profile's `profile.toml` or `machines/<host>/machine.toml`).
     The shipped `modules/memguard/memguard.toml` holds defaults written for no machine in particular (heavy-run gate and
     heavy locks off); a machine states its own values in the profile instead of editing the shipped file. The engine
     hands the table to `install.sh` as JSON in `UBUNTU_TWEAK_MODULE_CONFIG`, and `memguard_options.py` replaces the
-    assignment of each named `[swap]` key in the rendered file, keeping its trailing comment, in the install and in
-    `--check` alike (so changing an option is drift, and dropping one is drift). Unknown keys, a value of the wrong
-    type (a fraction for a whole-number key), a number outside 0 to 10^9, text that is not valid, and `user` (resolved by the
+    assignment of each named key in its section of the rendered file, keeping its trailing comment, in the install and in
+    `--check` alike (so changing an option is drift, and dropping one is drift). Unknown sections or keys, a value of the wrong
+    type (a fraction for a whole-number key), a number outside 0 to 10^9, text that is not valid, and `swap.user` (resolved by the
     installer as above) exit 1 before anything is compared or written; the rendered file must also load through
-    `memguard_swap.load_config`, the loader `swap-drain` uses at run time.
+    `memguard_config.load_config`, the loader the daemon uses at run time (its `[swap]` is the one `swap-drain` applies).
+    The earlier per-user `~/.config/ubuntu-tweaks/config.toml` `[modules.memguard.config]` is gone: overrides live in the
+    profile (spec `ubuntu-tweak-cli.md` § *Profile layout*).
 
     ```toml
     [modules.memguard.swap]

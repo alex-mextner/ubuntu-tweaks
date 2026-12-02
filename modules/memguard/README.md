@@ -31,9 +31,9 @@ memguard test                   # freeze a synthetic 64 MB scope in memguard-tes
 memguard swap-drain [--dry-run] [--wait]
 ```
 
-The daemon reads `/etc/memguard/memguard.toml` (every key with its default, overridable per
-section from `~/.config/ubuntu-tweaks/config.toml` `[modules.memguard.config]`; re-run
-`install.sh` after editing) and two policy directories: `/etc/memguard/policy.d` (shipped
+The daemon reads `/etc/memguard/memguard.toml` (every key with its default; a machine overrides keys with
+`[modules.memguard.warn]`, `.critical`, `.daemon` or `.swap` tables in its profile, and
+`ubuntu-tweak apply` re-renders the file) and two policy directories: `/etc/memguard/policy.d` (shipped
 classes `protected`, `desktop-app`, `snap-app`, `docker`, `docker-limited`) and the desktop
 user's `~/.config/memguard/policy.d`, merged by class `name` with the user's file winning.
 
@@ -84,6 +84,31 @@ in merged order.
 command outside the shipped `libexec` directory is refused for a root-owned unit (a user
 policy must not gain root through it); a `warn` hook that exits non-zero counts as "no
 channel", and a unit without a channel is frozen at `high` instead of warned.
+
+Only a unit that is itself over a threshold is warned, and once per finding: a finding is the set of
+reason codes (a)–(e) the unit is flagged for, and it is told once however long it lasts or grows. A
+unit with no reason for `resolve_after_s` (default 120) has resolved it: the default desktop notice is
+closed, and a class's `resolved` hook runs; so does a unit that left, or a frozen one whose scope was
+replaced. Three more stages exist for a class that wants them, each a `notify` (or `kill_unit`) action:
+
+```toml
+actions = [
+  { stage = "warn",     do = "notify", exec = "my-tool steer --memguard" },
+  { stage = "unheeded", do = "kill_unit", grace_s = 600 },                # still flagged 10 min after the first warning: the whole unit is stopped
+  { stage = "resolved", do = "notify", exec = "my-tool clear --memguard" },  # exec is required: the default notice is closed, never repeated
+  { stage = "killed",   do = "notify", exec = "my-tool report --memguard" }, # payload adds killed_pids and grace_s; no exec = a critical desktop notice
+]
+```
+
+`unheeded` is the only stage that stops a unit as a whole (leader and children through
+`cgroup.kill`, or pid by pid for a tree, by start times read at the moment of the stop). Only time the
+unit ran counts toward `grace_s`: a frozen unit's grace period starts over when it thaws. A protected
+unit, or a unit of another account than a user-tier class's owner, is refused and logged once; a failed
+stop is retried after a minute, and one that found a sampled process already gone (nothing signalled) on
+the next tick. `grace_s` is 1 to 86400. A `resolved` action without `exec` is refused when the policy
+is loaded. `resolve_after_s` (default 300) is never shorter than `notify_cooldown_s`, so a unit hovering
+around a threshold is not told again sooner than the cooldown. The `killed` desktop report replaces the
+warning under its id and is not closed afterwards.
 
 ## Verify after install
 

@@ -18,12 +18,13 @@ and SwapFree reads 0, none of it a leak. `unit_reasons` then skips (b), (c) and 
 appends DRAIN_NOTE to every reason list that survives the gate, so a hook or notice that
 fires on (a)/(e) says so.
 
-`Cooldown` is the per-unit notify rate limit of mem-sentinel's `Sentinel.steer`:
-`notify_cooldown_s` between any two notices, `repeat_cooldown_s` for a notice that repeats
-the same reason codes at the same footprint (± `repeat_delta_gb`), a counter that restarts
-at #1 after the unit stayed quiet for `repeat_cooldown_s` (or left), and a recipient
-change (a session id that appears or changes) that starts over: what was sent before never
-reached this recipient. Stdlib only.
+`Cooldown` is the per-unit notice bookkeeping (ticket #143, replacing mem-sentinel's
+`Sentinel.steer` repeats): a finding (the set of reason codes of a unit) is told once however
+long it lasts, a code not told yet is news after `notify_cooldown_s`, a unit with no reason
+for `resolve_after_s` (or one that left) has resolved its finding and the counter restarts at
+#1, and a recipient change (a session id that appears or changes) starts over: what was sent
+before never reached this recipient. `expire` reports the resolved and gone units so their
+old notices are cleared. Stdlib only.
 
 `Stages` (spec § Stages): critical = (f) → `freeze_set` picks non-protected, non-frozen units
 until the *projected* avail — MemAvailable plus the footprint of everything frozen or about
@@ -147,62 +148,69 @@ def heavy_children(unit, procs, protected_pids, n=3):
 
 # ----------------------------------------------------------------------------- cooldowns
 class Cooldown:
-    """Per-unit notify rate limit (mem-sentinel `Sentinel.steer` lines 513-529, 475-478)."""
+    """Per-unit notice bookkeeping (ticket #143). A *finding* is the set of heuristic codes a
+    unit is flagged for; it is told once per unit, however long it lasts or grows. A code not told
+    yet in the current run is news (after `notify_cooldown_s`); a unit with no reason for
+    `resolve_after_s` has resolved its finding, and the next one starts at #1 again."""
 
     def __init__(self, warn):
         self.notify_s = warn["notify_cooldown_s"]
-        self.repeat_s = warn["repeat_cooldown_s"]
-        self.repeat_delta = warn["repeat_delta_gb"] * GB
-        self.last = {}  # key -> (now, codes, footprint, recipient)
+        self.resolve_s = max(
+            warn["resolve_after_s"], warn["notify_cooldown_s"]
+        )  # a flapping unit is not re-told sooner than the cooldown
+        self.last = {}  # key -> (now, codes, recipient) of the last notice sent
+        self.announced = {}  # key -> the codes told in the current run
         self.count = {}  # key -> notices sent in the current run
-        self.flagged = {}  # key -> the last tick the unit had reasons (sent or held)
+        self.flagged = {}  # key -> the last tick the unit had reasons (told or not)
+        self.since = {}  # key -> the first tick of the current run: the grace period counts from it
 
     @staticmethod
     def codes(reasons):
         """The sorted `(a)`..`(e)` prefixes of a reason list; the drain note has none."""
         return tuple(sorted(r.split(")", 1)[0] + ")" for r in reasons if r.startswith("(")))
 
-    def nth(self, key, codes, footprint, recipient, now):
+    def nth(self, key, codes, recipient, now):
         """The ordinal of the notice to send now (1 = the unit's first), None to hold it."""
         last = self.last.get(key)
-        if last and last[3] != recipient:
+        if last and last[2] != recipient:
             # the recipient changed (typically: a session id discovered after a tick with no
             # one to deliver to): what went out before never reached this one, start over
             last = None
+            self.announced.pop(key, None)
             self.count.pop(key, None)
         if last:
-            since, same_codes, same_size = now - last[0], last[1] == codes, abs(last[2] - footprint)
-            if since < self.notify_s:
+            if now - last[0] < self.notify_s:
                 return None
-            if same_codes and same_size < self.repeat_delta and since < self.repeat_s:
-                return None
-        self.last[key] = (now, codes, footprint, recipient)
+            if set(codes) <= self.announced[key]:
+                return None  # the same finding, told already
+        self.last[key] = (now, codes, recipient)
+        self.announced.setdefault(key, set()).update(codes)
         self.flagged[key] = now
         self.count[key] = self.count.get(key, 0) + 1
         return self.count[key]
 
     def expire(self, live_keys, reason_keys, now):
-        """A unit that is gone, or has had no reason for `repeat_cooldown_s` (counted from
-        its last flagged tick, not its last notice: a held repeat keeps the run alive),
-        starts again at #1."""
+        """`(resolved, gone)`: the keys of live units that have had no reason for
+        `resolve_after_s` (counted from the last flagged tick, not the last notice), and of
+        units that left. Both are forgotten: whatever flags next is a new finding at #1."""
         for key in reason_keys:
-            if key in self.last:
-                self.flagged[key] = now
-        for key in [
-            k
-            for k in self.last
-            if k not in live_keys or (k not in reason_keys and now - self.flagged[k] >= self.repeat_s)
-        ]:
-            del self.last[key]
-            del self.flagged[key]
-            self.count.pop(key, None)
+            self.flagged[key] = now
+            self.since.setdefault(key, now)
+        resolved, gone = [], []
+        for key in list(self.flagged):
+            if key not in live_keys:
+                gone.append(key)
+            elif key not in reason_keys and now - self.flagged[key] >= self.resolve_s:
+                resolved.append(key)
+        for key in resolved + gone:
+            self.forget(key)
+        return resolved, gone
 
     def forget(self, key):
         """The unit under `key` is gone (its scope exited): whatever takes the key next is a
         new unit and starts at #1 with no held repeat."""
-        self.last.pop(key, None)
-        self.flagged.pop(key, None)
-        self.count.pop(key, None)
+        for table in (self.last, self.announced, self.count, self.flagged, self.since):
+            table.pop(key, None)
 
 
 # ----------------------------------------------------------------------------- stages
