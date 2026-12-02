@@ -174,7 +174,7 @@ echo "smoke: source without notifications after enable: one error, the source st
 if [ -z "${SMOKE_SIMULATE_UNDELIVERED:-}" ]; then
   # The script must fail when the source appears but its notification is never added.
   rc=0
-  out=$(SMOKE_SIMULATE_UNDELIVERED=1 "$0" 2>&1) || rc=$?
+  out=$(SMOKE_SIMULATE_UNDELIVERED=1 bash "$0" 2>&1) || rc=$?
   if [ "$rc" != 1 ] || ! grep -q 'stock run: the test notification never arrived' <<<"$out"; then
     echo "$out" >&2
     fail "undelivered run: expected exit 1 'never arrived', got exit $rc"
