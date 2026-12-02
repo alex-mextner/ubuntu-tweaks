@@ -207,6 +207,13 @@ class Cgroup:
             return False
         return unit.cgroup is None or self._pid_cgroup(pid) == unit.cgroup
 
+    def still_sampled(self, unit, pid, procs):
+        """Whether `pid` of a sampled `unit` is still the process the sample saw (same parent
+        and command, same cgroup where one is named): the guard before a never-frozen tree is
+        signalled from start times read now, which cannot tell a recycled pid by themselves."""
+        seen = unit_procs(unit, procs, self.proc_root).get(pid)
+        return seen is not None and self._still_member(unit, pid, seen)
+
     def kill(self, unit, procs, protected_pids=frozenset()):
         """SIGKILL the heaviest non-leader, non-protected child and return `[pid]`; `[]` when
         nothing below the leader is worth killing, or when that child is no longer the
@@ -234,13 +241,15 @@ class Cgroup:
         return [pid]
 
     def kill_unit(self, unit, procs, protected_pids=frozenset(), starts=None):
-        """The user's Quit / `memguard kill <unit>`: SIGKILL the whole unit, leader included,
-        and return the pids it covered. A cgroup unit goes through `cgroup.kill` after the
-        orphan path's checks (the directory is still the sampled cgroup, every sampled pid
-        still a member — else `[]`, nothing of ours is there); one holding a protected pid
-        is never `cgroup.kill`ed: every other still-member pid is signalled by literal pid.
-        A tree is signalled pid by pid against `starts` (its Frozen record's start times:
-        a recycled pid is not ours); without them it is refused, as freeze/thaw are."""
+        """The user's Quit / `memguard kill <unit>` or an unheeded finding: SIGKILL the whole unit,
+        leader included, and return the pids it covered. A cgroup unit goes through `cgroup.kill`
+        when the directory is still the sampled cgroup and its sampled pids that still exist all
+        still sit in it (a pid that left the cgroup is not ours: `[]`); a pid that exited since the
+        sample is no reason to refuse — a busy scope always loses some — but a unit none of whose
+        pids is left there is `[]`, nothing of ours is in that directory now. One holding a
+        protected pid is never `cgroup.kill`ed: every other member is signalled by literal pid. A
+        tree is signalled pid by pid against `starts` (its Frozen record's start times: a recycled
+        pid is not ours); without them it is refused, as freeze/thaw are."""
         if _protected(unit):
             raise ProtectedUnit(unit.key)
         if not self._is_cgroup(unit):
@@ -252,14 +261,22 @@ class Cgroup:
         if not unit.pids or not self._same_cgroup(unit):
             return []
         procs = unit_procs(unit, procs, self.proc_root)
-        if not all(p in procs and self._still_member(unit, p, procs[p]) for p in unit.pids):
+        members = []
+        for p in unit.pids:
+            path = self._pid_cgroup(p)
+            if path is None:  # exited since the sample
+                continue
+            if not self._still_member(unit, p, procs.get(p)):
+                return []
+            members.append(p)
+        if not members:
             return []
-        if set(unit.pids) & set(protected_pids):
-            pids = [p for p in unit.pids if p not in protected_pids]
+        if set(members) & set(protected_pids):
+            pids = [p for p in members if p not in protected_pids]
             _signal(pids, signal.SIGKILL)
             return pids
         _write(os.path.join(self.cg_root, unit.cgroup, "cgroup.kill"), "1")
-        return list(unit.pids)
+        return members
 
 
 # ----------------------------------------------------------------------------- hook JSON
@@ -299,9 +316,10 @@ def unit_json(unit, cg_root="/sys/fs/cgroup"):
     }
 
 
-def hook_payload(stage, unit, growth, top, machine, reasons, nth, cg_root="/sys/fs/cgroup"):
+def hook_payload(stage, unit, growth, top, machine, reasons, nth, cg_root="/sys/fs/cgroup", extra=None):
     """The schema-1 hook JSON (spec § Policy model). `top` is `unit_top`'s list; `reasons` the
-    engine's list for the unit — while a swap drain runs it ends with DRAIN_NOTE (R1)."""
+    engine's list for the unit — while a swap drain runs it ends with DRAIN_NOTE (R1). `extra`
+    adds the keys of one stage (`killed`: `killed_pids`, `grace_s`)."""
     reasons = list(reasons)
     if machine.draining and (not reasons or reasons[-1] != DRAIN_NOTE):
         reasons.append(DRAIN_NOTE)
@@ -324,6 +342,7 @@ def hook_payload(stage, unit, growth, top, machine, reasons, nth, cg_root="/sys/
             "nth": nth,
         }
     )
+    payload.update(extra or {})
     return payload
 
 
@@ -579,6 +598,7 @@ class Notifier:
         self.runner = runner
         self.results = {}
         self.pending = {}  # key -> token of the delivery whose result is wanted
+        self.ids = {}  # key -> (id, session) of the unit's live default notice; session = _session(env)
         self.lock = threading.Lock()
 
     def result(self, key):
@@ -592,18 +612,30 @@ class Notifier:
 
     def forget(self, key):
         """The unit under `key` exited: a hook still running for it publishes nothing, and a
-        new unit at the same key never sees its channel result."""
+        new unit at the same key never sees its channel result or notice id."""
         with self.lock:
             self.results.pop(key, None)
             self.pending.pop(key, None)
+            self.ids.pop(key, None)
 
     def notify(self, unit, payload, action, desktop_env, name=None):
+        """Delivers one stage's notice. `warn`/`high` deliveries publish a channel result (no
+        channel at `high` freezes the unit); `killed` and `resolved` only tell, whatever the hook
+        answers. The default (no `exec`) desktop notice carries `-p` so its id is kept, and a later
+        one for the same unit replaces it (`-r <id>`) instead of stacking."""
         key = unit.key
         token = object()
+        stage = payload.get("stage")
+        records = stage not in ("killed", "resolved")
+        default = not action.exec
+        session = _session(desktop_env)
 
         def on_done(r):
             with self.lock:
-                if self.pending.get(key) is token:
+                if records and self.pending.get(key) is token:
+                    shown = r.stdout.strip()
+                    if default and r.rc == 0 and shown.isdigit() and stage in ("warn", "high"):
+                        self.ids[key] = (int(shown), session)
                     self.results[key] = NotifyResult(r.rc, r.rc == 0, r.out)
                     del self.pending[key]
 
@@ -611,13 +643,55 @@ class Notifier:
             argv, stdin, extra_env = action.exec, json.dumps(payload).encode(), None
         else:
             title = name or scope_name(unit.key)
-            if payload.get("nth", 1) > 1:
-                title = f"{title} — warning #{payload['nth']}"
-            body = steer_text(payload["reasons"], payload["draining"])
-            argv, stdin, extra_env = ["notify-send", "-u", "normal", "-a", "memguard", title, body], None, desktop_env
-        with self.lock:
-            self.pending[key] = token
+            urgency = "normal"
+            if stage == "killed":
+                title, urgency = f"{title} — stopped", "critical"
+                body = (
+                    f"Still over its limits after {_duration(payload.get('grace_s', 0))}: "
+                    f"{'; '.join(payload['reasons'])}. {len(payload.get('killed_pids', []))} processes stopped."
+                )
+            else:
+                if payload.get("nth", 1) > 1:
+                    title = f"{title} — warning #{payload['nth']}"
+                body = steer_text(payload["reasons"], payload["draining"])
+            argv = ["notify-send", "-p", "-u", urgency, "-a", "memguard"]
+            with self.lock:
+                shown = self.ids.pop(key, None) if stage == "killed" else self.ids.get(key)
+            if shown is not None and shown[1] == session:  # an id from another session is another app's
+                argv += ["-r", str(shown[0])]
+            argv += [title, body]
+            stdin, extra_env = None, desktop_env
+        if records:
+            with self.lock:
+                self.pending[key] = token
         return self.runner.run_bg(argv, f"notify {key}", stdin, unit.uid, on_done, extra_env=extra_env, cls=unit.cls)
+
+    def clear(self, unit, desktop_env):
+        """Closes the unit's live default desktop notice (its finding resolved or the unit left);
+        the thread, or None when there is none."""
+        with self.lock:
+            shown = self.ids.pop(unit.key, None)
+        if shown is None or shown[1] != _session(desktop_env):
+            return None
+        argv = [
+            "gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
+            "--object-path", "/org/freedesktop/Notifications",
+            "--method", "org.freedesktop.Notifications.CloseNotification", str(shown[0]),
+        ]  # fmt: skip
+        return self.runner.run_bg(
+            argv, f"close notice {unit.key}", None, unit.uid, lambda r: None, extra_env=desktop_env, cls=unit.cls
+        )
+
+
+def _session(desktop_env):
+    """Which desktop session a notice id belongs to: the borrowed display env. The server numbers
+    its notices afresh when a session restarts, so an id kept from another one could replace or
+    close an unrelated application's notice."""
+    return tuple(sorted((desktop_env or {}).items()))
+
+
+def _duration(seconds):
+    return f"{seconds / 60:g} min" if seconds >= 60 else f"{seconds:g} s"
 
 
 # ----------------------------------------------------------------------------- display

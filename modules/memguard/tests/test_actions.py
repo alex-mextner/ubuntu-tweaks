@@ -301,6 +301,23 @@ class CgroupTest(unittest.TestCase):
             got = self.cg.kill_unit(unit(), procs_with_children())
         kill.assert_not_called()
         self.assertEqual((self.read("cgroup.kill"), got), ("", []))
+        # a pid that exited since the sample (a busy scope always loses some) is no reason to refuse:
+        # the members that remain go; and a unit none of whose sampled pids is left is not ours
+        self.box.add_proc(201, 100, "bun", anon=6 * GB)
+        self.box.write_procs(self.scope, [100, 201, 202])
+        shutil.rmtree(os.path.join(self.box.proc, "202"))
+        with mock.patch("os.kill") as kill:
+            got = self.cg.kill_unit(unit(), procs_with_children())
+        kill.assert_not_called()
+        self.assertEqual((self.read("cgroup.kill"), got), ("1", [100, 201]))
+        with open(os.path.join(self.scope, "cgroup.kill"), "w") as f:
+            f.write("")
+        for pid in ("100", "201"):
+            shutil.rmtree(os.path.join(self.box.proc, pid))
+        with mock.patch("os.kill") as kill:
+            got = self.cg.kill_unit(unit(), procs_with_children())
+        kill.assert_not_called()
+        self.assertEqual((self.read("cgroup.kill"), got), ("", []))
         # a scope replaced since the record was written is not ours
         record = SimpleNamespace(key=SCOPE, cgroup=SCOPE, cgroup_id=5, pids=[100], cls=None)
         with mock.patch("os.kill") as kill:
@@ -420,11 +437,25 @@ class CgroupTest(unittest.TestCase):
             assigned[("kill_unit", "pids")],
             [
                 "[pid for pid, start in zip(unit.pids, starts) if self.pid_start(pid) == start]",
-                "[p for p in unit.pids if p not in protected_pids]",
+                "[p for p in members if p not in protected_pids]",
             ],
         )
         # the only other signal: the hook session the runner itself started, at its timeout
         self.assertEqual(killpg_sites, [("run", "proc.pid")])
+
+    def test_still_sampled_refuses_a_pid_recycled_since_the_sample(self):
+        """A never-frozen tree is killed from start times read at the kill; this check is what
+        tells the sampled process from a stranger that took its pid number meanwhile."""
+        tree = SimpleNamespace(key="pid-100", kind="tree", cgroup=None, pids=[100, 201, 202])
+        self.box.add_proc(100, LAUNCHER, "omp", anon=1 * GB)
+        self.box.add_proc(201, 100, "bun", anon=6 * GB)
+        self.box.add_proc(202, 100, "node", anon=1 * GB)
+        procs = procs_with_children()
+        self.assertEqual([self.cg.still_sampled(tree, p, procs) for p in tree.pids], [True, True, True])
+        self.box.add_proc(201, 1, "sshd", anon=1 * GB)  # recycled: another parent and command
+        shutil.rmtree(os.path.join(self.box.proc, "202"))  # gone
+        self.assertEqual([self.cg.still_sampled(tree, p, procs) for p in tree.pids], [True, False, False])
+        self.assertFalse(self.cg.still_sampled(tree, 300, procs))  # never in the sample
 
     def test_tree_freeze_sends_sigstop_to_every_pid(self):
         """A tree is stopped and resumed from its Frozen record: pids plus the start times
@@ -774,7 +805,7 @@ class NotifyTest(unittest.TestCase):
             t.join(10)
         with open(os.path.join(tmp, "argv")) as f:
             argv = f.read().splitlines()
-        self.assertEqual(argv, ["-u", "normal", "-a", "memguard", "Files", "Why: (a) avail 15% < 25%"])
+        self.assertEqual(argv, ["-p", "-u", "normal", "-a", "memguard", "Files", "Why: (a) avail 15% < 25%"])
         with open(os.path.join(tmp, "env")) as f:
             self.assertEqual(f.read().strip(), "wayland-7")
         self.assertTrue(self.notifier.results[SCOPE].channel)
@@ -784,7 +815,88 @@ class NotifyTest(unittest.TestCase):
                 unit(), dict(self.payload, nth=2), Action(stage="warn", do="notify"), {}, name="Files"
             ).join(10)
         with open(os.path.join(tmp, "argv")) as f:
-            self.assertEqual(f.read().splitlines()[4], "Files — warning #2")
+            self.assertEqual(f.read().splitlines()[5], "Files — warning #2")
+
+    def fake_tools(self, notify_out="42"):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        for name, body in (
+            ("notify-send", f"printf '%s\\n' \"$@\" > {tmp}/notify-argv; echo '{notify_out}'"),
+            ("gdbus", f"printf '%s\\n' \"$@\" >> {tmp}/gdbus-argv; echo '()'"),
+        ):
+            path = os.path.join(tmp, name)
+            with open(path, "w") as f:
+                f.write(f"#!/bin/sh\n{body}\n")
+            os.chmod(path, 0o755)
+        patch = mock.patch.dict(os.environ, {"PATH": tmp + os.pathsep + os.environ["PATH"]})
+        patch.start()
+        self.addCleanup(patch.stop)
+        return tmp
+
+    def lines(self, tmp, name):
+        with open(os.path.join(tmp, name)) as f:
+            return f.read().splitlines()
+
+    def test_a_repeat_replaces_the_desktop_notice_and_clear_closes_it(self):
+        """Ticket #143: old notices pile up; the default path keeps the notification id, replaces the
+        notice with `-r <id>` instead of stacking a second one and closes it when the finding resolves."""
+        tmp = self.fake_tools("42")
+        warn = Action(stage="warn", do="notify")
+        env = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus", "WAYLAND_DISPLAY": "wayland-0"}
+        self.notifier.notify(unit(), self.payload, warn, env, name="Files").join(10)
+        self.assertNotIn("-r", self.lines(tmp, "notify-argv"))
+        self.notifier.notify(unit(), dict(self.payload, nth=2), warn, env, name="Files").join(10)
+        argv = self.lines(tmp, "notify-argv")
+        self.assertEqual(argv[argv.index("-r") + 1], "42")
+        self.notifier.clear(unit(), env).join(10)
+        self.assertEqual(
+            self.lines(tmp, "gdbus-argv"),
+            [
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.CloseNotification",
+                "42",
+            ],
+        )
+        self.assertIsNone(self.notifier.clear(unit(), env))  # nothing left to close
+        self.notifier.notify(unit(), self.payload, warn, env, name="Files").join(10)
+        self.assertNotIn("-r", self.lines(tmp, "notify-argv"))  # a new finding is a new notice
+
+    def test_a_notice_id_from_another_desktop_session_is_never_reused_or_closed(self):
+        """The server numbers its notices afresh when a session restarts: an id kept from the old
+        one could replace or close an unrelated application's notice."""
+        tmp = self.fake_tools("42")
+        warn = Action(stage="warn", do="notify")
+        before = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus", "WAYLAND_DISPLAY": "wayland-0"}
+        after = dict(before, WAYLAND_DISPLAY="wayland-1")
+        self.notifier.notify(unit(), self.payload, warn, before, name="Files").join(10)
+        self.notifier.notify(unit(), dict(self.payload, nth=2), warn, after, name="Files").join(10)
+        self.assertNotIn("-r", self.lines(tmp, "notify-argv"))
+        self.notifier.notify(unit(), self.payload, warn, before, name="Files").join(10)
+        self.assertIsNone(self.notifier.clear(unit(), after))
+        self.assertFalse(os.path.exists(os.path.join(tmp, "gdbus-argv")))
+
+    def test_a_notify_send_that_prints_no_id_is_replaced_by_nothing(self):
+        tmp = self.fake_tools("not a number")
+        warn = Action(stage="warn", do="notify")
+        self.notifier.notify(unit(), self.payload, warn, {}, name="Files").join(10)
+        self.notifier.notify(unit(), dict(self.payload, nth=2), warn, {}, name="Files").join(10)
+        self.assertNotIn("-r", self.lines(tmp, "notify-argv"))
+        self.assertIsNone(self.notifier.clear(unit(), {}))
+
+    def test_a_default_kill_notice_is_critical_and_says_what_was_killed(self):
+        tmp = self.fake_tools()
+        payload = dict(self.payload, stage="killed", killed_pids=[100, 201, 202], grace_s=600)
+        self.notifier.notify(unit(), payload, Action(stage="killed", do="notify"), {}, name="Files").join(10)
+        argv = self.lines(tmp, "notify-argv")
+        self.assertEqual(argv[:5], ["-p", "-u", "critical", "-a", "memguard"])
+        self.assertEqual(argv[5], "Files — stopped")
+        self.assertIn("10 min", argv[6])
+        self.assertIn("3 processes", argv[6])
 
 
 class DisplayTest(unittest.TestCase):

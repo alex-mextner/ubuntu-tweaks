@@ -29,7 +29,8 @@ from dataclasses import dataclass
 from os import path
 
 HERE = path.dirname(path.realpath(__file__))
-sys.path[:0] = [HERE, "/usr/local/lib/memguard"]
+sys.path.insert(0, HERE)
+sys.path.append("/usr/local/lib/memguard")  # the installed copy; PYTHONPATH and the repo dir win over it
 import memguard_config  # noqa: E402
 import memguard_proto as proto  # noqa: E402
 

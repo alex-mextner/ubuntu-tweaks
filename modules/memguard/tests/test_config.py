@@ -1,4 +1,4 @@
-"""memguard_config: the daemon's memguard.toml over DEFAULTS, user overrides, rendering.
+"""memguard_config: the daemon's memguard.toml over DEFAULTS, rendering.
 
 Run: python3 -B -m unittest discover -s modules/memguard/tests
 """
@@ -13,7 +13,7 @@ import unittest
 MODULE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, MODULE)
 import memguard_swap as ms  # noqa: E402
-from memguard_config import DEFAULTS, ConfigError, load_config, merge_overrides, render  # noqa: E402
+from memguard_config import DEFAULTS, ConfigError, load_config, render  # noqa: E402
 
 
 def toml_file(text):
@@ -27,10 +27,10 @@ class Defaults(unittest.TestCase):
     def test_defaults_match_spec(self):
         self.assertEqual(DEFAULTS["warn"]["low_avail_pct"], 25)
         self.assertEqual(DEFAULTS["critical"]["psi_full_avg10"], 20)
-        self.assertEqual(DEFAULTS["warn"]["repeat_cooldown_s"], 900)
+        self.assertEqual(DEFAULTS["warn"]["resolve_after_s"], 300)
         self.assertEqual(DEFAULTS["daemon"]["interval_s"], 2)
         self.assertEqual(DEFAULTS["warn"]["swap_blame_gb"], 0.5)
-        self.assertEqual(DEFAULTS["warn"]["repeat_delta_gb"], 1)
+        self.assertNotIn("repeat_delta_gb", DEFAULTS["warn"])
         self.assertEqual(DEFAULTS["warn"]["kill_min_gb"], 0.5)
         self.assertEqual(DEFAULTS["critical"]["avail_pct"], 10)
         self.assertEqual(DEFAULTS["daemon"]["log"], "/var/log/memguard/memguard.log")
@@ -49,10 +49,10 @@ class Defaults(unittest.TestCase):
         self.assertEqual(DEFAULTS["warn"]["low_avail_pct"], 25)
         self.assertEqual(ms.DEFAULTS["drain_min_used_gb"], 4.0)
         self.assertEqual(DEFAULTS["daemon"]["interval_s"], 2)
-        cfg["swap"]["heavy_locks"].clear()
-        self.assertEqual(ms.DEFAULTS["heavy_locks"], ["/tmp/3d-cli-heavy.lock"])
-        self.assertEqual(ms.load_config("/nonexistent")["heavy_locks"], ["/tmp/3d-cli-heavy.lock"])
-        self.assertEqual(load_config("/nonexistent")["swap"]["heavy_locks"], ["/tmp/3d-cli-heavy.lock"])
+        cfg["swap"]["heavy_locks"].append("/tmp/x.lock")
+        self.assertEqual(ms.DEFAULTS["heavy_locks"], [])
+        self.assertEqual(ms.load_config("/nonexistent")["heavy_locks"], [])
+        self.assertEqual(load_config("/nonexistent")["swap"]["heavy_locks"], [])
 
     def test_layout_covers_every_default_key(self):
         import memguard_config
@@ -115,37 +115,20 @@ class Defaults(unittest.TestCase):
         self.assertEqual(cfg["swap"]["drain_headroom_gb"], 8.0)
         self.assertEqual(ms.DEFAULTS["drain_min_used_gb"], 4.0)  # not mutated
 
-    def test_user_override_wins(self):
-        user = "[modules.memguard.config.critical]\navail_pct = 12\n[modules.other]\ny = 2\n"
-        cfg = merge_overrides(DEFAULTS, user)
-        self.assertEqual(cfg["critical"]["avail_pct"], 12)
-        self.assertEqual(cfg["critical"]["psi_full_avg10"], 20)
-        self.assertEqual(cfg["warn"], DEFAULTS["warn"])
-        self.assertEqual(DEFAULTS["critical"]["avail_pct"], 10)
-        self.assertEqual(merge_overrides(DEFAULTS, "[modules.other]\ny = 2\n"), DEFAULTS)
-        with self.assertRaises(ConfigError) as cm:
-            merge_overrides(DEFAULTS, "[modules.memguard.config.swap]\nbogus = 1\n")
-        self.assertEqual(cm.exception.key, "swap.bogus")
-        with self.assertRaises(ConfigError):
-            merge_overrides(DEFAULTS, '[modules.memguard.config.warn]\ngrowth_gb = "4"\n')
-
     def test_render_round_trips(self):
         base = toml_file('[warn]\nlow_avail_pct = 20\n[swap]\nheavy_locks = []\n[extra]\nx = 1\ns = "a\\"b"\n')
-        cfg = merge_overrides(load_config(base), "[modules.memguard.config.critical]\navail_pct = 12\n")
+        cfg = load_config(base)
         self.assertEqual(tomllib.loads(render(cfg)), cfg)
         self.assertEqual(tomllib.loads(render(DEFAULTS)), DEFAULTS)
         odd = {**DEFAULTS, "extra.section": {"a.b": 1, "with space": True, "t": {"x.y": [1.5, "z"]}}}
         self.assertEqual(tomllib.loads(render(odd)), odd)
-        dated = merge_overrides(
-            DEFAULTS,
-            "[modules.memguard.config.extra]\nd = 2026-10-15\n"
-            "dt = 2026-10-15T10:20:30.5+02:00\nlocal = 2026-10-15T10:20:30\nt = 10:20:30\n",
+        dated = load_config(
+            toml_file(
+                "[extra]\nd = 2026-10-15\ndt = 2026-10-15T10:20:30.5+02:00\nlocal = 2026-10-15T10:20:30\nt = 10:20:30\n"
+            )
         )
         self.assertEqual(tomllib.loads(render(dated)), dated)
-        loose = merge_overrides(
-            load_config(toml_file("flag = true\n[[extra]]\nx = 1\n[[extra]]\nx = 2\n")),
-            "[modules.memguard.config.warn]\ngrowth_gb = 5\n",
-        )
+        loose = load_config(toml_file("flag = true\n[[extra]]\nx = 1\n[[extra]]\nx = 2\n[warn]\ngrowth_gb = 5\n"))
         self.assertEqual((loose["extra"], loose["flag"]), ([{"x": 1}, {"x": 2}], True))
         self.assertEqual(loose["warn"]["growth_gb"], 5)
         self.assertEqual(tomllib.loads(render(loose)), loose)
@@ -156,6 +139,10 @@ class Defaults(unittest.TestCase):
         }
         self.assertEqual(tomllib.loads(render(ugly)), ugly)
 
+    def test_the_shipped_memguard_toml_is_the_rendering_of_the_defaults(self):
+        with open(os.path.join(MODULE, "memguard.toml"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), render(DEFAULTS))
+
 
 class Cli(unittest.TestCase):
     def run_cli(self, *args):
@@ -164,20 +151,19 @@ class Cli(unittest.TestCase):
         )
 
     def test_render_and_get(self):
-        base = toml_file("[warn]\nlow_avail_pct = 20\n")
-        user = toml_file("[modules.memguard.config.critical]\navail_pct = 12\n")
-        r = self.run_cli("--render", base, "--user-config", user)
+        base = toml_file('[warn]\nlow_avail_pct = 20\n[critical]\navail_pct = 12\n[swap]\nuser = "alice"\n')
+        r = self.run_cli("--render", base)
         self.assertEqual(r.returncode, 0, r.stderr)
         rendered = tomllib.loads(r.stdout)
         self.assertEqual(rendered["warn"]["low_avail_pct"], 20)
         self.assertEqual(rendered["critical"]["avail_pct"], 12)
-        self.assertEqual(rendered["swap"], ms.DEFAULTS)
-        r = self.run_cli("--config", base, "--user-config", user, "--get", "critical.avail_pct")
+        self.assertEqual(rendered["swap"], {**ms.DEFAULTS, "user": "alice"})
+        r = self.run_cli("--config", base, "--get", "critical.avail_pct")
         self.assertEqual((r.returncode, r.stdout), (0, "12\n"))
         r = self.run_cli("--config", base, "--get", "swap.user")
-        self.assertEqual((r.returncode, r.stdout), (0, "ultra\n"))
-        r = self.run_cli("--config", base, "--get", "swap.heavy_locks")
-        self.assertEqual((r.returncode, r.stdout), (0, "/tmp/3d-cli-heavy.lock\n"))
+        self.assertEqual((r.returncode, r.stdout), (0, "alice\n"))
+        r = self.run_cli("--config", toml_file('[swap]\nheavy_locks = ["/a", "/b"]\n'), "--get", "swap.heavy_locks")
+        self.assertEqual((r.returncode, r.stdout), (0, "/a\n/b\n"))
         r = self.run_cli("--config", toml_file("[extra]\nflag = true\nn = 2.5\n"), "--get", "extra.flag")
         self.assertEqual((r.returncode, r.stdout), (0, "true\n"))
         r = self.run_cli("--config", toml_file("[extra]\nflag = true\nn = 2.5\n"), "--get", "extra.n")

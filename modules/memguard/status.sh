@@ -34,7 +34,7 @@ for entry in "${files[@]}"; do
   case "$(entry_state "$render/$src" "$R$dst" "$mode")" in
     same) ;;
     missing) bad "? $dst (missing)" ;;
-    unreadable) echo "? $dst (not readable without sudo; compared when run as root)" ;;
+    unreadable) bad "? $dst (not readable without sudo and the install stamp does not vouch for it)" ;;
     differs) bad "~ $dst" ;;
     mode) bad "~ $dst (mode $(stat -c %a "$R$dst"), want $mode)" ;;
   esac
@@ -124,5 +124,5 @@ if [ "$problems" = 0 ]; then
   echo "memguard status: ok"
   exit 0
 fi
-echo "memguard status: $problems problem(s); apply with: sudo $here/install.sh"
+echo "memguard status: $problems problem(s); apply with: ubuntu-tweak apply --commit (it hands the profile's [modules.memguard] options to install.sh; a bare install.sh renders the shipped values)"
 exit 3
