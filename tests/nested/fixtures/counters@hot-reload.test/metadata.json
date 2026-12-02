@@ -1,0 +1,6 @@
+{
+  "uuid": "counters@hot-reload.test",
+  "name": "Hot reload test counters",
+  "description": "Test fixture, never shipped: counts the live signal handlers and the actors on the stage, for the nested hot-reload scenario.",
+  "shell-version": ["50"]
+}

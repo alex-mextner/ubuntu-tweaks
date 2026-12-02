@@ -1,0 +1,8 @@
+{
+  "uuid": "shell-hot-reload@ubuntu-tweaks",
+  "name": "Shell Hot Reload",
+  "description": "Lets ubuntu-tweak load a newly copied extension and reload a changed one without a logout, over a private session-bus name.",
+  "shell-version": ["50"],
+  "session-modes": ["user", "unlock-dialog"],
+  "version": 1
+}

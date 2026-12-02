@@ -38,7 +38,6 @@ from ubuntu_tweaks.errors import ConfigError
 from ubuntu_tweaks.manifest import Manifest, SourceKind, module_defaults
 
 METADATA_FILE = "metadata.json"
-RELOGIN_HINT = "Log out and back in to load new or changed GNOME extension code (Shell on Wayland reads it at login)."
 
 
 @dataclass(frozen=True)

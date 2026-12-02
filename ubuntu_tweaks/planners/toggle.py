@@ -98,7 +98,7 @@ class EnableExtension(_ExtensionListAction):
 
 class DisableConflict(_ExtensionListAction):
     """Turn a conflicting extension off, but only once the replacement can actually load: disabling the Ubuntu dock
-    while hyperdock is only linked (GNOME on Wayland reads new extension code at login) would leave no dock at all."""
+    while hyperdock is only linked (the Shell has not loaded it yet) would leave no dock at all."""
 
     kind = "disable"
 
@@ -115,7 +115,9 @@ class DisableConflict(_ExtensionListAction):
 
     def describe(self) -> str:
         waiting = (
-            "" if self._replacement_loaded() else f"; waits until the shell has loaded {self.scope} (log out and in)"
+            ""
+            if self._replacement_loaded()
+            else f"; waits until the shell has loaded {self.scope} (the running Shell has not loaded it yet)"
         )
         return f"disable {self._label()} (conflicts with module {self.scope}{waiting})"
 
@@ -129,7 +131,8 @@ class DisableConflict(_ExtensionListAction):
         uuid = self.resolved()
         if not self._replacement_loaded():
             raise ManualStepRequired(
-                f"{uuid} stays enabled until the shell has loaded {self.scope}: log out and back in, then run "
+                f"{uuid} stays enabled until the running shell has loaded {self.scope}: the end of this run loads it when the "
+                "hot-reload host is in the session (else log out and back in); then run "
                 "`ubuntu-tweak apply --commit` again (the autoheal module does that at login)"
             )
         _edit(self.backend, ENABLED, remove=uuid)

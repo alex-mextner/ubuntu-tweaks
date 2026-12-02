@@ -6,7 +6,7 @@ Assumptions: ``dotfiles_rc.provided`` decides which files (the checkout's ``.zpr
 that the profile's ``files/`` does not link). Each becomes a ``SymlinkAction`` of kind ``dotfiles-link`` (nothing at
 ``~/<name>``) or ``dotfiles-link-replace`` (a real file or another link is there: copied to the backup directory
 first, spec invariant 5). The actions run in the BASE phase right after the ``dotfiles`` module's clone, so they
-precede the brew steps; they are not extension code (no re-login hint, no staged settings pass).
+precede the brew steps; they are not extension code (no Shell reload, no staged settings pass).
 
 Public API: ``build(ctx, backend, *, home=None)``.
 """

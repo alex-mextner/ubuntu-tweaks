@@ -24,13 +24,16 @@ Public API:
 - ``header_lines(ctx, title) -> list[str]``, ``engine_version(ctx)``, ``print_warnings(lines)``: the
   explained (``ui.rich()``) header and warnings block of ``apply`` / ``status``.
 - ``apply(ctx, *, commit, no_sudo, extra_actions=(), backend_factory=open_backend,
-  relogin_hint=False, relocate=None, title="apply", preview_footer="apply.footer", root=None) -> int``: prints the
+  relocate=None, title="apply", preview_footer="apply.footer", root=None) -> int``: prints the
   preview, or executes and prints ``N changed`` (interactive: numbered progress and a summary, see the
   spec's *Output*). ``title`` / ``preview_footer`` let ``init`` and ``update`` frame the same preview.
   ``root`` is the ``elevation.RootSession`` that asks for root once, before the first root action (also again
   after a rebuild that adds root actions); without one ``apply`` makes its own for the call. A preview and
   ``--no-sudo`` never ask.
-- ``RELOGIN_HINT``.
+- After the plan ran, ``--commit`` calls ``hot_reload.sync`` for the extensions the enabled modules install: what changed is
+  loaded into the running Shell and reported per extension (``hot_reload``), and "Log out and back in" is printed only
+  for what cannot be hot-loaded, with the exact reason. A Shell/mutter package upgrade that the running Shell has not
+  picked up is reported once (``hot_reload.pending_shell_restart``); nothing restarts the Shell.
 """
 
 from __future__ import annotations
@@ -46,8 +49,9 @@ from ubuntu_tweaks.actions import Action, Blocked, ExecutionResult, Failure, Pha
 from ubuntu_tweaks.checkout import warning_line
 from ubuntu_tweaks.context import Context
 from ubuntu_tweaks.elevation import NOTHING_CHANGED, RootSession, RootUnavailable
-from ubuntu_tweaks.errors import ExitCode
-from ubuntu_tweaks.extension import RELOGIN_HINT, extension_modules, tilde
+from ubuntu_tweaks.errors import ExitCode, UbuntuTweakError
+from ubuntu_tweaks import hot_reload
+from ubuntu_tweaks.extension import extension_modules, tilde
 from ubuntu_tweaks.planners import build_actions, collect_warnings
 from ubuntu_tweaks.identity import Location, locate, missing_lines
 from ubuntu_tweaks.profile import Profile
@@ -216,7 +220,6 @@ def apply(
     no_sudo: bool,
     extra_actions: Iterable[Action] = (),
     backend_factory: BackendFactory | None = None,
-    relogin_hint: bool = False,
     relocate: Callable[[], Location] | None = None,
     title: str = "apply",
     preview_footer: str = "apply.footer",
@@ -243,7 +246,6 @@ def apply(
             extras=extras,
             no_sudo=no_sudo,
             backend_factory=backend_factory,
-            relogin_hint=relogin_hint,
             relocate=relocate,
             root=session,
         )
@@ -323,6 +325,33 @@ def _root_remainder(state: _RunState, skipped: tuple[Action, ...]) -> str:
     return "\n".join(lines)
 
 
+def _waiting_on(action: Action) -> tuple[str | None, str | None]:
+    """What a ``disable`` step is about, whatever its text says (it changes while the step waits): the module it waits
+    for and the extension it turns off."""
+    resolved = getattr(action, "resolved", None)
+    try:
+        return action.scope, resolved() if callable(resolved) else None
+    except UbuntuTweakError:
+        return action.scope, None
+
+
+def _sync_shell(ctx: Context, installed: set[str]) -> tuple[hot_reload.SyncResult, hot_reload.Managed | None]:
+    """Bring the extensions this run (or an earlier ``git pull``) changed into the running Shell, without a logout, and
+    what the enabled modules put there. ``installed``: the modules whose link or submodule action FINISHED in this run;
+    only an extension module's counts as new extension code (a dotfile link does not, and neither does a failed link)."""
+    try:
+        found = hot_reload.managed(ctx)
+        if not found.uuids:
+            return hot_reload.SyncResult(), None
+        result = hot_reload.sync(
+            found.uuids, code_changed=bool(installed & found.modules), host_enabled=found.host_enabled
+        )
+        return result, found
+    except Exception as error:  # noqa: BLE001 - the work is done: the run must still finish its journal and summary
+        detail = f"the Shell extensions could not be checked: {error}"
+        return hot_reload.SyncResult((hot_reload.Outcome(None, hot_reload.Status.FAILED, detail),)), None
+
+
 def _commit(
     ctx: Context,
     plan: Plan,
@@ -330,11 +359,11 @@ def _commit(
     extras: tuple[Action, ...],
     no_sudo: bool,
     backend_factory: BackendFactory,
-    relogin_hint: bool,
     relocate: Callable[[], Location] | None,
     root: RootSession,
 ) -> int:
     executed: list[str] = []
+    installed: set[str] = set()  # modules whose link or submodule action finished
     state = _RunState(no_sudo)
     path = journal.journal_path()
     _announce_interrupted(path)
@@ -365,13 +394,18 @@ def _commit(
     blocked: list[Blocked] = []
     fallbacks: list[tuple[Action, str]] = []
 
+    def observe(action: Action, status: str, detail: str = "") -> None:
+        if status == "done" and action.kind in CODE_CHANGING and action.scope:
+            installed.add(action.scope)
+        run_journal.record(action, status, detail)
+
     def run_stage(stage: Plan) -> ExecutionResult:
         outcome = stage.execute(
             no_sudo=state.no_sudo,
             on_start=announce,
             on_done=done if ui.rich() else None,
             requires=_requires(ctx),
-            observer=run_journal.record,
+            observer=observe,
             on_retry=retrying,
         )
         failed.extend(outcome.failed)
@@ -433,13 +467,39 @@ def _commit(
         number += 1
         # a manual step reported in an earlier pass is not run again (its installer may have done work)
         plan = unsettled(build_plan(ctx, backend_factory(ctx), extras))
+    shell, found = _sync_shell(ctx, installed)
+    if found is not None:
+        # what waited for "the Shell has loaded the replacement" (the Ubuntu dock stays on until the new dock runs) can
+        # finish in this run now that the replacement is ACTIVE; its answer is read afresh from a rebuilt plan, and only
+        # the steps that were waiting (not the ones that failed) run again
+        ready = {module for module, uuids in found.by_module.items() if hot_reload.running(shell, uuids)}
+        waiting = {
+            key: _waiting_on(action)
+            for key, (action, _message) in manual.items()
+            if action.kind == "disable" and action.scope in ready
+        }
+        if waiting:
+            for key in waiting:
+                del manual[key]
+                settled.discard(key)
+            rebuilt = build_plan(ctx, backend_factory(ctx), extras)
+            wanted = set(waiting.values())
+            again = Plan(tuple(a for a in rebuilt.actions if _waiting_on(a) in wanted), rebuilt.satisfied)
+            if len(again):
+                progress["total"] = progress["number"] + runnable(again)
+                second = run_stage(again)
+                changed += second.changed
+                settle(second)
+    for failure in hot_reload.failures(shell):
+        failed.append(failure)
+        run_journal.record(failure.action, "failed", failure.message)
     final = ExecutionResult(
         changed, result.skipped, tuple(manual.values()), tuple(failed), tuple(blocked), tuple(fallbacks)
     )
-    relogin = relogin_hint or any(kind in CODE_CHANGING for kind in executed)
     code = _exit_code(len(failed), len(blocked), state, len(final.skipped), unconverged)
     run_journal.finish(code)
     remainder = _root_remainder(state, final.skipped)
+    restart = hot_reload.pending_shell_restart()
     if not ui.rich():
         print(f"{changed} changed")
         if final.fallbacks:
@@ -452,8 +512,10 @@ def _commit(
             print(remainder)
         elif final.skipped:
             print(final.render_skipped())
-        if relogin:
-            print(RELOGIN_HINT)
+        for line in hot_reload.render(shell):
+            print(line)
+        if restart:
+            print(ui.say("need", restart))
         if final.manual:
             print(final.render_manual())
         return code
@@ -480,8 +542,10 @@ def _commit(
         print(remainder)
     elif final.skipped:
         print(final.render_skipped())
-    if relogin:
-        print("\n".join(ui.wrap(RELOGIN_HINT, first=f"{ui.symbol('need')} ", names=("yellow",))))
+    for line in hot_reload.render(shell):
+        print(line)
+    if restart:
+        print(ui.say("need", restart))
     if final.manual:
         print(final.render_manual())
     pending = final.skipped or final.manual or final.failed or final.blocked

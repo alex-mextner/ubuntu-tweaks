@@ -1,0 +1,7 @@
+{
+  "uuid": "order-probe@hot-reload.test",
+  "name": "Hot reload order probe",
+  "description": "Test fixture, never shipped: loaded at login BEFORE the hot-reload host, so reloading it makes the Shell disable and enable the host.",
+  "shell-version": ["50"],
+  "session-modes": ["user", "unlock-dialog"]
+}

@@ -1,0 +1,20 @@
+description = "Hot reload: a new or changed GNOME extension loads into the running session without a logout (host extension, private session-bus name)"
+
+[source]
+kind = "local"
+path = "gnome-extensions/shell-hot-reload@ubuntu-tweaks"
+
+# GNOME Shell on Wayland reads extension code only at login, so the host itself is the one thing that needs a login:
+# once, when it is first installed. After that `apply`, `update` and the autoheal timer load changed extension code into
+# the running session through it (spec, Request 28). Nothing to run: `ubuntu-tweak finish` lists the step until the
+# Shell reports the host on the session bus.
+[[finish]]
+id = "hot-reload-login"
+title = "Log out and back in (loads the hot-reload host)"
+title_ru = "Выйти из сессии и войти снова (загрузит модуль горячей перезагрузки)"
+why = "GNOME Shell on Wayland loads extension code only at login, so the hot-reload host that apply just installed starts with one re-login. After it, extension updates load into the running session and need no logout."
+why_ru = "GNOME Shell на Wayland загружает код расширений только при входе, поэтому установленный apply модуль горячей перезагрузки стартует после одного перелогина. После него обновления расширений подхватываются в работающей сессии без выхода."
+action = "Save your work, log out (top-right menu, Power Off / Log Out, Log Out) and log in again; then run this command again to confirm."
+action_ru = "Сохрани работу, выйди из сессии (меню справа вверху, Выключить / Выйти, Выйти) и войди снова; потом запусти эту команду ещё раз для проверки."
+check = ["./finish", "check"]
+requires = ["apply"]
