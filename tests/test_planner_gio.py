@@ -15,6 +15,7 @@ except ModuleNotFoundError as error:
     raise unittest.SkipTest("PyGObject (python3-gi) is not importable in this interpreter") from error
 
 from ubuntu_tweaks.context import REPO_ROOT
+from ubuntu_tweaks.gsettings_tools import trusted_tool
 from ubuntu_tweaks.settings import GioBackend
 
 SCHEMA_XML = """<schemalist>
@@ -28,6 +29,8 @@ DEFAULTS = "[org/gnome/desktop/interface]\nclock-format='12h'\n"
 
 def find_tool(name: str) -> str | None:
     """Prefer the distro binary: a brew dbus-daemon cannot activate the distro's dconf service."""
+    if name == "dconf":
+        return trusted_tool(name)  # never a PATH lookalike (Homebrew's glib has no dconf backend)
     return shutil.which(name, path="/usr/bin:/bin") or shutil.which(name)
 
 

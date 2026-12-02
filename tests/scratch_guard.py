@@ -13,6 +13,8 @@ The parent test therefore exports the scratch HOME/XDG_*/DCONF_PROFILE *before* 
 import os
 from pathlib import Path
 
+from ubuntu_tweaks.scratch_dconf import live_database
+
 
 def scratch_problem(root: Path) -> str | None:
     """Why this process must not touch dconf, or None when it is provably inside the scratch session."""
@@ -26,6 +28,9 @@ def scratch_problem(root: Path) -> str | None:
     profile = os.environ.get("DCONF_PROFILE", "")
     if not profile or not os.path.realpath(profile).startswith(resolved + os.sep):
         return f"DCONF_PROFILE={profile!r} is not under the scratch root"
+    database = Path(os.environ["XDG_CONFIG_HOME"]) / "dconf" / "user"
+    if database.resolve() == live_database().resolve():
+        return f"the scratch dconf database {database} is the live one"
     if os.environ.get("GSETTINGS_BACKEND") != "dconf":
         return "GSETTINGS_BACKEND is not dconf"
     bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")

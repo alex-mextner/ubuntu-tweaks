@@ -4,7 +4,8 @@ Accessed via: ``planners/system_root.py``, ``planners/packages.py`` and ``planne
 take a ``Process`` (default: the real one) so their checks and installs are testable without
 touching the machine.
 
-Assumptions: ``query`` is for read-only checks (captured output, a timeout, never raises for a
+Assumptions: ``gsettings`` / ``dconf`` as ``argv[0]`` of any command here run as ``/usr/bin/<tool>`` with
+``GSETTINGS_BACKEND=dconf`` (``gsettings_tools.prepare``), never whatever ``PATH`` finds first. ``query`` is for read-only checks (captured output, a timeout, never raises for a
 missing binary); ``execute`` is for mutations (stdin stays the terminal so a child can read an answer and ``sudo`` can
 open ``/dev/tty`` for its password; stdout and stderr are pipes copied to ``sys.stdout`` / ``sys.stderr`` as they
 arrive, so the session log sees what the child shows) and raises ``CommandError`` on a non-zero exit.
@@ -49,6 +50,7 @@ from pathlib import Path
 from typing import IO
 
 from ubuntu_tweaks import watchdog
+from ubuntu_tweaks.gsettings_tools import prepare
 from ubuntu_tweaks.errors import UbuntuTweakError
 from ubuntu_tweaks.sessionlog import LineMasker
 
@@ -298,9 +300,10 @@ def run_streamed(
     Nothing is ever killed for being slow.
     """
     # A Python child on a pipe would hold its prompts back and mix its two streams: ask it not to buffer.
+    argv, env = prepare(argv, env)
     environment = {**(os.environ if env is None else env), "PYTHONUNBUFFERED": "1"}
     process = subprocess.Popen(
-        list(argv),
+        argv,
         cwd=cwd,
         stdin=subprocess.PIPE if input_text is not None else None,
         stdout=subprocess.PIPE,
@@ -385,9 +388,11 @@ def run(argv: Sequence[str], *, cwd: Path | None = None, capture: bool = False, 
             if returncode != 0:
                 raise CommandError(f"`{line}` failed with exit code {returncode}", returncode)
             return ""
+        command, env = prepare(argv)
         result = subprocess.run(
-            list(argv),
+            command,
             cwd=cwd,
+            env=env,
             check=True,
             text=True,
             stdout=subprocess.PIPE,
@@ -408,9 +413,11 @@ def run(argv: Sequence[str], *, cwd: Path | None = None, capture: bool = False, 
 class Process:
     def query(self, argv: Sequence[str], *, timeout: float = 60.0, cwd: Path | None = None) -> CommandResult:
         try:
+            command, env = prepare(argv)
             completed = subprocess.run(
-                list(argv),
+                command,
                 cwd=cwd,
+                env=env,
                 capture_output=True,
                 stdin=subprocess.DEVNULL,
                 text=True,

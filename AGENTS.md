@@ -57,6 +57,11 @@ and have the owner run the privileged part. A hand fix is not done until the eng
 `~/.config/glib-2.0/settings/keyfile`, NOT the real dconf). For the user's real settings use `/usr/bin/gsettings` and
 `/usr/bin/dconf`, and change them only through ubuntu-tweak (profile bundle), never by hand.
 
+**Trying a dconf key in scratch:** never `dconf write` / `gsettings set` with only `DCONF_PROFILE` or `XDG_CONFIG_HOME`
+exported: the bus-activated dconf-service ignores them and writes the live database. Use
+`scripts/scratch-dconf "$(mktemp -d)" write /org/example/key "'value'"` (also `read`, `dump`): it writes a scratch
+database without any bus, verifies by readback and exits 5 if the target is `~/.config/dconf/user`.
+
 ## Working here
 
 - Ticket first (`task new`), own worktree (`rig worktree create <name>`), small conventional commits, PR, `gh ship <PR>`.
