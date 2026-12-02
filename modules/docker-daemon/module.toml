@@ -12,7 +12,12 @@ install = "docker-daemon install"
 check = "docker-daemon check"
 preview = "docker-daemon plan"
 
-# The slice's name is the `slice` option: a profile declares etc:/etc/systemd/system/<slice>.slice in its coverage.toml.
 [[coverage]]
 match = ["etc:/etc/docker/daemon.json"]
 class = "tracked"
+
+# The slice is written while a memory limit is set, and its name is the `slice` option (default docker-limited).
+[[coverage_claim]]
+match = ["etc:/etc/systemd/system/{slice}.slice"]
+defaults = { slice = "docker-limited" }
+when_any = ["memory_high", "memory_max", "memory_swap_max"]

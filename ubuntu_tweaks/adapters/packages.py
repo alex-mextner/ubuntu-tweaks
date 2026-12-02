@@ -21,7 +21,8 @@ Assumptions:
   install spec: the name for apt/snap/flatpak/brew/npm/bun/cargo/pipx; for ``uv`` the source recorded in the tool's
   ``uv-receipt.toml`` (``name @ git+URL``, ``name @ file://PATH``, extras and specifier of a registry install), and a
   tool without a usable receipt, or a crate installed from git or a path, is written as a comment ``# "name",  # source unknown: set the spec by hand``:
-  a URL is never guessed.
+  a URL is never guessed. A ``uv`` / ``npm`` item whose name ``packages.toml`` already declares under the fallback
+  manager (``pipx`` / ``bun``) is written as a comment too: the loader rejects one name under both.
 
 Public API: ``NAME``, ``MANAGERS``, ``discover(ctx)``, ``owned(ctx)``, ``classify(ctx, item, rules)``,
 ``capture(ctx, items)``.
@@ -264,29 +265,40 @@ def _entry(manager: str, name: str, home: Path, off_registry: Collection[str]) -
     return name
 
 
+def _declared_under_fallback(ctx: Context) -> dict[str, set[str]]:
+    """``fallback manager -> names packages.toml declares under it`` (``pipx`` for ``uv``, ``bun`` for ``npm``)."""
+    packages = ctx.profile.load_packages()
+    return {
+        fallback: {tool_packages.parse_spec(fallback, spec) for spec in getattr(packages, fallback)}
+        for fallback in set(tool_packages.FALLBACK.values())
+    }
+
+
 def capture(ctx: Context, items: Sequence[Item]) -> Iterable[Proposal]:
     machine = system()
     off_registry: set[str] = set()
     if any(item.id.startswith("cargo:") for item in items):
         listing = machine.process.query(tool_packages.list_argv("cargo", machine.home), timeout=_TIMEOUT)
         off_registry = tool_packages.cargo_off_registry(listing.stdout)
-    entries: dict[str, list[tuple[str, str | None]]] = defaultdict(list)  # manager -> (name, spec or None)
+    declared = _declared_under_fallback(ctx)
+    entries: dict[str, list[tuple[str, str]]] = defaultdict(list)  # manager -> (name, the line to write)
     members: list[Item] = []
     for item in items:
         manager, _, name = item.id.partition(":")
         if manager not in _ORDER:
             continue
+        if (fallback := tool_packages.FALLBACK.get(manager)) is not None and name in declared[fallback]:
+            # the profile loader refuses one name under a manager and its fallback: never propose it, say why
+            reason = f"declared under {fallback}, {manager}'s fallback: keep it there"
+            entries[manager].append((name, f"  # {_quote(name)},  # {reason}\n"))
+            continue
         spec = _entry(manager, name, machine.home, off_registry)
-        entries[manager].append((name, spec))
+        entries[manager].append(
+            (name, f"  {_quote(spec)},\n" if spec else f"  # {_quote(name)},  # {_UNKNOWN_SOURCE}\n")
+        )
         if spec is not None:
             members.append(item)
     if not entries:
         return
-    blocks = []
-    for manager in sorted(entries):
-        rows = "".join(
-            f"  {_quote(spec)},\n" if spec else f"  # {_quote(name)},  # {_UNKNOWN_SOURCE}\n"
-            for name, spec in sorted(entries[manager])
-        )
-        blocks.append(f"{manager} = [\n{rows}]\n")
+    blocks = [f"{manager} = [\n{''.join(row for _, row in sorted(entries[manager]))}]\n" for manager in sorted(entries)]
     yield Proposal("packages.toml", "\n".join(blocks), tuple(members))

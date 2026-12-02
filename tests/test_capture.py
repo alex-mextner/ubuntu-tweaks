@@ -394,6 +394,50 @@ class ClassifierTests(unittest.TestCase):
         self.assertIn("api_key", reason)
         self.assertNotIn("short", reason)
 
+    def test_a_value_under_a_credential_key_of_a_json_or_yaml_file_is_secret_bearing(self) -> None:
+        shapes = {
+            "compact.json": b'{"token":"s3cr3t-value"}',
+            "nested.json": b'{\n  "server": {\n    "host": "h",\n    "password": "hunter2"\n  }\n}\n',
+            "items.json": b'{"accounts": [{"name": "a", "secret": "xyz"}]}',
+            "snake.json": b'{"aws_access_key": "AKIAXXXXXXXX", "region": "eu"}',
+            "camel.json": b'{"apiKey": "abcdef"}',
+            "block.yaml": b"name: printops\ntoken: abcdef123456\n",
+            "list.yml": b"remotes:\n  - host: a\n    password: hunter2\n",
+            "quoted.yaml": b"'client_secret': 'xyz'\n",
+            "flow.yaml": b"{host: a, token: abc}\n",
+            "multiline.yaml": b"private_key: |\n  line one\n  line two\n",
+            "upper.yaml": b"GITHUB_TOKEN: abc\n",
+        }
+        for name, data in shapes.items():
+            cls, reason = classify_file(name, len(data), data, self.rules)
+            self.assertEqual(cls, "secret-bearing", name)
+            self.assertIn("credential key", reason, name)
+
+    def test_the_reason_names_the_keys_and_never_the_values(self) -> None:
+        data = b'{"token": "s3cr3t-value", "user_key": "other-value"}'
+        _cls, reason = classify_file("config.json", len(data), data, self.rules)
+        self.assertIn("token", reason)
+        self.assertIn("user_key", reason)
+        self.assertNotIn("s3cr3t-value", reason)
+        self.assertNotIn("other-value", reason)
+
+    def test_a_json_or_yaml_credential_key_without_a_value_is_not_secret_bearing(self) -> None:
+        empty = {
+            "empty.json": b'{"token": ""}',
+            "null.json": b'{"token": null, "password": "" }',
+            "null.yaml": b"token:\npassword: ~\napi_key: null\n",
+            "flag.yaml": b"secret: false\n",
+            "env.yaml": b"token: ${GITHUB_TOKEN}\n",
+            "nested.yaml": b"credentials:\n  user: a\n",
+            "count.json": b'{"token_count": 3, "key": "Enter", "monkey": "x", "tokens": ["a"]}',
+        }
+        for name, data in empty.items():
+            cls, reason = classify_file(name, len(data), data, self.rules)
+            self.assertNotEqual(cls, "secret-bearing", f"{name}: {reason}")
+
+    def test_a_credential_key_in_another_file_type_stays_mixed(self) -> None:
+        self.assertEqual(self.classify("app.ini", b"[a]\ntoken = abc\n"), "mixed")
+
     def test_binary_large_empty_and_log_files_are_cache_state(self) -> None:
         self.assertEqual(self.classify("blob", b"\x00\x01binary"), "cache-state")
         self.assertEqual(classify_file("big.json", 10**6, None, self.rules)[0], "cache-state")

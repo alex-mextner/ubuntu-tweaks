@@ -38,6 +38,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import subprocess
+import sys
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
@@ -46,7 +47,7 @@ from ubuntu_tweaks.actions import Action, Blocked, ExecutionResult, Failure, Pha
 from ubuntu_tweaks.checkout import warning_line
 from ubuntu_tweaks.context import Context
 from ubuntu_tweaks.elevation import NOTHING_CHANGED, RootSession, RootUnavailable
-from ubuntu_tweaks.errors import ExitCode
+from ubuntu_tweaks.errors import ExitCode, UbuntuTweakError
 from ubuntu_tweaks.extension import RELOGIN_HINT, extension_modules, tilde
 from ubuntu_tweaks.planners import build_actions, collect_warnings
 from ubuntu_tweaks.identity import Location, locate, missing_lines
@@ -276,6 +277,22 @@ def _require_root(root: RootSession, plan: Plan, state: _RunState, *, ran_before
         print("  continuing with everything that needs no root; the root remainder is listed at the end", flush=True)
 
 
+def _save_root_scan(root: RootSession) -> None:
+    """With root in hand after the run, record what the user-level ``etc`` scan cannot read (names of root-only
+    files, markers of changed conffiles; spec, *Coverage*). Never asks for root, never fails the run: a scan that
+    cannot be read or written is one line on stderr and the previous scan stays."""
+    if not root.holds_root:
+        return
+    from ubuntu_tweaks import root_scan
+    from ubuntu_tweaks.adapters import etc
+    from ubuntu_tweaks.adapters._system import system
+
+    try:
+        root_scan.save(etc.take_root_scan(root.process), system().home)
+    except (OSError, UbuntuTweakError) as error:
+        print(f"etc root scan not saved ({error}); coverage keeps the previous one", file=sys.stderr, flush=True)
+
+
 def _requires(ctx: Context) -> dict[str, tuple[str, ...]]:
     return {manifest.name: manifest.requires for manifest in ctx.manifests() if manifest.requires}
 
@@ -433,6 +450,7 @@ def _commit(
         number += 1
         # a manual step reported in an earlier pass is not run again (its installer may have done work)
         plan = unsettled(build_plan(ctx, backend_factory(ctx), extras))
+    _save_root_scan(root)
     final = ExecutionResult(
         changed, result.skipped, tuple(manual.values()), tuple(failed), tuple(blocked), tuple(fallbacks)
     )

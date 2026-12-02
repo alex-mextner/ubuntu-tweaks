@@ -3,7 +3,8 @@
 Accessed via: ``commands/coverage.py`` and ``commands/status.py`` (one ``load_rules(ctx)`` per scan).
 
 Layers, lowest first: the engine's ``coverage_defaults.toml``, the ``[[coverage]]`` tables of every enabled module
-(``Manifest.coverage``, parsed with the manifest), ``<profile root>/coverage.toml`` then
+(``Manifest.coverage``, parsed with the manifest) and the ids its ``[[coverage_claim]]`` tables name for the profile's
+options (``coverage_claims.py``), ``<profile root>/coverage.toml`` then
 ``<profile root>/coverage.d/*.toml`` (by name), and the same two for the machine overlay ``machines/<host>/``, so
 several authors can add rules in separate files. ``Rules.classify`` lets the highest layer win; inside a layer the
 first rule that matches wins, in load order. A missing file is an empty layer; a malformed one is ``ConfigError``
@@ -23,6 +24,7 @@ from pathlib import Path
 
 from ubuntu_tweaks.context import Context
 from ubuntu_tweaks.coverage import Layer, Rule, Rules, parse_rules
+from ubuntu_tweaks.coverage_claims import claim_rules
 from ubuntu_tweaks.errors import ConfigError
 from ubuntu_tweaks.manifest import module_defaults
 from ubuntu_tweaks.profile import TomlValue, read_toml
@@ -75,6 +77,7 @@ def load_rules(ctx: Context) -> Rules:
     for manifest in manifests:
         if config.module_enabled(manifest.name):
             rules += manifest.coverage
+            rules += claim_rules(manifest.name, manifest.coverage_claims, config.table("modules", manifest.name))
     for layer, label, path in profile_layer_files(ctx):
         rules += _file_rules(path, layer, label)
     return Rules(tuple(rules))

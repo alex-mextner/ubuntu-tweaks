@@ -11,7 +11,8 @@ outside it is ever adopted. The listing (``Candidate``) is advice: the user prom
 adding it to ``include_files`` in the profile.
 
 Classes: ``portable-config`` (small text, no credential pattern), ``secret-bearing`` (credential
-name, credential store directory, or a secret pattern inside), ``cache-state`` (binary, large,
+name, credential store directory, a secret pattern inside, or a non-empty value under a credential key of a JSON or
+YAML file), ``cache-state`` (binary, large,
 log/db/lock/history, cache directories), ``mixed`` (credential-looking key names without a secret
 value, or a large application data directory).
 
@@ -31,7 +32,7 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from ubuntu_tweaks.capture.rules import FileRules, Rules
-from ubuntu_tweaks.capture.secrets import Finding, key_names, scan_text
+from ubuntu_tweaks.capture.secrets import Finding, credential_valued_keys, key_names, scan_text
 from ubuntu_tweaks.errors import RefusedError
 from ubuntu_tweaks.profile import USER_UNIT_DIR, Profile
 
@@ -39,6 +40,7 @@ type FileStatus = Literal["new", "identical", "differs", "linked"]
 type FileClass = Literal["portable-config", "secret-bearing", "cache-state", "mixed"]
 
 _GLOB_CHARS = re.compile(r"[*?]")
+_STRUCTURED_SUFFIXES = frozenset({".json", ".yaml", ".yml"})
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,9 @@ def classify_file(name: str, size: int, data: bytes | None, rules: FileRules) ->
     if findings:
         kinds = ", ".join(sorted({finding.kind for finding in findings}))
         return "secret-bearing", f"content matches: {kinds}"
+    if PurePosixPath(name).suffix.lower() in _STRUCTURED_SUFFIXES and (credential_keys := credential_valued_keys(text)):
+        listed = ", ".join(credential_keys[:4]) + (", ..." if len(credential_keys) > 4 else "")
+        return "secret-bearing", f"value under a credential key: {listed}"
     names = key_names(text, rules.secret_key_names)
     if names:
         listed = ", ".join(names[:4]) + (", ..." if len(names) > 4 else "")
@@ -286,22 +291,44 @@ def _list_dir(home: Path, path: Path, depth: int, rules: FileRules, skip: frozen
             _list_file(home, child, rules, result)
 
 
+def _read_small_text(path: Path, rules: FileRules) -> tuple[str | None, int | None, bytes | None]:
+    """``(why not, size, bytes)`` of one file: the reason it is state and was not classified by content (a link, a
+    socket, pipe or device) or ``None``; bytes only for a small regular file whose name is not a credential name. The
+    path is never followed once looked at: the link check is ``lstat``, the open refuses a link (``O_NOFOLLOW``,
+    ``O_NONBLOCK`` so a pipe swapped in cannot block) and the size and bytes are those of the opened file (``fstat``),
+    so a racing swap of the path for a link or another file cannot redirect the read."""
+    seen = path.lstat()
+    if stat.S_ISLNK(seen.st_mode):
+        return "unreadable", None, None
+    if not stat.S_ISREG(seen.st_mode):  # a socket, pipe or device: never opened (a pipe would block)
+        return "socket, pipe or device", seen.st_size, None
+    if not 0 < seen.st_size <= rules.max_text_bytes or rules.secret_names.matches(path.name):
+        return None, seen.st_size, None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (seen.st_dev, seen.st_ino):
+            return "unreadable", None, None
+        data = b""
+        while chunk := os.read(fd, 65536):
+            data += chunk
+            if len(data) > rules.max_text_bytes:
+                return None, opened.st_size, None  # it grew past the limit after it was measured
+        return None, opened.st_size, data
+    finally:
+        os.close(fd)
+
+
 def _list_file(home: Path, path: Path, rules: FileRules, result: FilesResult) -> None:
     rel = path.relative_to(home).as_posix()
     try:
-        info = path.stat()
-        size = info.st_size
-        if not stat.S_ISREG(info.st_mode):  # a socket, pipe or device: never opened (a pipe would block)
-            result.candidates.append(Candidate(rel, "file", "cache-state", "socket, pipe or device", size, None))
-            return
-        data = (
-            path.read_bytes()
-            if 0 < size <= rules.max_text_bytes and not rules.secret_names.matches(path.name)
-            else None
-        )
+        why_not, size, data = _read_small_text(path, rules)
     except OSError:
-        result.candidates.append(Candidate(rel, "file", "cache-state", "unreadable", None, None))
+        why_not, size, data = "unreadable", None, None
+    if why_not is not None:
+        result.candidates.append(Candidate(rel, "file", "cache-state", why_not, size, None))
         return
+    assert size is not None
     cls, reason = classify_file(path.name, size, data, rules)
     result.candidates.append(Candidate(rel, "file", cls, reason, size, None))
 

@@ -19,7 +19,8 @@ Exit codes: 3 (``ExitCode.DRIFT``) while any ``untracked`` item WITHOUT a ticket
 shows), else 0: a ``[[coverage]] class = "untracked"`` rule with a ``ticket`` keeps the item untracked (counted as
 ``N untracked (M ticketed)``, listed with its ticket) but is somebody's job already, so it does not fail the gate.
 ``--check-profile [--online]`` is the profile CI's static gate (``profile_check.py``): it parses the coverage rules,
-scans nothing, writes nothing and needs no PyGObject; exit 0 clean, 2 invalid.
+scans nothing, writes nothing and needs no PyGObject; exit 0 clean, 2 invalid. ``--class`` and ``--propose`` are refused
+with it (they need a scan).
 
 Public API: ``register(subparsers)``, ``run(ctx, args)``, ``scan(ctx)``, ``counts(findings) -> Totals``,
 ``summary_text(counts)``, ``summary_plain(counts)``, ``summary_rich(counts)``.
@@ -264,6 +265,12 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     if getattr(args, "check_profile", False):
         from ubuntu_tweaks.profile_check import run_check
 
+        for flag, given in (
+            ("--class", getattr(args, "coverage_class", None)),
+            ("--propose", getattr(args, "propose", False)),
+        ):
+            if given:
+                raise ConfigError(f"{flag} needs a scan: --check-profile reads the rules and scans nothing")
         return run_check(ctx, online=online, as_json=getattr(args, "json", False))
     if online:
         raise ConfigError("--online needs --check-profile")

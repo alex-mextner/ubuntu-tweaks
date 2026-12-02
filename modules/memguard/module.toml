@@ -5,3 +5,9 @@ enabled = true
 kind = "system"
 install = "install.sh"
 check = "install.sh --check"
+
+# The polkit rule this module installs. /etc/polkit-1/rules.d is root-only, so the file is listed by name only from the
+# root scan `apply --commit` saves (spec, *Coverage*); claiming it keeps it from showing as an untracked finding.
+[[coverage]]
+match = ["etc:/etc/polkit-1/rules.d/50-memguard-swap-drain.rules"]
+class = "tracked"
