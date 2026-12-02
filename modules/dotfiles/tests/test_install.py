@@ -317,6 +317,29 @@ class DotfilesInstall(Base):
         self.assertEqual(res.returncode, 10)
         self.assertIn("remote set-url origin", res.stderr)
 
+    def test_plan_reports_a_mismatched_origin_like_install_does(self):
+        self.assertEqual(self.run_install().returncode, 0)
+        other = os.path.join(self.tmp, "x", "dotfiles.git")
+        before = tree(self.home)
+        plan = self.run_install("--plan", options={"repo": other})
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertIn("needs manual", plan.stdout)
+        self.assertIn("remote set-url origin", plan.stdout)
+        self.assertNotIn("fast-forward", plan.stdout)
+        self.assertEqual(tree(self.home), before)
+        self.assertEqual(self.run_install(options={"repo": other}).returncode, 10)  # the run agrees with the plan
+
+    def test_another_spelling_of_the_same_repository_is_not_a_mismatch(self):
+        # gh stores the URL in its own spelling (https, or ssh by the user's gh config), the option says owner/name
+        self.assertEqual(self.run_install().returncode, 0)
+        git("-C", self.dir, "remote", "set-url", "origin", "git@github.com:Alice/Dotfiles.git")
+        for args in (("--plan",), ("--check",)):
+            with self.subTest(args=args):
+                res = self.run_install(*args, options={"repo": "https://github.com/alice/dotfiles"})
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertNotIn("needs manual", res.stdout)
+                self.assertNotIn("drift", res.stdout)
+
     def test_check_is_drift_for_a_directory_that_is_not_a_checkout(self):
         os.makedirs(self.dir)
         res = self.run_install("--check")

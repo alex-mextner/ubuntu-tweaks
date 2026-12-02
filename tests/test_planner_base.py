@@ -702,6 +702,23 @@ class PostTests(BaseCase):
         wire.run()
         self.assertEqual(runner.executed, [(("/bin/true",), None)])
 
+    def test_the_post_probe_runs_the_installer_check_with_the_module_options(self) -> None:
+        # An installer whose check reads UBUNTU_TWEAK_MODULE_CONFIG would answer for the defaults, not for the
+        # machine, if the probe ran it without the options the real system-module action passes.
+        self.module(
+            "svc",
+            '[source]\nkind = "system"\ninstall = "i.sh"\ncheck = "i.sh --check"\n'
+            '[[post]]\nname = "wire"\nafter = "install"\nrun = ["/bin/true"]\ncheck = ["/bin/false"]\n',
+        )
+        write(self.profile.profile_toml, "[modules.svc]\nport = 2222\n")
+        checker = str(self.repo / "modules/svc/i.sh")
+        wanted = ("env", 'UBUNTU_TWEAK_MODULE_CONFIG={"port":2222}', checker, "--check")
+        runner = FakeProcess({("/bin/false",): CommandResult(1), wanted: ok()})
+        (wire,) = self.candidates(runner)
+        wire.run()
+        self.assertIn(wanted, runner.queries)
+        self.assertEqual(runner.executed, [(("/bin/true",), None)])
+
     def test_a_post_after_an_omitted_post_still_waits_for_the_install(self) -> None:
         self.post_module(
             '[[post]]\nname = "first"\nafter = "install"\nrun = ["/bin/true", "{packages.brew}"]\ncheck = ["/bin/false"]\n'
