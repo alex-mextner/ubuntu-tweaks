@@ -5,11 +5,14 @@
 # two seams that let the tests run both scripts as a plain user against a fake root:
 #   MEMGUARD_ROOT=<dir>     prefixed to every absolute target path (empty = the real root)
 #   MEMGUARD_<CMD>=<stub>   replaces an external command: systemctl, groupadd, usermod,
-#                           getent, sysctl, runuser, docker, rm (status.sh's GNU check only)
+#                           getent, sysctl, runuser, docker, findmnt, rm (status.sh's GNU check only)
 # R5: nothing here signals a process; services are stopped through systemctl units only.
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 R=${MEMGUARD_ROOT:-}
+# runuser, groupadd, usermod and sysctl live in /usr/sbin; a root shell under sudo-rs or pkexec
+# may not have it in PATH (ticket #24: swap-drain's runuser was "not found" the same way).
+PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 
 # tool <cmd> <args...>: the real command, or its MEMGUARD_<CMD> stub.
 tool() {
@@ -61,24 +64,35 @@ units_enabled=(memguard.service swap-drain.timer tmp-reaper.timer)
 units_active=(memguard.service swap-drain.timer tmp-reaper.timer earlyoom.service systemd-oomd.service)
 dialog_unit=memguard-dialog.service
 
-# The desktop user. `owner` gets group memguard, the ~/.config/memguard/policy.d directory,
-# the dialog unit and supplies ~/.config/ubuntu-tweaks/config.toml: SUDO_USER (the person
-# running `sudo install.sh`), else the owner the installed memguard.service was rendered for
-# (its --policy-dir /home/<owner>/...: a rootless status.sh renders what the install
-# rendered), else the shipped toml's `user`. `user` (memguard.toml [swap] user, after
-# overrides) owns the polkit rule and runs the heavy scan; the two may differ.
+# The desktop user, `owner` = the `user` of the rendered memguard.toml and the polkit rule: it gets
+# group memguard, the ~/.config/memguard/policy.d directory and the dialog unit, and runs the heavy
+# scan. In order: $MEMGUARD_USER (staged installs and tests only), SUDO_USER (the person running
+# `sudo install.sh`), the account of PKEXEC_UID, the owner the installed memguard.service was
+# rendered for (its --policy-dir /home/<owner>/...: a rootless --check renders what the install
+# rendered), the shipped toml's `user`, the current account when it is not root.
 toml_user() {
   python3 -B "$here/memguard_config.py" --config "$1" --get swap.user
 }
 resolve_owner() {
-  if [ -n "${SUDO_USER:-}" ]; then
-    owner=$SUDO_USER
-  else
-    owner=""
-    [ ! -f "$R/etc/systemd/system/memguard.service" ] ||
-      owner=$(sed -n 's|^ExecStart=.*--policy-dir /home/\([^/]*\)/\.config/memguard/policy\.d.*|\1|p' \
-        "$R/etc/systemd/system/memguard.service" | head -1)
-    [ -n "$owner" ] || owner=$(toml_user "$here/memguard.toml")
+  owner=""
+  [ -z "$R" ] || owner=${MEMGUARD_USER:-}
+  [ -n "$owner" ] || { [ "${SUDO_USER:-}" != root ] && owner=${SUDO_USER:-}; }
+  if [ -z "$owner" ] && [ -n "${PKEXEC_UID:-}" ]; then
+    owner=$(tool getent passwd "$PKEXEC_UID" | cut -d: -f1 || true)
+  fi
+  if [ -z "$owner" ] && [ -f "$R/etc/systemd/system/memguard.service" ]; then
+    owner=$(sed -n 's|^ExecStart=.*--policy-dir /home/\([^/]*\)/\.config/memguard/policy\.d.*|\1|p' \
+      "$R/etc/systemd/system/memguard.service" | head -1)
+  fi
+  [ -n "$owner" ] || owner=$(toml_user "$here/memguard.toml")
+  if [ -z "$owner" ] && [ "$(id -u)" != 0 ]; then owner=$(id -un); fi
+  if [ -z "$owner" ]; then
+    echo "memguard.toml: user is not set and no SUDO_USER/PKEXEC_UID" >&2
+    return 1
+  fi
+  if ! [[ $owner =~ ^[A-Za-z_][A-Za-z0-9_.-]*\$?$ ]]; then
+    echo "memguard: refusing user name '$owner'" >&2
+    return 1
   fi
   owner_home="$R/home/$owner"
 }
@@ -90,20 +104,39 @@ is_legacy() {
   [ -f "$1" ] && head -3 "$1" | grep -q 'installed by mem-guard\.sh\|(mem-guard)'
 }
 
+# The oomd swap-kill layer (-.slice ManagedOOMSwap) is `kill` only while /tmp is on disk. A
+# tmpfs /tmp holding more than 2 GB fills swap with file pages that belong to no process, so
+# "kill the biggest swap user" kills an unrelated cgroup with RAM to spare (2026-10-17, an
+# agent scope with 14 GB free). `auto` keeps the pressure layer and turns the swap layer off
+# for the root slice. Sets swap_mode and swap_mode_reason (findmnt: fstype + bytes used).
+swap_tmpfs_limit=$((2 * 1024 * 1024 * 1024))
+swap_kill_mode() {
+  local fstype used
+  read -r fstype used < <(tool findmnt -bno FSTYPE,USED --target /tmp 2>/dev/null || echo "? 0")
+  swap_mode="kill"
+  swap_mode_reason="/tmp is on disk ($fstype): oomd swap-kill on"
+  if [ "$fstype" = tmpfs ] && [ "${used:-0}" -gt "$swap_tmpfs_limit" ]; then
+    swap_mode=auto
+    swap_mode_reason="/tmp is a tmpfs holding $((used / 1024 / 1024 / 1024)) GB (> 2 GB): oomd swap-kill off (auto) until the tmp-on-disk module has taken effect (reboot)"
+  elif [ "$fstype" = tmpfs ]; then
+    swap_mode_reason="/tmp is a tmpfs holding $((used / 1024 / 1024)) MB (≤ 2 GB): oomd swap-kill on; it goes off (auto) past 2 GB, so apply the tmp-on-disk module"
+  fi
+}
+
 # render_table <scratch dir>: every table source as it will be installed, under <dir>/<src>;
 # appends the per-slice oomd drop-ins the policy asks for ([oomd] pressure_kill, shipped
-# policy.d plus the owner's ~/.config/memguard/policy.d). Sets user/owner/owner_home.
+# policy.d plus the owner's ~/.config/memguard/policy.d). Sets user/owner/owner_home and
+# swap_mode (the -.slice drop-in is rendered with it).
 render_table() {
-  local render=$1 entry src dst mode out user_cfg slice slices policy_dirs
+  local render=$1 entry src dst mode out slice slices policy_dirs
   mkdir -p "$render/oomd" "$render/policy.d"
   resolve_owner
-  user_cfg="$owner_home/.config/ubuntu-tweaks/config.toml"
-  if [ -f "$user_cfg" ]; then
-    python3 -B "$here/memguard_config.py" --render "$here/memguard.toml" --user-config "$user_cfg" >"$render/memguard.toml"
-  else
-    python3 -B "$here/memguard_config.py" --render "$here/memguard.toml" >"$render/memguard.toml"
-  fi
-  user=$(toml_user "$render/memguard.toml")
+  user=$owner
+  # the shipped file with `user` set to the desktop user, then the profile's [modules.memguard] options
+  # (UBUNTU_TWEAK_MODULE_CONFIG): the same bytes for the install and for --check. A bad option aborts.
+  sed "s|^user = \"[^\"]*\"|user = \"$user\"|" "$here/memguard.toml" |
+    python3 -B "$here/memguard_options.py" >"$render/memguard.toml" || return 1
+  swap_kill_mode
   for entry in "${files[@]}"; do
     IFS=: read -r src dst mode <<<"$entry"
     out="$render/$src"
@@ -111,6 +144,7 @@ render_table() {
       memguard.toml) ;;
       *.rules) sed "s/@USER@/$user/g" "$here/$src" >"$out" ;;
       memguard.service) sed "s/@USER@/$owner/g" "$here/$src" >"$out" ;;
+      oomd/-.slice.conf) sed "s/@SWAP_MODE@/$swap_mode/g" "$here/$src" >"$out" ;;
       *) cp "$here/$src" "$out" ;;
     esac
   done
@@ -132,8 +166,8 @@ EOF
   for slice in $slices; do
     out="oomd/$slice.d.conf:/etc/systemd/system/$slice.d/90-memguard.conf:644"
     if [[ " ${files[*]} " == *":/etc/systemd/system/$slice.d/90-memguard.conf:"* ]]; then
-      # -.slice: its drop-in is the shipped ManagedOOMSwap=kill; a pressure kill on the root
-      # slice would make oomd kill anywhere, so the policy entry is refused, not merged
+      # -.slice: its drop-in is the shipped ManagedOOMSwap (kill/auto by swap_kill_mode); a
+      # pressure kill on the root slice would make oomd kill anywhere, so the entry is refused
       echo "! policy [oomd] pressure_kill lists $slice: not rendered, its drop-in is shipped by the module" >&2
       continue
     fi
@@ -157,16 +191,35 @@ EOF
     dst=${out#"$R"}
     [[ " ${files[*]} " == *":$dst:"* ]] || stale_dropins+=("$dst")
   done
+  # the install stamp: one `mode sha256 path` line per file above, so a rootless --check can vouch
+  # for the polkit rule it cannot read. It is a table entry itself: a missing or stale stamp is drift.
+  : >"$render/installed.sha256"
+  for entry in "${files[@]}"; do
+    IFS=: read -r src dst mode <<<"$entry"
+    printf '%s %s %s\n' "$mode" "$(sha256sum <"$render/$src" | cut -d' ' -f1)" "$R$dst" >>"$render/installed.sha256"
+  done
+  files+=("installed.sha256:/etc/memguard/installed.sha256:644")
+}
+
+# The install stamp (<R>/etc/memguard/installed.sha256: `mode sha256 path` per shipped file, written
+# by the last root install) lets a rootless run vouch for the one place it cannot read: the polkit
+# rules directory (root:polkitd 0750). Only the rendered content of a file inside it is trusted
+# this way; any other unreadable file stays unverified.
+stamp_file="$R/etc/memguard/installed.sha256"
+rules_dir="$R/etc/polkit-1/rules.d"
+stamp_vouches() {
+  grep -qxF -- "$3 $(sha256sum <"$1" | cut -d' ' -f1) $2" "$stamp_file" 2>/dev/null
 }
 
 # entry_state <rendered> <target> <mode>: same | missing | differs | mode | unreadable.
-# A parent we cannot search (e.g. /etc/polkit-1/rules.d is root:polkitd 0750) hides the file
-# from a rootless run: that is "unreadable" (compared on the real run), never "missing". Only
-# the search bit matters: a 0711 parent still lets the file be opened by name.
+# A parent we cannot search hides the file from a rootless run: that is "unreadable" (never
+# "missing"), unless it is the polkit rules directory and the install stamp holds this exact
+# rendering. Only the search bit matters: a 0711 parent still lets the file be opened by name.
 entry_state() {
   local out=$1 dst=$2 mode=$3 parent
   parent=$(dirname "$dst")
-  if [ -d "$parent" ] && [ ! -x "$parent" ]; then echo unreadable
+  if [ -d "$parent" ] && [ ! -x "$parent" ]; then
+    if [ "$parent" = "$rules_dir" ] && stamp_vouches "$out" "$dst" "$mode"; then echo same; else echo unreadable; fi
   elif [ ! -e "$dst" ]; then echo missing
   elif [ ! -r "$dst" ]; then echo unreadable
   elif ! cmp -s "$dst" "$out"; then echo differs

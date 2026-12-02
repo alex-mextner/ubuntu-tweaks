@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
 # installed by ubuntu-tweaks/memguard -> /usr/local/lib/memguard/memguard_config.py
-"""memguard daemon config: /etc/memguard/memguard.toml over DEFAULTS, user overrides, rendering.
+"""memguard daemon config: /etc/memguard/memguard.toml over DEFAULTS, and rendering.
 
 DEFAULTS is the spec's TOML block (docs/specs/memguard.md, "The memguard daemon") as a dict
 of sections; its [swap] section *is* memguard_swap.DEFAULTS, so swap-drain and the daemon
-cannot disagree on a threshold. `load_config` reads the installed file, `merge_overrides`
-applies `[modules.memguard.config]` of ~/.config/ubuntu-tweaks/config.toml (same
-section/key shape), `render` writes the merged result back as TOML with the spec's
-comments: install.sh renders the shipped memguard.toml plus the user's overrides into
-/etc/memguard/memguard.toml, and the shipped file is `render(DEFAULTS)` (a test keeps it so).
+cannot disagree on a threshold. `load_config` reads the installed file, `render` writes a
+config back as TOML with the spec's comments; the shipped memguard.toml is `render(DEFAULTS)`
+(a test keeps it so). The profile's `[modules.memguard]` options are laid over the shipped
+file by memguard_options.py, which install.sh runs for both the install and `--check`.
 
 A known key of the wrong type, or an unknown key in a known section, is a ConfigError (a
 typo must not silently disable a threshold); unknown sections pass through verbatim.
 Stdlib only.
 
 CLI (used by install.sh):
-  memguard_config.py --render FILE [--user-config FILE]      merged TOML on stdout
-  memguard_config.py --get section.key [--config FILE] [--user-config FILE]
+  memguard_config.py --render FILE                           FILE normalised as TOML on stdout
+  memguard_config.py --get section.key [--config FILE]
 """
 
 import argparse
@@ -28,8 +27,6 @@ import tomllib
 import memguard_swap
 
 CONFIG_PATH = memguard_swap.CONFIG_PATH
-USER_CONFIG_PATH = "~/.config/ubuntu-tweaks/config.toml"
-USER_SECTION = ("modules", "memguard", "config")
 
 DEFAULTS = {
     "daemon": {
@@ -49,8 +46,7 @@ DEFAULTS = {
         "swap_blame_gb": 0.5,
         "class_max_gb": 16,
         "notify_cooldown_s": 180,
-        "repeat_cooldown_s": 900,
-        "repeat_delta_gb": 1,
+        "resolve_after_s": 120,
         "kill_min_gb": 0.5,
     },
     "critical": {
@@ -66,8 +62,8 @@ DEFAULTS = {
 HEADER = """\
 # installed by ubuntu-tweaks/memguard -> /etc/memguard/memguard.toml
 # Every key below is shown with its default (memguard_config.DEFAULTS); a missing key or file
-# means the default. ~/.config/ubuntu-tweaks/config.toml [modules.memguard.config] overrides
-# per section and key; re-run modules/memguard/install.sh after editing either file.
+# means the default. The profile's [modules.memguard] options override per section and key
+# (ubuntu-tweak apply re-renders this file).
 """
 
 # The rendered layout per known section: the comment after `[section]`, the column the
@@ -100,8 +96,7 @@ LAYOUT = {
             ("#>", "    swap the largest class is often not the one swapped out"),
             ("class_max_gb", "(e) one class ≥ 16 GB"),
             ("notify_cooldown_s", "per class and per notify target"),
-            ("repeat_cooldown_s", "a notify with the same reasons and the same footprint (± repeat_delta_gb)"),
-            ("repeat_delta_gb", "as the last one to that class says nothing new: hold it this long"),
+            ("resolve_after_s", "a unit with no reason this long has resolved its finding; one notice per finding"),
             ("kill_min_gb", "a child below this anon RSS is not worth naming as the process to kill"),
         ],
     ),
@@ -131,17 +126,20 @@ LAYOUT = {
             ("fall_window_s", ""),
             ("drain_cooldown_min", "since the last drain finished (done or aborted)"),
             ("#", "Shared non-blocking flock on each, held for the whole drain: a heavy run queued with"),
-            ("#", "`flock /tmp/3d-cli-heavy.lock <cmd>` waits for the drain instead of starting mid-drain;"),
-            ("#", "a held lock skips the drain (heavy-lock). A missing file is created as `user` (never as root)."),
+            ("#", "`flock <lockfile> <cmd>` waits for the drain instead of starting mid-drain; a held lock"),
+            ("#", "skips the drain (heavy-lock). A missing file is created as `user` (never as root). [] = none."),
             ("heavy_locks", ""),
-            ("#", "Live heavy runners (pytest, bun test, review seats, ...) counted by the heavy-op gate's own"),
-            ("#", "scan, run as `user`; at the gate's RIG_HEAVY_OP_MAX_LIVE (or heavy_max_live) the drain skips"),
-            ("#", '(heavy-run). "auto" = the "cmd" of heavy_hook; "" = no scan. A scan that cannot run (hook'),
-            ("#", "moved, gate broken) also skips: fail closed."),
+            ("#", "Live heavy runners (test suites, builds, ...) counted by a heavy-operation gate's own scan"),
+            ("#", "(a script with scan_live_runners() and _max_live()), run as `user`; at its limit (or"),
+            ("#", 'heavy_max_live) the drain skips (heavy-run). "auto" = the "cmd" of the JSON file heavy_hook;'),
+            ("#", 'a path = that gate script; "" = no scan. A scan that cannot run (gate moved or broken) also'),
+            ("#", "skips: fail closed."),
             ("heavy_gate", ""),
-            ("heavy_hook", ""),
+            ("heavy_hook", 'JSON file whose "cmd" is the gate script; used when heavy_gate = "auto"'),
             ("heavy_max_live", "0 = the gate's own limit"),
-            ("user", "desktop user: runs the heavy scan, owns the polkit rule"),
+            ("#", "Desktop user: runs the heavy scan and owns the polkit rule. install.sh writes the user it"),
+            ("#", 'detected (SUDO_USER, else PKEXEC_UID) here in the installed copy; "" = detect at install.'),
+            ("user", ""),
             ("#", ""),
             ("#", "--- watchdog: SIGTERM to swapoff (the device stays on, nothing is lost) when any trips ---"),
             ("abort_avail_gb", "MemAvailable below max(this GB,"),
@@ -167,7 +165,7 @@ del _name, _rows, _keys
 
 
 class ConfigError(ValueError):
-    """A key of memguard.toml (or the user override) that cannot be used: `key` is
+    """A key of memguard.toml that cannot be used: `key` is
     "section.key" (or "section" when the section itself is not a table)."""
 
     def __init__(self, key, detail):
@@ -212,20 +210,6 @@ def load_config(path=CONFIG_PATH):
     except FileNotFoundError:
         data = {}
     return _apply(DEFAULTS, data, path)
-
-
-def merge_overrides(base, user_cfg_toml, where=USER_CONFIG_PATH):
-    """`[modules.memguard.config]` of the user's config.toml text applied over `base`."""
-    data = tomllib.loads(user_cfg_toml)
-    for part in USER_SECTION:
-        data = data.get(part) if isinstance(data, dict) else None
-        if data is None:
-            return base
-    if not isinstance(data, dict):
-        raise ConfigError(
-            ".".join(USER_SECTION), f"{where}: [{'.'.join(USER_SECTION)}] must be a table, got {type(data).__name__}"
-        )
-    return _apply(base, data, where)
 
 
 # ----------------------------------------------------------------------------- rendering
@@ -299,20 +283,14 @@ def render(cfg):
 
 # ----------------------------------------------------------------------------- CLI
 def main(argv=None):
-    p = argparse.ArgumentParser(description="memguard.toml: render the merged file or read one key")
+    p = argparse.ArgumentParser(description="memguard.toml: render the normalised file or read one key")
     p.add_argument("--config", default=CONFIG_PATH, help="base memguard.toml (default: %(default)s)")
-    p.add_argument(
-        "--user-config", metavar="FILE", help="config.toml whose [modules.memguard.config] overrides the base"
-    )
     g = p.add_mutually_exclusive_group(required=True)
-    g.add_argument("--render", metavar="FILE", help="print FILE merged with --user-config as TOML")
+    g.add_argument("--render", metavar="FILE", help="print FILE as TOML (defaults filled in)")
     g.add_argument("--get", metavar="SECTION.KEY", help="print one value (lists: one item per line)")
     args = p.parse_args(argv)
     try:
         cfg = load_config(args.render or args.config)
-        if args.user_config:
-            with open(args.user_config, encoding="utf-8") as f:
-                cfg = merge_overrides(cfg, f.read(), args.user_config)
     except (ConfigError, tomllib.TOMLDecodeError, OSError) as e:
         print(f"memguard_config: {e}", file=sys.stderr)
         return 1

@@ -1,9 +1,13 @@
-# modules/memguard/module.toml
-description = "macOS-like memory-pressure guard: warn, freeze, dialog, kill"
+description = "macOS-like memory-pressure guard: daemon, warn/freeze dialog, kill layers, gated swap-drain, memguard CLI, tmp-reaper"
+enabled = true
+
+# Options ([modules.memguard] in profile.toml / machine.toml): one table per section of memguard.toml
+# (daemon, warn, critical, swap), each key replacing the shipped value (docs/specs/memguard.md,
+# modules/memguard/README.md).
 [source]
-kind = "system"                # install.sh run as root, idempotent, prints what it changed
-[system]
-install = "install.sh"         # ubuntu-tweak apply --commit runs: sudo install.sh
-status = "status.sh"           # exit 0 = installed and active, 3 = drift (used by check())
+kind = "system"
+install = "install.sh"
+check = "install.sh --check"
+
 [deps]
 apt = ["earlyoom", "python3-gi", "gir1.2-adw-1", "systemd-oomd"]

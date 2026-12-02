@@ -17,12 +17,14 @@ import errno
 import json
 import os
 import pwd
+import shutil
 import signal
 import subprocess
 import sys
 import time
 
-sys.path[:0] = [os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/memguard"]
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+sys.path.append("/usr/local/lib/memguard")  # PYTHONPATH wins over the installed copy (tests)
 import memguard_swap as ms  # noqa: E402
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_SKIP, EXIT_BUSY, EXIT_ABORTED = 0, 1, 2, 10, 11, 12
@@ -49,6 +51,22 @@ def log(msg):
     print(f"swap-drain: {msg}", flush=True)
 
 
+# runuser is in /usr/sbin (and /sbin) on Ubuntu, which swap-drain.service's PATH
+# (/usr/local/bin:/usr/bin:/bin) lacks: look for it here and hand the child an absolute path.
+SBIN_PATH = "/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+
+
+def as_user(user, argv):
+    """`argv` as the desktop user: through runuser when we are root, unchanged otherwise.
+    Raises FileNotFoundError when root has no runuser to drop privileges with."""
+    if os.geteuid() != 0:
+        return argv
+    runuser = shutil.which("runuser", path=SBIN_PATH)
+    if runuser is None:
+        raise FileNotFoundError(errno.ENOENT, f"runuser not found in {SBIN_PATH}")
+    return [runuser, "-u", user, "--", *argv]
+
+
 def user_home(user):
     try:
         return pwd.getpwnam(user).pw_dir
@@ -64,9 +82,13 @@ def heavy_gate_path(cfg):
     gate = cfg["heavy_gate"]
     if not gate:
         return None
+    if not cfg["user"]:
+        raise ValueError("memguard.toml: user is not set (re-run install.sh under sudo)")
     home = user_home(cfg["user"])
     if gate != "auto":
         return expand_home(gate, home)
+    if not cfg["heavy_hook"]:
+        raise ValueError('heavy_gate = "auto" needs heavy_hook')
     with open(expand_home(cfg["heavy_hook"], home)) as f:
         return json.load(f)["cmd"]
 
@@ -85,11 +107,9 @@ def heavy_runners(cfg):
         raise HeavyScanError(f"{e.__class__.__name__}: {e}") from e
     if gate is None:
         return None
-    argv = [sys.executable, "-c", HEAVY_SCAN, gate]
-    if os.geteuid() == 0:
-        argv = ["runuser", "-u", cfg["user"], "--"] + argv
-    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": user_home(cfg["user"]), "LC_ALL": "C.UTF-8"}
+    env = {"PATH": SBIN_PATH, "HOME": user_home(cfg["user"]), "LC_ALL": "C.UTF-8"}
     try:
+        argv = as_user(cfg["user"], [sys.executable, "-c", HEAVY_SCAN, gate])
         r = subprocess.run(argv, capture_output=True, text=True, timeout=20, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise HeavyScanError(f"{e.__class__.__name__}: {e}") from e
@@ -117,10 +137,8 @@ def provision_heavy_lock(path, cfg):
     root-owned file in sticky /tmp would lock the user out of `flock <path> <cmd>`), so the
     drain can hold it and a heavy run queued after the drain started waits. Raises OSError
     when the file cannot be created."""
-    argv = [sys.executable, "-c", PROVISION_LOCK, path]
-    if os.geteuid() == 0:
-        argv = ["runuser", "-u", cfg["user"], "--"] + argv
     try:
+        argv = as_user(cfg["user"], [sys.executable, "-c", PROVISION_LOCK, path])
         r = subprocess.run(argv, capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired as e:
         raise OSError(errno.ETIMEDOUT, str(e)) from e

@@ -3,8 +3,8 @@
 
 One definition shared by `swap-drain` (the root oneshot that drains, started by
 swap-drain.timer or the `memguard` CLI) and the `memguard` CLI, so thresholds and the
-state-file contract cannot drift apart. Readers of the state file (the heavy-op gate,
-rig-cli#693; the memguard daemon later) use `active_drain` and `effective_swap_kb`. Stdlib only.
+state-file contract cannot drift apart. Readers of the state file (a heavy-operation gate;
+the memguard daemon later) use `active_drain` and `effective_swap_kb`. Stdlib only.
 
 State file contract (`/run/memguard/swap-drain.json`, written atomically by the lock holder):
   state                "draining" while a swapoff runs, otherwise "idle"
@@ -54,11 +54,11 @@ DEFAULTS = {
     "fall_gb_per_min_max": 1.0,  # MemAvailable must not be falling faster than this
     "fall_window_s": 15,  # swap-drain samples MemAvailable this long before deciding
     "drain_cooldown_min": 20,  # since the last drain finished (done or aborted)
-    "heavy_locks": ["/tmp/3d-cli-heavy.lock"],  # shared non-blocking flock, held for the drain
-    "heavy_gate": "auto",  # heavy_op_memory_gate.py for the live-runner scan; "auto" =
-    "heavy_hook": "~/.omp/agent/hooks/heavy-op-memory-gate.pre-bash.json",  # its "cmd"; "" = off
+    "heavy_locks": [],  # shared non-blocking flock, held for the drain
+    "heavy_gate": "",  # heavy-op gate script for the live-runner scan; "auto" = the "cmd" of
+    "heavy_hook": "",  # this JSON file; "" = scan off
     "heavy_max_live": 0,  # skip at this many live heavy runners; 0 = the gate's limit
-    "user": "ultra",  # desktop user: runs the heavy scan, owns the polkit rule
+    "user": "",  # desktop user: runs the heavy scan, owns the polkit rule; install.sh fills it in
     # watchdog: SIGTERM to swapoff when any of these trips
     "abort_avail_gb": 6.0,  # MemAvailable below the larger of these two
     "abort_avail_pct": 12.0,

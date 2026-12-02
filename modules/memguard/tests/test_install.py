@@ -1,7 +1,7 @@
 """install.sh / status.sh against a fake root (MEMGUARD_ROOT) with stubbed system commands.
 
 Both scripts prefix every absolute path with MEMGUARD_ROOT and run each external command
-(systemctl, groupadd, usermod, getent, docker, sysctl, runuser, rm --version) through
+(systemctl, groupadd, usermod, getent, docker, sysctl, runuser, findmnt, rm --version) through
 MEMGUARD_<CMD> when set, so the tests exercise the real scripts as the test user. The stubs
 keep their world in a state dir (unit active/enabled markers, the group file, docker's
 answers) and append every call to a log the tests read back.
@@ -9,6 +9,7 @@ answers) and append every call to a log the tests read back.
 Run: python3 -B -m unittest discover -s modules/memguard/tests
 """
 
+import hashlib
 import json
 import os
 import pwd
@@ -138,6 +139,12 @@ DOCKER = textwrap.dedent("""\
 RM_GNU = "#!/bin/bash\necho 'rm (GNU coreutils) 9.5'\n"
 RM_UUTILS = "#!/bin/bash\necho 'rm 0.8.0'\n"
 DPKG = '#!/bin/bash\necho "dpkg $*" >>"$STUB_LOG"\n[ -e "$STUB_STATE/missing.$2" ] && exit 1\nexit 0\n'
+# findmnt -bno FSTYPE,USED --target /tmp: $STUB_STATE/tmp.mount holds "<fstype> <bytes>" (default: on disk)
+FINDMNT = textwrap.dedent("""\
+    #!/bin/bash
+    echo "findmnt $*" >>"$STUB_LOG"
+    if [ -e "$STUB_STATE/tmp.mount" ]; then cat "$STUB_STATE/tmp.mount"; else echo "ext4 123456789"; fi
+    """)
 
 
 def shipped_files():
@@ -174,6 +181,7 @@ class FakeRoot:
             ("docker", DOCKER),
             ("rm", RM_GNU),
             ("dpkg", DPKG),
+            ("findmnt", FINDMNT),
         ):
             self.stub(name, body)
 
@@ -224,6 +232,7 @@ class FakeRoot:
             MEMGUARD_DOCKER=os.path.join(self.stubs, "docker"),
             MEMGUARD_RM=os.path.join(self.stubs, "rm"),
             MEMGUARD_DPKG=os.path.join(self.stubs, "dpkg"),
+            MEMGUARD_FINDMNT=os.path.join(self.stubs, "findmnt"),
             MEMGUARD_HEALTH_TIMEOUT_S="1",
             SUDO_USER=self.user,
             STUB_STATE=self.state,
@@ -284,7 +293,9 @@ class Installer(Case):
         self.assertIn("dry run, nothing changed", r.stdout)
         self.assertFalse(os.path.exists(self.fake.path("/usr/local/sbin/memguard")))
         for call in self.fake.calls():
-            self.assertTrue(call.startswith(("systemctl is-", "systemctl --global is-", "getent", "dpkg -s")), call)
+            self.assertTrue(
+                call.startswith(("systemctl is-", "systemctl --global is-", "getent", "dpkg -s", "findmnt")), call
+            )
         self.installed()
         r = self.fake.install("--dry-run")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -470,6 +481,45 @@ class Installer(Case):
         self.assertIn("nothing to change", second.stdout)
         self.assertNotIn("> /", second.stdout)
 
+    def test_swap_kill_is_off_while_tmp_is_a_large_tmpfs(self):
+        """2026-10-17: a tmpfs /tmp holding 19 GB filled swap with file pages and the swap-kill
+        hit an agent scope with 14 GB free. With > 2 GB on a tmpfs /tmp the -.slice drop-in is
+        rendered ManagedOOMSwap=auto (the reason printed); on disk, or a small tmpfs, kill."""
+        dropin = "/etc/systemd/system/-.slice.d/90-memguard.conf"
+        self.fake.mark("tmp.mount", f"tmpfs {19 * 1024**3}\n")
+        r = self.fake.install("--dry-run")
+        self.assertIn(
+            "oomd swap-kill (-.slice ManagedOOMSwap=auto): /tmp is a tmpfs holding 19 GB (> 2 GB): oomd swap-kill off (auto)",
+            r.stdout,
+        )
+        r = self.installed()
+        self.assertIn("ManagedOOMSwap=auto", self.fake.read(dropin))
+        self.assertNotIn("ManagedOOMSwap=kill", self.fake.read(dropin))
+        self.assertNotIn("@SWAP_MODE@", self.fake.read(dropin))
+        self.assertIn("oomd swap-kill: ManagedOOMSwap=auto", r.stdout)
+        status = self.fake.status()
+        self.assertEqual(status.returncode, 0, status.stdout)
+        self.assertIn("oomd swap-kill: ManagedOOMSwap=auto (/tmp is a tmpfs holding 19 GB", status.stdout)
+        # the reboot moved /tmp to disk: the installed `auto` is drift, the installer flips it to kill
+        self.fake.mark("tmp.mount", "ext4 55555555555\n")
+        status = self.fake.status()
+        self.assertEqual(status.returncode, 3, status.stdout)
+        self.assertIn(f"~ {dropin}", status.stdout)
+        self.fake.clear_calls()
+        r = self.installed()
+        self.assertIn("oomd swap-kill (-.slice ManagedOOMSwap=kill): /tmp is on disk (ext4)", r.stdout)
+        self.assertIn("ManagedOOMSwap=kill", self.fake.read(dropin))
+        self.assertIn("systemctl restart systemd-oomd", self.fake.calls())
+        self.assertEqual(self.fake.status().returncode, 0)
+
+    def test_swap_kill_stays_on_for_a_small_tmpfs(self):
+        self.fake.mark("tmp.mount", f"tmpfs {1024**3}\n")
+        r = self.installed()
+        self.assertIn(
+            "oomd swap-kill (-.slice ManagedOOMSwap=kill): /tmp is a tmpfs holding 1024 MB (≤ 2 GB)", r.stdout
+        )
+        self.assertIn("ManagedOOMSwap=kill", self.fake.read("/etc/systemd/system/-.slice.d/90-memguard.conf"))
+
     def test_mem_sentinel_removed_only_after_memguard_healthy(self):
         self.user_class()
         self.fake.write("/etc/systemd/system/mem-sentinel.service", "[Unit]\nDescription=mem-sentinel\n")
@@ -579,36 +629,35 @@ class Installer(Case):
         self.assertIn("? /etc/docker/daemon.json (not readable without sudo", r.stdout)
         self.assertNotIn("no cgroup-parent", r.stdout)
 
-    def test_unsearchable_parent_dir_is_not_drift(self):
-        """Rootless: /etc/polkit-1/rules.d is root:polkitd 0750, so the rule file is invisible.
-        That is `?` (compared when run as root), not a missing file to install."""
+    def test_unsearchable_parent_dir_is_vouched_for_by_the_stamp(self):
+        """Rootless: /etc/polkit-1/rules.d is root:polkitd 0750, so the rule file is invisible. The
+        install stamp (written by the root install) vouches for the rendering; it is not a missing
+        file to install, and without the stamp it is unverified, hence drift."""
         self.installed()
         rules_d = self.fake.path("/etc/polkit-1/rules.d")
+        rule = "/etc/polkit-1/rules.d/50-memguard-swap-drain.rules"
         os.chmod(rules_d, 0)
         self.addCleanup(os.chmod, rules_d, 0o755)
         r = self.fake.install("--dry-run")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("? /etc/polkit-1/rules.d/50-memguard-swap-drain.rules: not readable without sudo", r.stdout)
-        self.assertNotIn("+ /etc/polkit-1/rules.d/50-memguard-swap-drain.rules", r.stdout)
+        self.assertNotIn("+ " + rule, r.stdout)
         self.assertIn("nothing to change", r.stdout)
         r = self.fake.status()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("? /etc/polkit-1/rules.d/50-memguard-swap-drain.rules (not readable without sudo", r.stdout)
-        # a file unreadable itself: the same
-        os.chmod(rules_d, 0o755)
-        rule = self.fake.path("/etc/polkit-1/rules.d/50-memguard-swap-drain.rules")
-        os.chmod(rule, 0)
-        self.addCleanup(os.chmod, rule, 0o644)
+        os.remove(self.fake.path("/etc/memguard/installed.sha256"))
         r = self.fake.install("--dry-run")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("? /etc/polkit-1/rules.d/50-memguard-swap-drain.rules: not readable without sudo", r.stdout)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn(f"? {rule}: not readable without sudo and the install stamp does not vouch for it", r.stdout)
+        r = self.fake.status()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn(f"? {rule} (not readable without sudo and the install stamp does not vouch for it)", r.stdout)
         # a search-only parent (0711) still lets the file be compared: drift is not masked
-        os.chmod(rule, 0o644)
-        self.fake.write("/etc/polkit-1/rules.d/50-memguard-swap-drain.rules", "// drifted\n")
+        os.chmod(rules_d, 0o755)
+        self.fake.write(rule, "// drifted\n")
         os.chmod(rules_d, 0o711)
         r = self.fake.status()
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("~ /etc/polkit-1/rules.d/50-memguard-swap-drain.rules", r.stdout)
+        self.assertIn(f"~ {rule}", r.stdout)
 
     def test_no_docker_dir_means_no_daemon_json(self):
         self.installed()
@@ -805,41 +854,58 @@ class Installer(Case):
         self.assertEqual(cfg["trigger_stable_s"], 300)
         self.assertIn("trigger_stable_s = 300", rendered)
 
-    def test_user_overrides_render_into_memguard_toml(self):
-        """The owner (SUDO_USER) and the toml's swap user may differ: overrides come from the
-        owner's home, the polkit rule names the swap user, and a rootless status resolves the
-        owner the install rendered into memguard.service."""
-        with open(os.path.join(self.fake.home, ".config", "ubuntu-tweaks", "config.toml"), "w") as f:
-            f.write(
-                "[modules.memguard.config]\nwarn = { low_avail_pct = 33 }\n"
-                'swap = { trigger_stable_s = 120, user = "worker" }\n'
-            )
-        self.installed()
+    def test_profile_options_render_into_memguard_toml(self):
+        """The profile's [modules.memguard] tables (UBUNTU_TWEAK_MODULE_CONFIG) are laid over the
+        shipped memguard.toml by the install and by --check alike; the rootless status resolves
+        the owner the install rendered into memguard.service."""
+        options = {
+            "UBUNTU_TWEAK_MODULE_CONFIG": json.dumps({"warn": {"low_avail_pct": 33}, "swap": {"trigger_stable_s": 120}})
+        }
+        r = self.fake.install(**options)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         import tomllib
 
         data = tomllib.loads(self.fake.read("/etc/memguard/memguard.toml"))
         self.assertEqual(data["warn"]["low_avail_pct"], 33)
         self.assertEqual(data["swap"]["trigger_stable_s"], 120)
-        self.assertIn('subject.user === "worker"', self.fake.read("/etc/polkit-1/rules.d/50-memguard-swap-drain.rules"))
+        self.assertEqual(data["swap"]["user"], self.fake.user)
+        self.assertIn(
+            f'subject.user === "{self.fake.user}"', self.fake.read("/etc/polkit-1/rules.d/50-memguard-swap-drain.rules")
+        )
         self.assertIn(
             f"--policy-dir /home/{self.fake.user}/.config/memguard/policy.d",
             self.fake.read("/etc/systemd/system/memguard.service"),
         )
         self.assertIn(f"usermod -aG memguard {self.fake.user}", self.fake.calls())
-        self.assertEqual(self.fake.status().returncode, 0)
-        # rootless (no SUDO_USER): the same owner, the same overrides, no false drift
-        env = self.fake.env()
+        self.assertEqual(self.fake.status(**options).returncode, 0)
+        # no options: the check sees the 33 as drift from the shipped value
+        r = self.fake.install("--check")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("-low_avail_pct = 33", r.stdout)
+        # rootless (no SUDO_USER): the same owner, the same options, no false drift
+        env = self.fake.env(**options)
         del env["SUDO_USER"]
         r = subprocess.run([STATUS], env=env, capture_output=True, text=True, timeout=180)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        r = subprocess.run([INSTALL, "--dry-run"], env=env, capture_output=True, text=True, timeout=180)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("nothing to change", r.stdout)
-        # the owner's membership, not the swap user's, is what status checks
+        r = subprocess.run([INSTALL, "--check"], env=env, capture_output=True, text=True, timeout=180)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "memguard: nothing to change"), r.stderr)
+        # the owner's membership is what status checks
         self.fake.mark("group.memguard", "memguard:x:990:worker\n")
         r = subprocess.run([STATUS], env=env, capture_output=True, text=True, timeout=180)
         self.assertEqual(r.returncode, 3)
         self.assertIn(f"~ {self.fake.user} not in group memguard", r.stdout)
+
+    def test_a_bad_option_exits_1_before_anything_is_written(self):
+        for options in (
+            {"swap": {"user": "root"}},
+            {"swap": {"nope": 1}},
+            {"warn": {"low_avail_pct": "high"}},
+            {"wrong": {}},
+        ):
+            r = self.fake.install(UBUNTU_TWEAK_MODULE_CONFIG=json.dumps(options))
+            self.assertEqual(r.returncode, 1, (options, r.stdout, r.stderr))
+            self.assertIn("memguard:", r.stderr)
+            self.assertFalse(os.path.exists(self.fake.path("/etc/memguard/memguard.toml")), options)
 
     def test_dialog_restarted_when_its_code_or_protocol_changes(self):
         self.installed()
@@ -969,30 +1035,100 @@ class Installer(Case):
             for bad in ("pkill", "killall", "kill -", "kill $", 'kill "', "pgrep"):
                 self.assertNotIn(bad, text, f"{name}: {bad}")
 
-    def test_repo_root_install_system_flag(self):
-        sudo = self.fake.stub("sudo", '#!/bin/bash\necho "sudo $*" >>"$STUB_LOG"\nexec "$@"\n')
-        env = self.fake.env(PATH=self.fake.stubs + os.pathsep + os.environ["PATH"])
-        r = subprocess.run(
-            [os.path.join(REPO, "install.sh"), "--system", "memguard", "--dry-run"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=180,
+    def test_check_is_quiet_exit_0_when_installed_and_never_writes(self):
+        self.installed()
+        before = sorted(
+            (os.path.relpath(os.path.join(d, f), self.fake.root), os.stat(os.path.join(d, f)).st_mtime_ns)
+            for d, _, names in os.walk(self.fake.root)
+            for f in names
         )
+        r = self.fake.install("--check")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "memguard: nothing to change"), r.stderr)
+        after = sorted(
+            (os.path.relpath(os.path.join(d, f), self.fake.root), os.stat(os.path.join(d, f)).st_mtime_ns)
+            for d, _, names in os.walk(self.fake.root)
+            for f in names
+        )
+        self.assertEqual(after, before)
+
+    def test_check_is_drift_with_a_diff_and_no_apply_footer(self):
+        r = self.fake.install("--check")
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("+ /usr/local/sbin/memguard", r.stdout)
-        self.assertTrue(
-            any(
-                c.startswith("sudo ") and c.endswith("modules/memguard/install.sh --dry-run") for c in self.fake.calls()
-            ),
-            self.fake.calls(),
+        self.assertIn(
+            "+ " + self.fake.root + "/etc/memguard/memguard.toml (new",
+            r.stdout.replace("+ /", "+ " + self.fake.root + "/"),
         )
-        self.assertEqual(sudo, os.path.join(self.fake.stubs, "sudo"))
-        r = subprocess.run(
-            [os.path.join(REPO, "install.sh"), "--system", "no-such-module"], env=env, capture_output=True, text=True
+        self.assertNotIn("apply with", r.stdout)
+        self.installed()
+        with open(self.fake.path("/usr/local/sbin/swap-drain"), "a") as f:
+            f.write("# local edit\n")
+        os.chmod(self.fake.path("/etc/memguard/memguard.toml"), 0o600)
+        r = self.fake.install("--check")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("-# local edit", r.stdout)
+        self.assertIn("mode 600 -> 644", r.stdout)
+        self.assertEqual(self.installed().returncode, 0)  # a real install repairs it
+        self.assertEqual(self.fake.install("--check").returncode, 0)
+
+    def test_install_writes_a_stamp_with_mode_sha256_and_path_of_every_file(self):
+        r = self.installed()
+        stamp_path = self.fake.path("/etc/memguard/installed.sha256")
+        self.assertIn("installed /etc/memguard/installed.sha256", r.stdout)
+        self.assertEqual(stat.S_IMODE(os.stat(stamp_path).st_mode), 0o644)
+        with open(stamp_path) as f:
+            lines = f.read().splitlines()
+        table = [entry for entry in shipped_files() if entry[1] != "/etc/memguard/installed.sha256"]
+        self.assertEqual(
+            len(lines),
+            len(table) + len([c for c in os.listdir(self.fake.path("/etc/systemd/system/-.slice.d")) if False]),
         )
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("no-such-module", r.stderr)
+        recorded = {line.split(" ", 2)[2]: line.split(" ", 2)[:2] for line in lines}
+        for _, dst, mode in table:
+            mode_found, digest = recorded[self.fake.path(dst)]
+            self.assertEqual(mode_found, mode, dst)
+            with open(self.fake.path(dst), "rb") as f:
+                self.assertEqual(digest, hashlib.sha256(f.read()).hexdigest(), dst)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read the hidden directory")
+    def test_check_trusts_the_stamp_only_for_the_polkit_rules_directory(self):
+        self.installed()
+        rules_d = self.fake.path("/etc/polkit-1/rules.d")
+        os.chmod(rules_d, 0)
+        self.addCleanup(os.chmod, rules_d, 0o755)
+        r = self.fake.install("--check")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "memguard: nothing to change"), r.stderr)
+        # a stamp that does not carry the rule's rendering vouches for nothing
+        stamp = self.fake.path("/etc/memguard/installed.sha256")
+        with open(stamp) as f:
+            text = f.read()
+        with open(stamp, "w") as f:
+            f.write("\n".join(line for line in text.splitlines() if "rules.d" not in line) + "\n")
+        r = self.fake.install("--check")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("not readable without sudo and the install stamp does not vouch for it", r.stdout)
+        os.remove(stamp)
+        self.assertEqual(self.fake.install("--check").returncode, 3)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read mode-000 files")
+    def test_the_stamp_does_not_mask_an_unreadable_file_in_a_readable_directory(self):
+        self.installed()
+        for dst in ("/usr/local/bin/memguard", "/etc/polkit-1/rules.d/50-memguard-swap-drain.rules"):
+            target = self.fake.path(dst)
+            os.chmod(target, 0)
+            r = self.fake.install("--check")
+            os.chmod(target, 0o755 if dst.endswith("memguard") else 0o644)
+            self.assertEqual(r.returncode, 3, (dst, r.stdout, r.stderr))
+            self.assertIn(dst, r.stdout)
+
+    def test_a_real_install_without_a_root_override_needs_root(self):
+        if os.geteuid() == 0:
+            self.skipTest("root may install")
+        r = self.fake.run(INSTALL, MEMGUARD_ROOT="")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("run with sudo", r.stderr)
+
+    def test_unknown_flag_is_a_usage_error(self):
+        self.assertEqual(self.fake.install("--bogus").returncode, 2)
 
 
 class Status(Case):

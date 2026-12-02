@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # memguard module status (module.toml [system] status; spec § Module layout): every shipped
-# file installed with the rendered content and mode, the units enabled and active, the dialog
-# globally enabled, the owner in group memguard, vm.watermark_boost_factor = 0, no legacy
-# mem-guard.sh swap-drain, no mem-sentinel once the owner's policy dir has a class, docker's
-# cgroup-parent set. Exit 0 = installed and active, 3 = drift (each problem on its own
-# `~`/`?` line). Informational lines: `docker: restart pending` (containers outside
-# docker-limited.slice; the installer never restarts docker), `mem-sentinel: kept (no user
-# policy)` (migration pending, install.sh step 6) and `! rm is not GNU` (tmp-reaper's
-# --one-file-system is a no-op under uutils).
+# file installed with the rendered content and mode (the -.slice oomd drop-in as /tmp's
+# placement dictates: ManagedOOMSwap=auto while /tmp is a tmpfs holding > 2 GB, kill once on
+# disk — a drop-in rendered for the other state is drift), the units enabled and active, the
+# dialog globally enabled, the owner in group memguard, vm.watermark_boost_factor = 0, no
+# legacy mem-guard.sh swap-drain, no mem-sentinel once the owner's policy dir has a class,
+# docker's cgroup-parent set. Exit 0 = installed and active, 3 = drift (each problem on its
+# own `~`/`?` line). Informational lines: `oomd swap-kill: …`, `docker: restart pending`
+# (containers outside docker-limited.slice; the installer never restarts docker),
+# `mem-sentinel: kept (no user policy)` (migration pending, install.sh step 6) and `! rm is
+# not GNU` (tmp-reaper's --one-file-system is a no-op under uutils).
 # Needs no root for a readable install; same MEMGUARD_ROOT / MEMGUARD_<CMD> seams as install.sh.
 set -euo pipefail
 
@@ -32,7 +34,7 @@ for entry in "${files[@]}"; do
   case "$(entry_state "$render/$src" "$R$dst" "$mode")" in
     same) ;;
     missing) bad "? $dst (missing)" ;;
-    unreadable) echo "? $dst (not readable without sudo; compared when run as root)" ;;
+    unreadable) bad "? $dst (not readable without sudo and the install stamp does not vouch for it)" ;;
     differs) bad "~ $dst" ;;
     mode) bad "~ $dst (mode $(stat -c %a "$R$dst"), want $mode)" ;;
   esac
@@ -65,6 +67,7 @@ fi
 
 boost=$(tool sysctl -n vm.watermark_boost_factor 2>/dev/null || echo "?")
 [ "$boost" = 0 ] || bad "~ vm.watermark_boost_factor = $boost (want 0)"
+echo "oomd swap-kill: ManagedOOMSwap=$swap_mode ($swap_mode_reason)"
 
 # mem-sentinel: drift once the owner's policy dir contributes a class (the installer then
 # removes it); before that it is kept on purpose (install.sh step 6) and only reported

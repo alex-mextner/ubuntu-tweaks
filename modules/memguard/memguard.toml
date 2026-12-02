@@ -1,7 +1,7 @@
 # installed by ubuntu-tweaks/memguard -> /etc/memguard/memguard.toml
 # Every key below is shown with its default (memguard_config.DEFAULTS); a missing key or file
-# means the default. ~/.config/ubuntu-tweaks/config.toml [modules.memguard.config] overrides
-# per section and key; re-run modules/memguard/install.sh after editing either file.
+# means the default. The profile's [modules.memguard] options override per section and key
+# (ubuntu-tweak apply re-renders this file).
 
 [daemon]
 interval_s = 2
@@ -21,8 +21,7 @@ swap_blame_gb = 0.5           #     (d) names only a class that itself holds thi
                               #     swap the largest class is often not the one swapped out
 class_max_gb = 16             # (e) one class ≥ 16 GB
 notify_cooldown_s = 180       # per class and per notify target
-repeat_cooldown_s = 900       # a notify with the same reasons and the same footprint (± repeat_delta_gb)
-repeat_delta_gb = 1           # as the last one to that class says nothing new: hold it this long
+resolve_after_s = 120         # a unit with no reason this long has resolved its finding; one notice per finding
 kill_min_gb = 0.5             # a child below this anon RSS is not worth naming as the process to kill
 
 [critical]                    # heuristic f
@@ -44,17 +43,20 @@ fall_gb_per_min_max = 1.0        # MemAvailable not falling faster (sampled for 
 fall_window_s = 15
 drain_cooldown_min = 20          # since the last drain finished (done or aborted)
 # Shared non-blocking flock on each, held for the whole drain: a heavy run queued with
-# `flock /tmp/3d-cli-heavy.lock <cmd>` waits for the drain instead of starting mid-drain;
-# a held lock skips the drain (heavy-lock). A missing file is created as `user` (never as root).
-heavy_locks = ["/tmp/3d-cli-heavy.lock"]
-# Live heavy runners (pytest, bun test, review seats, ...) counted by the heavy-op gate's own
-# scan, run as `user`; at the gate's RIG_HEAVY_OP_MAX_LIVE (or heavy_max_live) the drain skips
-# (heavy-run). "auto" = the "cmd" of heavy_hook; "" = no scan. A scan that cannot run (hook
-# moved, gate broken) also skips: fail closed.
-heavy_gate = "auto"
-heavy_hook = "~/.omp/agent/hooks/heavy-op-memory-gate.pre-bash.json"
+# `flock <lockfile> <cmd>` waits for the drain instead of starting mid-drain; a held lock
+# skips the drain (heavy-lock). A missing file is created as `user` (never as root). [] = none.
+heavy_locks = []
+# Live heavy runners (test suites, builds, ...) counted by a heavy-operation gate's own scan
+# (a script with scan_live_runners() and _max_live()), run as `user`; at its limit (or
+# heavy_max_live) the drain skips (heavy-run). "auto" = the "cmd" of the JSON file heavy_hook;
+# a path = that gate script; "" = no scan. A scan that cannot run (gate moved or broken) also
+# skips: fail closed.
+heavy_gate = ""
+heavy_hook = ""                  # JSON file whose "cmd" is the gate script; used when heavy_gate = "auto"
 heavy_max_live = 0               # 0 = the gate's own limit
-user = "ultra"                   # desktop user: runs the heavy scan, owns the polkit rule
+# Desktop user: runs the heavy scan and owns the polkit rule. install.sh writes the user it
+# detected (SUDO_USER, else PKEXEC_UID) here in the installed copy; "" = detect at install.
+user = ""
 
 # --- watchdog: SIGTERM to swapoff (the device stays on, nothing is lost) when any trips ---
 abort_avail_gb = 6.0             # MemAvailable below max(this GB,

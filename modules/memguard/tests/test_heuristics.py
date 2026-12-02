@@ -270,53 +270,62 @@ class Cooldowns(unittest.TestCase):
     def test_codes_are_sorted_prefixes(self):
         self.assertEqual(Cooldown.codes(["(e) unit uses 17.0 GB > 16 GB", "(a) avail", DRAIN_NOTE]), ("(a)", "(e)"))
 
-    def test_identical_repeats_are_held(self):
+    def test_a_finding_is_told_once_however_long_it_lasts_and_grows(self):
+        """Ticket #143: one warning per unit and finding, not one per interval."""
         r = ("k", 100)
-        self.assertEqual(self.cd.nth("k", self.codes, 9 * GB, r, 1000.0), 1)
-        for i in range(2, 890, 2):
-            self.assertIsNone(self.cd.nth("k", self.codes, 9 * GB, r, 1000.0 + i))
-        self.assertEqual(self.cd.nth("k", self.codes, 9 * GB, r, 1000.0 + WARN["repeat_cooldown_s"] + 1), 2)
-        # a materially different footprint is news after the base cooldown
-        t = 1000.0 + WARN["repeat_cooldown_s"] + 1
-        self.assertIsNone(self.cd.nth("k", self.codes, 11 * GB, r, t + 2))
-        self.assertEqual(self.cd.nth("k", self.codes, 11 * GB, r, t + WARN["notify_cooldown_s"] + 1), 3)
+        self.assertEqual(self.cd.nth("k", self.codes, r, 1000.0), 1)
+        for t in range(1002, 6000, 2):  # more than an hour, flagged on every tick
+            self.cd.expire({"k"}, {"k"}, float(t))
+            self.assertIsNone(self.cd.nth("k", self.codes, r, float(t)))
 
-    def test_new_codes_are_news_after_notify_cooldown(self):
+    def test_a_new_code_is_news_after_the_notify_cooldown_and_an_old_one_never_again(self):
         r = ("k", 100)
-        self.assertEqual(self.cd.nth("k", self.codes, 9 * GB, r, 1000.0), 1)
-        self.assertEqual(self.cd.nth("k", ("(a)", "(b)"), 9 * GB, r, 1181.0), 2)
+        self.assertEqual(self.cd.nth("k", self.codes, r, 1000.0), 1)
+        self.assertIsNone(self.cd.nth("k", ("(a)", "(b)"), r, 1100.0))  # news, but inside the cooldown
+        self.assertEqual(self.cd.nth("k", ("(a)", "(b)"), r, 1181.0), 2)
+        self.assertIsNone(self.cd.nth("k", ("(a)",), r, 2000.0))  # (a) was told, (b) was told
+        self.assertIsNone(self.cd.nth("k", ("(a)", "(b)"), r, 3000.0))
+        self.assertEqual(self.cd.nth("k", ("(a)", "(e)"), r, 3100.0), 3)
 
-    def test_counter_resets_after_repeat_cooldown(self):
+    def test_a_quiet_unit_resolves_its_finding_and_the_next_one_is_number_1(self):
         r = ("k", 100)
-        self.assertEqual(self.cd.nth("k", self.codes, 9 * GB, r, 1000.0), 1)
-        t = 1000.0
-        while t < 1000.0 + WARN["repeat_cooldown_s"] + 10:
+        self.assertEqual(self.cd.nth("k", self.codes, r, 1000.0), 1)
+        t, resolved = 1000.0, []
+        while t < 1000.0 + WARN["resolve_after_s"] + 10:
             t += 2
-            self.cd.expire({"k"}, set(), t)
-        self.assertEqual(self.cd.nth("k", self.codes, 9 * GB, r, t + 2), 1)
+            resolved += self.cd.expire({"k"}, set(), t)[0]
+        self.assertEqual(resolved, ["k"])  # reported once, when the quiet period was reached
+        self.assertEqual(self.cd.nth("k", self.codes, r, t + 2), 1)
 
     def test_quiet_counts_from_the_last_flagged_tick_not_the_last_notice(self):
         r = ("k", 100)
-        self.assertEqual(self.cd.nth("k", self.codes, 9 * GB, r, 1000.0), 1)
-        for t in range(1002, 1900, 2):  # flagged every tick, every repeat held
-            self.cd.expire({"k"}, {"k"}, t)
-            self.assertIsNone(self.cd.nth("k", self.codes, 9 * GB, r, t))
-        self.cd.expire({"k"}, set(), 1900.0)  # one quiet tick is not a quiet period
-        self.assertEqual(self.cd.nth("k", self.codes, 9 * GB, r, 1902.0), 2)
+        self.assertEqual(self.cd.nth("k", self.codes, r, 1000.0), 1)
+        for t in range(1002, 1900, 2):  # flagged on every tick
+            self.assertEqual(self.cd.expire({"k"}, {"k"}, float(t)), ([], []))
+        self.assertEqual(self.cd.expire({"k"}, set(), 1900.0), ([], []))  # one quiet tick is not a quiet period
+        self.assertIsNone(self.cd.nth("k", self.codes, r, 1902.0))
 
-    def test_expire_forgets_gone_units_only_when_quiet(self):
+    def test_a_gone_unit_is_reported_and_forgotten(self):
         r = ("k", 100)
-        self.cd.nth("k", self.codes, 9 * GB, r, 1000.0)
-        self.cd.expire({"k"}, {"k"}, 1000.0 + WARN["repeat_cooldown_s"] + 10)  # still flagged: kept
-        self.assertEqual(self.cd.nth("k", self.codes, 9 * GB, r, 1000.0 + WARN["repeat_cooldown_s"] + 12), 2)
-        self.cd.expire(set(), set(), 1000.0 + WARN["repeat_cooldown_s"] + 14)  # unit gone
-        self.assertEqual(self.cd.nth("k", self.codes, 9 * GB, r, 1000.0 + WARN["repeat_cooldown_s"] + 16), 1)
+        self.cd.nth("k", self.codes, r, 1000.0)
+        self.assertEqual(self.cd.expire({"k"}, {"k"}, 1500.0), ([], []))
+        self.assertEqual(self.cd.expire(set(), set(), 1502.0), ([], ["k"]))
+        self.assertEqual(self.cd.nth("k", self.codes, r, 1504.0), 1)
+
+    def test_since_is_the_first_flagged_tick_of_the_run(self):
+        self.cd.expire({"k"}, {"k"}, 1000.0)
+        self.cd.expire({"k"}, {"k"}, 1060.0)
+        self.assertEqual(self.cd.since["k"], 1000.0)
+        self.cd.expire({"k"}, set(), 1062.0 + WARN["resolve_after_s"])
+        self.assertNotIn("k", self.cd.since)
+        self.cd.expire({"k"}, {"k"}, 2000.0)
+        self.assertEqual(self.cd.since["k"], 2000.0)
 
     def test_recipient_change_resets_cooldown(self):
-        self.assertEqual(self.cd.nth("k", self.codes, 9 * GB, None, 1000.0), 1)
-        self.assertEqual(self.cd.nth("k", self.codes, 9 * GB, ("k", 100), 1002.0), 1)
-        self.assertIsNone(self.cd.nth("k", self.codes, 9 * GB, ("k", 100), 1004.0))
-        self.assertEqual(self.cd.nth("k", self.codes, 9 * GB, ("k", 100, "b"), 1200.0), 1)
+        self.assertEqual(self.cd.nth("k", self.codes, None, 1000.0), 1)
+        self.assertEqual(self.cd.nth("k", self.codes, ("k", 100), 1002.0), 1)
+        self.assertIsNone(self.cd.nth("k", self.codes, ("k", 100), 1004.0))
+        self.assertEqual(self.cd.nth("k", self.codes, ("k", 100, "b"), 1200.0), 1)
 
 
 if __name__ == "__main__":
