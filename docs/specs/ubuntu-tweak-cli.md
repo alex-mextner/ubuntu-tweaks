@@ -1802,7 +1802,8 @@ ubuntu-tweak show [--changed | --all] [--panel ID] [--format text|md|html] [--ou
   `по умолчанию` (shown only with `--all`, also for a user value equal to the default).
   `--changed` (default) lists changed and overridden keys; `--all` adds every key of every
   fixed-path schema (instances of relocatable schemas only when they have a user value).
-  `--panel ID` limits to one panel id (or `other`); an unknown id is invalid config (exit 2).
+  `--panel ID` limits to one panel id of `panels.toml` (or `other`); an unknown id is invalid config (exit 2).
+  A folded row (below) shows the strongest status of its instances: changed, then override, then default.
 - **Explanation.** The hand-written text of `descriptions_ru.toml` (`[keys."<schema>"]`, `[[rule]]`
   families such as window sizes, per-application notification settings, the retired dash2dock-lite).
   A key without a hand-written text falls back to the schema's own `<summary>` marked
@@ -1813,20 +1814,27 @@ ubuntu-tweak show [--changed | --all] [--panel ID] [--format text|md|html] [--ou
   names the value 0: `никогда`); lists as one bullet per item; enum values as `nick — meaning`
   (`[enums."<schema>"."<key>"]`); colours `#rrggbb` (also `#rrggbbaa`, GDK 12-digit and `rgb()`) with a
   swatch in HTML; keybindings as `Super + ←`, `Ctrl + Alt + T`, `не назначено`, `отключено`; window
-  sizes `1200 × 800 пикс.`; Unix timestamps as UTC.
+  sizes `1200 × 800 пикс.`; Unix timestamps as UTC; a nan or infinite number where a duration is
+  expected is shown as `nan (не похоже на время)`, never an error. Control characters and line breaks
+  in any value or label (C0, DEL, C1, U+2028/9) are written as `\n`, `\x1b` in all three formats, so a
+  setting of another machine cannot garble the terminal or split a Markdown line.
 - **Masking.** A key is shown as `скрыто` (nothing of its value is kept in the report, not even the
   raw text) when the capture rules class it secret/identity/hardware (`Rules.hard_exclude`, or a
   `skip` panel rule of those classes: gsconnect pairing, RDP key/cert, Wi-Fi identities, accounts)
   or when the capture secret scanner (`scan_value`) finds a token, key block, e-mail or LAN address
-  in the value. A hidden key shows only its key name (`…/tls-key`), because its directory can carry
+  in the user value, the override or the schema default (the default has its own column). A hidden key
+  shows only its key name (`…/tls-key`), because its directory can carry
   an identity (a device id, a connection uuid). Four or more instances of one relocatable key fold
-  into one row of `instance: value` lines (hidden instances: `скрыто`); the counts in the summary
-  are of the rows shown, after folding.
+  into one row of `instance: value` lines (hidden instances: `скрыто`; one hidden instance makes the
+  whole row hidden); the counts in the summary are of the rows shown, after folding.
 - **Outside dconf**, as extra sections: *Файлы настроек* (default applications from
   `mimeapps.list`, monitors from `monitors.xml` without serial numbers, autostart entries by name
   and enabled/disabled state, never their commands), *Время, язык и клавиатура*
   (`timedatectl show`, `localectl status`), *Пакеты* (counts only: apt total, apt manual, snap) and
   *Модули ubuntu-tweaks* (`list` data; local runs only). A missing tool or file is `нет данных`.
+  Autostart `Name`/`Hidden` are read from the `[Desktop Entry]` group only, a monitor with an absent
+  or non-finite refresh rate is shown without it, and the `LC_*` continuation lines of
+  `localectl status` stay in the locale entry.
 - **Formats.** `text` (default) and `md` go to stdout unless `--output` is given; `html` is one
   self-contained file written to `--output`, default `/tmp/ubuntu-tweak-show-<machine>.html`
   (mode 0600): inline CSS only, no JavaScript, no external request, a table of contents of
@@ -1840,7 +1848,8 @@ ubuntu-tweak show [--changed | --all] [--panel ID] [--format text|md|html] [--ou
   descriptions and masking rules are the *local* machine's, so a key whose schema only exists on
   the remote shows as raw GVariant text; the module section is omitted. The report label is the
   `--machine` name when given, else the ssh host. A target that starts with `-` or contains
-  whitespace is invalid config.
+  whitespace is invalid config; `--ssh-option` without `--ssh` is too. When the first probe fails, the
+  error carries ssh's own stderr (`Permission denied (publickey)`, `Could not resolve hostname`).
 - **Code**: `ubuntu_tweaks/commands/show.py` (wiring), `ubuntu_tweaks/show/` (`collect`, `values`,
   `descriptions` + `descriptions_ru.toml`, `catalog`, `system`, `ssh`, `model`, `render`,
   `html_page`). Tests: `tests/test_show.py` (value formats, descriptions file, a `FakeBackend`

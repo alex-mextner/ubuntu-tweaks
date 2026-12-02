@@ -13,7 +13,7 @@ from __future__ import annotations
 from html import escape
 
 from ubuntu_tweaks.show.model import STATUS_LABELS, Entry, ExtraSection, PanelSection, Report, Row
-from ubuntu_tweaks.show.render import summary_line
+from ubuntu_tweaks.show.render import escape_report, summary_line
 
 _CSS = """
 :root{color-scheme:light dark;--bg:#fafafa;--fg:#1d1d1f;--mute:#6b6b70;--card:#fff;--line:#dcdce0;--accent:#2a6df4;
@@ -88,6 +88,7 @@ def _extra(section: ExtraSection) -> str:
 
 
 def render_html(report: Report) -> str:
+    report = escape_report(report)
     mode = "все параметры" if report.mode == "all" else "только изменённое"
     toc = "".join(
         f'<li><a href="#panel-{escape(p.id)}">{escape(p.title)}</a> ({len(p.rows)})</li>' for p in report.panels
