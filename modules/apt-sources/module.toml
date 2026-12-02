@@ -12,9 +12,23 @@ install = "apt-sources install"
 check = "apt-sources check"
 preview = "apt-sources plan"
 
-# The names of the managed .sources files come from the profile, which declares each of them in its own coverage.toml
-# (a blanket glob here would also bless a hand-written source nobody declared). The keyring directory is not scanned
-# and holds only keys: the ones this module writes and the ones apt packages ship.
+# The keyring directory is not scanned and holds only keys: the ones this module writes and the ones apt packages ship.
 [[coverage]]
 match = ["etc:/etc/apt/keyrings/*"]
 class = "tracked"
+
+# The source and pin files this module writes for the profile's repositories, named from the options: one `.sources` file
+# per source that is not disabled, and one pin file per such source that declares a `pin`. A hand-written source nobody
+# declared (not in `[modules.apt-sources.sources]`) stays an untracked finding, and so does the file of a source that
+# was switched off and whose file is still there.
+[[coverage_claim]]
+option = "sources"
+match = ["etc:/etc/apt/sources.list.d/{name}.sources"]
+defaults = { enabled = true }
+when = ["enabled"]
+
+[[coverage_claim]]
+option = "sources"
+match = ["etc:/etc/apt/preferences.d/{name}"]
+defaults = { enabled = true }
+when = ["enabled", "pin"]

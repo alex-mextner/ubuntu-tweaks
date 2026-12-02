@@ -14,8 +14,10 @@ from tests.util import RootStep, Said, host
 
 try:
     from tests.test_apply_commands import MY_PLANNERS, CloneProfile, CommandScenario
-    from ubuntu_tweaks import planners, reconcile
+    from ubuntu_tweaks import planners, reconcile, root_scan
     from ubuntu_tweaks.actions import Action
+    from ubuntu_tweaks.adapters import etc
+    from ubuntu_tweaks.adapters._system import System, use
     from ubuntu_tweaks.cli import build_parser
     from ubuntu_tweaks.commands import apply, doctor, init, update
     from ubuntu_tweaks.commands._support import rerun_command
@@ -67,6 +69,11 @@ class WiringScenario(CommandScenario):
         self.the_host = host(terminal=True)
         self.said = Said()
         self.wanted: list[Action] = []
+        self.rootfs = self.tmp / "rootfs"  # the etc root scan reads this scratch machine, never the developer's /etc
+        self.rootfs.mkdir()
+        machine = use(System(FakeProcess(), self.home, self.rootfs))
+        machine.__enter__()
+        self.addCleanup(machine.__exit__, None, None, None)
         planner = types.SimpleNamespace(build=lambda ctx, backend: self.wanted)
         patcher = mock.patch.object(planners, "discover_planners", return_value=[*MY_PLANNERS, planner])
         patcher.start()
@@ -145,6 +152,56 @@ class ApplyRootTests(WiringScenario):
 
         self.assertEqual(self.events, ["run:timezone"])
         self.assertEqual((self.fake_process.executed, self.said.lines), ([], []))
+
+    def test_a_commit_that_holds_root_saves_the_etc_root_scan_and_replaces_the_old_one(self) -> None:
+        self.wanted = [RootStep(self.events)]
+        root_scan.save(root_scan.RootScan(root_scan.current_host(), 1.0, {}, {"/etc/old.conf": "changed"}), self.home)
+
+        self.commit()
+
+        fresh = root_scan.load(self.home)
+        assert fresh is not None
+        self.assertEqual((fresh.host, dict(fresh.dirs), dict(fresh.conffiles)), (root_scan.current_host(), {}, {}))
+        self.assertGreater(fresh.taken, 1.0)
+
+    def test_no_sudo_saves_no_scan_and_asks_nothing(self) -> None:
+        self.wanted = [RootStep(self.events)]
+
+        self.commit(no_sudo=True)
+
+        self.assertFalse(root_scan.scan_path(self.home).exists())
+        self.assertEqual((self.fake_process.queries, self.fake_process.executed), ([], []))
+
+    def test_a_run_that_never_needed_root_leaves_the_previous_scan_alone(self) -> None:
+        root_scan.save(root_scan.RootScan(root_scan.current_host(), root_scan.current_time(), {}, {}), self.home)
+        before = root_scan.scan_path(self.home).read_bytes()
+
+        self.commit()  # nothing to do as root: no password, no scan
+
+        self.assertEqual(root_scan.scan_path(self.home).read_bytes(), before)
+        self.assertEqual((self.fake_process.queries, self.fake_process.executed), ([], []))
+
+    def test_root_that_could_not_be_had_leaves_the_previous_scan_alone(self) -> None:
+        root_scan.save(root_scan.RootScan(root_scan.current_host(), root_scan.current_time(), {}, {}), self.home)
+        before = root_scan.scan_path(self.home).read_bytes()
+        self.the_host = host(no_new_privs=True)
+        self.wanted = [RootStep(self.events)]
+
+        self.commit()
+
+        self.assertEqual(root_scan.scan_path(self.home).read_bytes(), before)
+
+    def test_a_scan_that_cannot_be_read_is_one_line_and_never_fails_the_run(self) -> None:
+        self.wanted = [RootStep(self.events)]
+        err = io.StringIO()
+        error = root_scan.RootScanError("cannot list /etc/polkit-1/rules.d as root: boom")
+
+        with contextlib.redirect_stderr(err), mock.patch.object(etc, "take_root_scan", side_effect=error):
+            out = self.commit()
+
+        self.assertIn("1 changed", out)
+        self.assertIn("etc root scan not saved (cannot list /etc/polkit-1/rules.d as root: boom)", err.getvalue())
+        self.assertFalse(root_scan.scan_path(self.home).exists())
 
     def test_root_that_cannot_be_had_defers_the_root_actions_instead_of_stopping(self) -> None:
         self.the_host = host(no_new_privs=True)

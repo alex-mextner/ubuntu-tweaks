@@ -13,7 +13,8 @@ Public API: ``Finding(kind, cls, line)``, ``scan_text(text, *, exempt_email_keys
 tuple[Finding, ...]`` (line-oriented; an e-mail match is ignored on a ``key = value`` line whose
 key is in ``exempt_email_keys``, because GNOME extension uuids look like addresses),
 ``scan_value(text)`` (one GVariant value, no key context), ``key_names(text, patterns)`` (names of
-secret-looking keys in a config text; never their values), ``mask_secrets(text) -> str`` and ``SecretMasker``
+secret-looking keys in a config text; never their values), ``credential_valued_keys(text)`` (names of the JSON / YAML
+keys ``token``, ``secret``, ``password``, ``*_key`` that carry a non-empty value; never the values), ``mask_secrets(text) -> str`` and ``SecretMasker``
 (``line(text)`` for streamed lines; keeps the state of a PEM block that spans lines). They replace what the
 ``pem-block``, ``api-token``, ``jwt``, ``url-credentials`` and ``base64-run`` patterns match by ``***`` (URL
 credentials: only the ``user:password@`` part, the scheme and host stay). E-mail addresses, LAN IPs and 40-hex
@@ -116,6 +117,46 @@ def key_names(text: str, patterns: Iterable[str]) -> tuple[str, ...]:
         found = assignment.match(line)
         if found and matcher.search(found.group(1)):
             names[found.group(1)] = None
+    return tuple(names)
+
+
+_STRUCTURED_KEY = re.compile(r"""(?:^|[\s,{\[])["']?([A-Za-z_][\w.-]*)["']?\s*:(?!:)""")
+_CAMEL_JOINT = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_CREDENTIAL_LAST_WORDS = frozenset({"token", "secret", "password", "passwd"})
+_NO_VALUE = frozenset({"", "null", "~", "true", "false", "{", "[", "{}", "[]"})
+
+
+def _credential_key(name: str) -> bool:
+    """``token``, ``secret``, ``password`` or ``*_key`` (also ``accessToken``, ``API-KEY``): the LAST word decides, so
+    ``token_count`` and a plain ``key`` (``key: Enter``) are not credential keys."""
+    words = [word for word in re.split(r"[_.-]", _CAMEL_JOINT.sub("_", name).lower()) if word]
+    if not words:
+        return False
+    return words[-1] in _CREDENTIAL_LAST_WORDS or (words[-1] == "key" and len(words) > 1) or words == ["apikey"]
+
+
+def _holds_a_value(rest: str) -> bool:
+    """Whether the text after ``key:`` is a value: a non-empty string or number, a block scalar. Not null, ``~``, a
+    boolean, a nested collection or an environment reference (``${TOKEN}``)."""
+    rest = rest.lstrip()
+    if rest[:1] in ('"', "'"):
+        inner = rest[1:].partition(rest[0])[0]
+        return bool(inner) and not inner.startswith("$")
+    if re.match(r"[|>][+-]?\d?\s*(?:#.*)?$", rest):
+        return True
+    value = re.split(r"[,}\]]|\s#", rest, maxsplit=1)[0].strip()
+    return value.lower() not in _NO_VALUE and not value.startswith("$")
+
+
+def credential_valued_keys(text: str) -> tuple[str, ...]:
+    """Distinct names of the keys of a JSON or YAML text that carry a non-empty value under a credential name
+    (``token``, ``secret``, ``password``, ``*_key``), wherever they sit: a compact one-line document, a nested
+    object, a list item, a flow mapping. Never the values."""
+    names: dict[str, None] = {}
+    for line in text.splitlines():
+        for found in _STRUCTURED_KEY.finditer(line):
+            if _credential_key(found.group(1)) and _holds_a_value(line[found.end() :]):
+                names[found.group(1)] = None
     return tuple(names)
 
 

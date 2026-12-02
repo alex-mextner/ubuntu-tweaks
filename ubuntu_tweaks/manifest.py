@@ -60,6 +60,7 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from ubuntu_tweaks.coverage import Layer, Rule, parse_rules
+from ubuntu_tweaks.coverage_claims import Claim, parse_claims
 from ubuntu_tweaks.dconf_path import is_dconf_dir_path
 from ubuntu_tweaks.actions import DEFAULT_ORDER, Phase
 from ubuntu_tweaks.errors import ConfigError
@@ -218,6 +219,7 @@ class Manifest:
     requires: tuple[str, ...] = ()  # modules whose failure blocks this one (failover dependencies)
     fallbacks: tuple[Fallback, ...] = ()  # system modules: alternative installers
     coverage: tuple[Rule, ...] = ()  # [[coverage]] rules this module contributes (spec, *Coverage*)
+    coverage_claims: tuple[Claim, ...] = ()  # [[coverage_claim]]: ids its current options make it write (*Coverage*)
     origin: Origin = "engine"  # "profile": the module lives in the profile's modules/ directory
     finish: tuple[FinishStep, ...] = ()  # [[finish]] steps this module adds to `ubuntu-tweak finish` (spec, *Finish*)
 
@@ -580,6 +582,7 @@ def parse_manifest(name: str, text: str, directory: Path, origin: Origin = "engi
         "requires",
         "fallback",
         "coverage",
+        "coverage_claim",
         "finish",
     )
     source_reader = root.sub("source")
@@ -635,6 +638,7 @@ def parse_manifest(name: str, text: str, directory: Path, origin: Origin = "engi
         requires=root.strings("requires"),
         fallbacks=_parse_fallbacks(root.array("fallback"), source, root),
         coverage=tuple(parse_rules([item.table for item in root.array("coverage")], Layer.MODULE, where, name)),
+        coverage_claims=parse_claims([item.table for item in root.array("coverage_claim")], where),
         finish=_parse_finish(root.array("finish")),
         origin=origin,
     )

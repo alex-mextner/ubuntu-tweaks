@@ -107,10 +107,10 @@ validation, read-only `check`/`plan`.
 
 ## Coverage
 
-`etc:/etc/docker/daemon.json` is `tracked` (module.toml). The slice's file name is an option, so a profile that sets
-`slice` or `memory_*` declares `etc:/etc/systemd/system/<slice>.slice` in its own `coverage.toml` (the owner's machine
-overlay does, for `docker-limited.slice`); the scanner does not list `.slice` files today, so nothing is blessed
-by mistake.
+`etc:/etc/docker/daemon.json` is `tracked` (module.toml). The slice's file name is an option, so the module claims it
+from its options (`[[coverage_claim]]`, spec *Coverage*, *Module claims*): `etc:/etc/systemd/system/<slice>.slice`
+(`slice`, default `docker-limited`) while `memory_high`, `memory_max` or `memory_swap_max` is set, and the profile
+lists nothing by hand. The scanner does not list `.slice` files today, so the claim blesses nothing by mistake.
 
 ## Real-root verification
 

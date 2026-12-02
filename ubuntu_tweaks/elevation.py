@@ -27,7 +27,8 @@ Public API:
 - ``Cause`` (``no-new-privs``, ``no-tool``, ``no-prompt``, ``rejected``) and ``RootUnavailable`` (exit code
   ``ExitCode.NO_ROOT``; ``cause``, ``fix`` = the command to run from a normal terminal).
 - ``RootSession(*, command, skip=None, process=None, host=None, say=None, refresh_seconds=60.0)``: ``require``,
-  ``prefix``, ``close``, and use as a context manager. ``command`` is what the user is told to run on failure,
+  ``prefix``, ``process``, ``holds_root`` (root is in use now; never asks), ``close``, and use as a context manager.
+  ``command`` is what the user is told to run on failure,
   ``skip`` the alternative that skips the root actions (omitted from the message when ``None``).
 - ``SUDO_CHECK``, ``SUDO_REFRESH``, ``SUDO_ASK``, ``SUDO_ASKPASS_ASK``, ``PKEXEC_CHECK``: the argv the strategy
   runs (tests answer them through ``FakeProcess``).
@@ -160,6 +161,17 @@ class RootSession:
     @property
     def prefix(self) -> tuple[str, ...] | None:
         return self._prefix
+
+    @property
+    def process(self) -> Process:
+        """The runner the session was given (the one that runs its sudo / pkexec checks)."""
+        return self._process
+
+    @property
+    def holds_root(self) -> bool:
+        """Root was obtained during this run and is in use now: the desktop user holds an open sudo / pkexec prefix, or
+        the process really is root. Never asks; ``False`` before ``require`` succeeded and under ``--no-sudo``."""
+        return self._acquired and (self._prefix is not None or os.geteuid() == 0)
 
     def require(self, count: int, what: str, *, ran_before: bool = False) -> None:
         """Make sure ``count`` root actions (of the kinds in ``what``) can run; asks at most once per session.

@@ -2140,6 +2140,29 @@ first, then `coverage.d` by name). `Finding.owner` names the file (`coverage.d/1
 already declares are `tracked` without any rule: a bundle key, a linked file, a `packages.toml` name, a module's
 own files.
 
+**Module claims.** A module whose files are named by the profile's options (one source file and one pin per enabled
+repository, a slice named by an option) says which item ids its CURRENT options make it write, in `[[coverage_claim]]`
+tables of its `module.toml`, so the profile does not list them by hand and does not forget a stale entry when the option
+changes:
+
+```toml
+[[coverage_claim]]
+option = "sources"                                     # one claim per entry of [modules.<m>.sources.<name>]
+match = ["etc:/etc/apt/sources.list.d/{name}.sources"]  # {key}: the entry's option (or, without `option`, the module's)
+defaults = { enabled = true }                          # what an entry that does not say counts as
+when = ["enabled"]                                     # every key listed is set (present, not false, not "")
+```
+
+`when_any` asks for at least one key. `{name}` is the key of a table of tables, or the `name` of a list of tables; a
+placeholder that is missing, or whose value is not a plain word (letters, digits, `._+@-`; so never a glob or a path),
+claims nothing. The claimed ids of an ENABLED module become one `tracked` rule of the module layer per scan (the owner
+is the module), so a profile or machine rule still overrides them; a disabled module, or a source switched off, claims
+nothing, and a file left behind by it is `untracked` again. `match` templates and keys are validated with the manifest,
+and `coverage --check-profile` holds each template (a `{key}` read as `*`) against the item schemes like any pattern.
+`apt-sources` claims `etc:/etc/apt/sources.list.d/<name>.sources` for each source not disabled and
+`etc:/etc/apt/preferences.d/<name>` for each that has a `pin`; `docker-daemon` claims `etc:/etc/systemd/system/<slice>.slice`
+while a memory limit is set.
+
 **Packages.** The `packages` adapter lists `apt` (manual flag), `snap`, `flatpak`, `brew`, `pipx`, `uv` tools, `npm`
 globals (under `~/.local`), `bun` globals and `cargo` crates as `<manager>:<name>`. A declared name is tracked:
 `packages.toml` entries own the NAME parsed from the spec (`uv = ["glances[web]"]` owns `uv:glances`). An `apt` or
@@ -2157,6 +2180,10 @@ usable receipt, or whose receipt names a source the adapter does not translate (
 bare name would resolve against the public index), or that records more than one requirement (`--with`), constraints,
 a python pin or a marker (a spec would lose them), or a URL that carries a password, a token as the user of an https URL or a query other than uv's own `rev` / `tag` / `branch` /
 `subdirectory` (never proposed for a git-tracked profile), is written as the comment `# "name",  # source unknown: set the spec by hand`, never a made-up URL; such an item is not claimed by the proposal, so it stays untracked until the spec is set by hand.
+A proposal also omits a `uv` or `npm` item whose name `packages.toml` already declares under that manager's fallback
+(`pipx` for `uv`, `bun` for `npm`): the profile loader rejects one name listed under both, so pasting the line would make
+the next `apply` fail with a config error. Such an item is written as the comment `# "name",  # declared under pipx, uv's
+fallback: keep it there`, is not claimed by the proposal and stays untracked until the duplicate install is removed.
 
 **Commands.** `ubuntu-tweak coverage [--json] [--class untracked|tracked|excluded|secret] [--dry-run]` scans and
 prints the table with a count per class, exit 3 while an `untracked` item **without a ticket** remains (nothing else
@@ -2206,14 +2233,39 @@ that reason, never a silent `untracked`.
   (`~/.local/share/uv/tools/**`, `~/.local/lib/node_modules/**`, `~/.local/opt/**`, `~/Applications/**`): `excluded`
   (`link created by <installer>; the package is declared elsewhere`); portable config only: `untracked`, the detail
   ends with `portable config: capture can adopt`; portable config next to secrets or state, a large data directory
-  or a file it cannot read: `untracked`, the detail ends with `mixed: needs a rule`. An email address counts as a
+  or a file it cannot read: `untracked`, the detail ends with `mixed: needs a rule`. A non-empty value under a
+  credential key of a `.json`, `.yaml` or `.yml` file (the last word of the key is `token`, `secret`, `password` or
+  `passwd`, or the key is `*_key`, `apiKey` and the like; at any depth, in a compact one-line document, a list item or a flow
+  mapping; not `null`, a boolean, an empty string or an environment reference) makes the file `secret` (reason `value
+  under a credential key: <names>`, never a value); the same key names in another file type stay `mixed`. A file is read
+  through one opened descriptor that refuses a symlink (`O_NOFOLLOW`), so a path swapped for a link between the scan
+  and the read is reported `unreadable` instead of followed. An email address counts as a
   secret pattern, as it does for `capture --commit` (so a `.gitconfig` with an `[user]` section is `secret`; link it
   from `files/` to track it).
 - `etc`: installer and debconf leftovers are engine rules with reasons (`*.curtin.orig` in `sources.list.d`,
   `snap.*` and `cloud-init-*` units, `/etc/default/{alsa,console-setup,kdump-tools,kexec,kexec.d,sysstat}`).
   `/etc/default/grub` is deliberately not one: it stays a finding until the profile claims it. An area this user
-  cannot read stays `untracked` and its detail names the command that reads it (`needs root to read: sudo ls -l
-  /etc/sudoers.d`; `sudo dpkg --verify` for unreadable conffiles).
+  cannot read (`/etc/polkit-1/rules.d`; `/etc/sudoers.d` where it is root-only) stays `untracked` and its detail names
+  the command that reads it (`needs root to read: sudo ls -l /etc/polkit-1/rules.d`; `sudo dpkg --verify` for unreadable
+  conffiles) until a **root scan** exists (below).
+
+**Root scan (`etc`).** `coverage` and `status` run as the user and never ask for root. `apply --commit` (and `init`,
+and the child `apply --commit` of `update`) reads what the user cannot while it holds root, and keeps it for them:
+`<$XDG_STATE_HOME or ~/.local/state>/ubuntu-tweaks/etc-root-scan.json` (mode `0600`), written after the run's actions,
+atomically, by every commit whose plan needed root and got it; a commit without root
+(`--no-sudo`, root unavailable, a plan with no root action) never asks for it and leaves the previous file. It holds
+NAMES only: for each of the `etc` areas this user cannot list, the name of each entry and whether it is a file or a
+directory (listed with `find -printf`, so a file is never opened), and for each conffile this user cannot hash a
+`changed` or `deleted` marker where dpkg's recorded md5 differs (hashed by one `sh` loop as root; the hash itself, and
+any file content, is never stored). While the scan is whole, from this host (`socket.gethostname()`) and not older than
+seven days (`root_scan.MAX_AGE_SECONDS`; one dated more than five minutes ahead is not believed), each entry is its own
+`etc:` item (detail `local file (root scan of <date>)`), classified like any other item: `tracked` when a module claims
+it (`memguard` claims `50-memguard-swap-drain.rules`), `excluded` by an engine, module or profile rule, else
+`untracked`; a conffile it settles is listed as modified or deleted, or stock when it is absent from the scan, and no
+longer counts in `etc:/etc/<conffiles>`. A missing, malformed, foreign or stale file is ignored and the items above
+come back, so a rule that covers `etc:/etc/polkit-1/rules.d` keeps `coverage` at exit 0 either way. A scan that cannot be
+read as root (a command failed, a file could not be hashed even as root) saves nothing, prints one line on stderr
+(`etc root scan not saved (...)`) and does not change the exit code of the run.
 
 **`coverage --check-profile [--online] [--json]`** is the profile CI's static gate: it scans nothing, writes nothing
 and needs no PyGObject. It reads the engine rules, every module's `[[coverage]]` (enabled or not), `coverage.toml`,
@@ -2226,10 +2278,15 @@ pattern is listed twice in one layer (the later one never applies) and no layer 
 the same class, reason and ticket as the nearest lower layer that lists it (redundant; another class, or the same class with its own reason or ticket, is a real override: a profile `secret` rule keeps the class and replaces the engine's generic reason with the real restore pointer). Only the rules
 that apply on this machine can duplicate or override each other: a disabled module's rules and the overlays of other
 machines (`machines/*/`) are still checked for syntax and patterns, so the CI runner's hostname does not matter. With
-`--online` each distinct ticket is asked of `gh issue
-view` (`#N` in the profile's checkout, `owner/repo#N` with `--repo`): a missing or closed ticket is a problem, a ticket
-gh cannot answer for another reason is a problem too, and without `gh` the check is skipped with a note. `--online`
-without `--check-profile` is invalid config (exit 2).
+`--online` each distinct ticket is asked of `gh issue view` in the checkout the rule came from: a bare `#N` of an engine
+rule or a module that ships with the tool in the tool's checkout, one of the profile's own rules (`coverage.toml`,
+`coverage.d`, the machine overlay, a profile module) in the profile's checkout, `owner/repo#N` with `--repo`; the same
+number from two checkouts is two questions. A missing or closed ticket is a problem, a ticket
+gh cannot answer for another reason is a problem too, and without `gh` the check is skipped with a note. `--online`,
+`--class` and `--propose` without a scan to apply to are invalid config (exit 2): `--online` needs `--check-profile`,
+and `--class` / `--propose` are refused with it. A module manifest that does not parse is one problem each and never hides
+the other modules' rules; a `profile.toml` that does not parse is a problem and the modules' rules are still checked
+(whether each module is enabled is then unknown, so none counts as a duplicate of another layer).
 
 ### Output
 

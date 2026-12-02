@@ -5,9 +5,12 @@ Nothing here reads the real $HOME or /etc, runs a real tool or touches the live 
 
 import gzip
 import hashlib
+import json
 import os
+import time
 import unittest
 from collections.abc import Iterable, Mapping
+from unittest import mock
 from pathlib import Path
 
 try:
@@ -19,8 +22,11 @@ from tests.util import TempDirCase, write
 from ubuntu_tweaks.adapters import discover_adapters, scan
 from ubuntu_tweaks.adapters import dconf, etc, extensions, files, packages, units
 from ubuntu_tweaks.adapters._system import System, system, use
+from ubuntu_tweaks.capture import files_scan
+from ubuntu_tweaks.capture import rules as capture_rules
+from ubuntu_tweaks import root_scan
 from ubuntu_tweaks.context import Context
-from ubuntu_tweaks.coverage import ITEM_PREFIXES, Coverage, Finding, Item, Rules
+from ubuntu_tweaks.coverage import ITEM_PREFIXES, Coverage, Finding, Item, Rules, classify
 from ubuntu_tweaks.coverage_rules import load_rules
 from ubuntu_tweaks.process import CommandResult, FakeProcess
 from ubuntu_tweaks.profile import Profile
@@ -300,6 +306,25 @@ class FilesClassifyTests(AdapterCase):
         finding = self.verdict(".config/foo")
         assert finding is not None
         self.assertEqual(finding.coverage, Coverage.EXCLUDED)
+
+    def test_a_token_under_a_json_or_yaml_key_makes_the_entry_secret_and_never_shows_the_value(self) -> None:
+        write(self.home / ".config/tickets-app/config.json", '{"token":"opaque-value-1"}')
+        write(self.home / ".config/3d-cli/printops.yaml", "printer: a\ntoken: opaque-value-2\n")
+        for rel, key in ((".config/tickets-app", "token"), (".config/3d-cli", "token")):
+            finding = self.verdict(rel)
+            assert finding is not None
+            self.assertEqual(finding.coverage, Coverage.SECRET, rel)
+            self.assertEqual(finding.reason, f"value under a credential key: {key}")
+            self.assertNotIn("opaque-value", repr(finding))
+
+    def test_a_file_swapped_for_a_symlink_is_never_followed_or_read(self) -> None:
+        # the scan listed a regular file, a racing process then put a link to a secret-bearing file in its place
+        write(self.home / "elsewhere/secret.json", '{"token":"opaque-value"}')
+        link = self.home / ".config/foo/app.json"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(self.home / "elsewhere/secret.json")
+        (candidate,) = files_scan.scan_entry(self.home, link, capture_rules.load_rules().files).candidates
+        self.assertEqual((candidate.cls, candidate.reason), ("cache-state", "unreadable"))
 
     def test_an_empty_directory_is_excluded(self) -> None:
         (self.home / ".config/foo").mkdir(parents=True)
@@ -849,6 +874,31 @@ class PackagesCaptureSourceTests(AdapterCase):
         (proposal,) = packages.capture(self.ctx, list(packages.discover(self.ctx)))
         return proposal.text
 
+    def test_a_name_declared_under_the_fallback_manager_is_commented_not_proposed(self) -> None:
+        write(self.profile_root / "packages.toml", 'pipx = ["glances"]\nbun = ["typescript"]\n')
+        self.tool("esphome", '[tool]\nrequirements = [{ name = "esphome" }]\n')
+        self.tool("glances", '[tool]\nrequirements = [{ name = "glances", extras = ["web"] }]\n')
+        self.machine(
+            {
+                ("uv", "tool", "list"): ok("esphome v1\nglances v4\n"),
+                ("npm", "ls", "-g", "--depth=0", "--parseable", "--prefix", str(self.home / ".local")): ok(
+                    f"{self.home}/.local/lib\n{self.home}/.local/lib/node_modules/typescript\n"
+                    f"{self.home}/.local/lib/node_modules/prettier\n"
+                ),
+            }
+        )
+        proposals = list(packages.capture(self.ctx, list(packages.discover(self.ctx))))
+        (proposal,) = proposals
+        self.assertEqual(
+            proposal.text,
+            'npm = [\n  "prettier",\n  # "typescript",  # declared under bun, npm\'s fallback: keep it there\n]\n\n'
+            'uv = [\n  "esphome",\n  # "glances",  # declared under pipx, uv\'s fallback: keep it there\n]\n',
+        )
+        self.assertEqual(sorted(item.id for item in proposal.items), ["npm:prettier", "uv:esphome"])
+        # what is pasted must stay loadable: a name under both a manager and its fallback is invalid config
+        write(self.profile_root / "packages.toml", 'pipx = ["glances"]\nbun = ["typescript"]\n' + proposal.text)
+        self.ctx.profile.load_packages()
+
     def test_a_git_receipt_gives_a_pep_508_direct_reference(self) -> None:
         self.tool(
             "hyper-qa", '[tool]\nrequirements = [{ name = "hyper-qa", git = "https://git.example.com/u/qa-cli.git" }]\n'
@@ -1153,6 +1203,208 @@ class EtcTests(AdapterCase):
         )
         write(self.profile_root / "system.toml", 'timezone = "Europe/Berlin"\n')
         self.assertEqual(etc.owned(self.ctx), {})
+
+
+@unittest.skipIf(os.geteuid() == 0, "root can list and read everything: nothing is root-only")
+class EtcRootScanTests(AdapterCase):
+    """The root-only part of the ``etc`` scan: taken where root is held, saved, and used by the user-level scan."""
+
+    CONFFILES = EtcTests.CONFFILES
+    RULES = "etc/polkit-1/rules.d"
+    NOW = 1_800_000_000.0
+    HOST = "scratch-box"
+
+    def setUp(self) -> None:
+        super().setUp()
+        patches = (
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.tmp / "state")}),
+            mock.patch.object(root_scan, "current_host", return_value=self.HOST),
+            mock.patch.object(root_scan, "current_time", return_value=self.NOW),
+        )
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        write(self.rootfs / self.RULES / "50-memguard-swap-drain.rules", "SECRET-BODY")
+        write(self.rootfs / "etc/default/useradd", "mine\n")  # a conffile somebody edited
+        write(self.rootfs / "etc/default/other", "same")  # a conffile nobody touched
+        self.lock(self.rootfs / self.RULES)
+        self.lock(self.rootfs / "etc/default/useradd")
+        self.lock(self.rootfs / "etc/default/other")
+
+    def lock(self, path: Path) -> None:
+        path.chmod(0o000)
+        self.addCleanup(path.chmod, 0o700 if path.is_dir() else 0o600)
+
+    def location(self, path: str) -> str:
+        return str(self.rootfs / path.lstrip("/"))
+
+    def answers(self) -> dict[tuple[str, ...], CommandResult]:
+        """dpkg's conffile list, and what ``sudo`` would answer to the two root commands of the scan."""
+        conffiles = (
+            f" /etc/default/useradd {md5('original' + chr(10))}\n"
+            f" /etc/default/other {md5('same')}\n"
+            f" /etc/polkit-1/rules.d/10-gone.conf {md5('x')}\n"
+        )
+        paths = [
+            self.location(p)
+            for p in ("/etc/default/other", "/etc/default/useradd", "/etc/polkit-1/rules.d/10-gone.conf")
+        ]
+        listing = "f 50-memguard-swap-drain.rules\0f 99-extra.rules\0d sub\0"
+        find = (
+            "sudo",
+            "--",
+            "find",
+            self.location("/etc/polkit-1/rules.d"),
+            "-mindepth",
+            "1",
+            "-maxdepth",
+            "1",
+            "-printf",
+            "%y %f\\0",
+        )
+        hashed = f"{md5('same')}  {paths[0]}\n{md5('mine' + chr(10))}  {paths[1]}\nMISSING  {paths[2]}\n"
+        return {
+            self.CONFFILES: ok(conffiles),
+            find: ok(listing),
+            ("sudo", "--", "sh", "-c", etc._ROOT_HASH, "sh", *paths): ok(hashed),
+        }
+
+    def taken(self) -> root_scan.RootScan:
+        self.machine(self.answers())
+        return etc.take_root_scan(self.process)
+
+    def listed(self) -> dict[str, str]:
+        self.machine({self.CONFFILES: self.answers()[self.CONFFILES]})
+        found = {item.id: item.detail for item in etc.discover(self.ctx)}
+        self.assertEqual(self.process.executed, [])  # never asks for root
+        self.assertFalse(any(query[0] == "sudo" for query in self.process.queries), self.process.queries)
+        return found
+
+    def test_the_scan_has_the_names_of_the_root_only_area_and_markers_for_the_conffiles_that_differ(self) -> None:
+        scan = self.taken()
+        self.assertEqual(
+            (scan.host, scan.taken, dict(scan.dirs), dict(scan.conffiles)),
+            (
+                self.HOST,
+                self.NOW,
+                {
+                    "/etc/polkit-1/rules.d": (
+                        ("50-memguard-swap-drain.rules", "file"),
+                        ("99-extra.rules", "file"),
+                        ("sub", "dir"),
+                    )
+                },
+                {"/etc/default/useradd": "changed", "/etc/polkit-1/rules.d/10-gone.conf": "deleted"},
+            ),
+        )
+        self.assertTrue(all(query[:2] == ("sudo", "--") for query in self.process.queries[1:]), self.process.queries)
+
+    def test_a_root_command_that_fails_or_misses_a_file_is_an_error_not_an_empty_scan(self) -> None:
+        answers = self.answers()
+        (hash_argv,) = [argv for argv in answers if "-c" in argv]
+        self.machine({**answers, hash_argv: CommandResult(1, "", "sudo: a password is required")})
+        with self.assertRaisesRegex(root_scan.RootScanError, "cannot hash conffiles as root"):
+            etc.take_root_scan(self.process)
+        self.machine({**answers, hash_argv: ok(f"{md5('same')}  {self.location('/etc/default/other')}\n")})
+        with self.assertRaisesRegex(root_scan.RootScanError, r"2 conffile\(s\) could not be hashed even as root"):
+            etc.take_root_scan(self.process)
+        (find_argv,) = [argv for argv in answers if "find" in argv]
+        self.machine({**answers, find_argv: CommandResult(1, "", "find: Permission denied")})
+        with self.assertRaisesRegex(root_scan.RootScanError, "cannot list /etc/polkit-1/rules.d as root"):
+            etc.take_root_scan(self.process)
+
+    def test_the_saved_file_holds_names_and_markers_never_content(self) -> None:
+        scan = self.taken()
+        path = root_scan.save(scan, self.home)
+        text = path.read_text(encoding="utf-8")
+        self.assertEqual(sorted(json.loads(text)), ["conffiles", "dirs", "host", "schema", "taken"])
+        self.assertNotIn("SECRET-BODY", text)
+        self.assertNotIn(md5("mine" + chr(10)), text)
+        self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(root_scan.load(self.home), scan)
+
+    def test_a_fresh_scan_makes_each_root_only_file_its_own_item_and_settles_the_conffiles(self) -> None:
+        root_scan.save(self.taken(), self.home)
+        found = self.listed()
+        day = time.strftime("%Y-%m-%d", time.localtime(self.NOW))
+        self.assertEqual(
+            found,
+            {
+                "etc:/etc/polkit-1/rules.d/50-memguard-swap-drain.rules": f"local file (root scan of {day})",
+                "etc:/etc/polkit-1/rules.d/99-extra.rules": f"local file (root scan of {day})",
+                "etc:/etc/polkit-1/rules.d/sub": f"local directory (root scan of {day})",
+                "etc:/etc/default/useradd": "conffile modified: differs from the package",
+                "etc:/etc/polkit-1/rules.d/10-gone.conf": "conffile deleted: differs from the package",
+            },
+        )
+
+    def assert_opaque(self, found: dict[str, str]) -> None:
+        self.assertEqual(found["etc:/etc/polkit-1/rules.d"], "needs root to read: sudo ls -l /etc/polkit-1/rules.d")
+        self.assertEqual(found["etc:/etc/<conffiles>"], "3 conffile(s): needs root to read: sudo dpkg --verify")
+        self.assertFalse([item for item in found if item.startswith("etc:/etc/polkit-1/rules.d/")])
+
+    def test_without_a_scan_the_root_only_area_is_one_item_that_needs_root(self) -> None:
+        self.assert_opaque(self.listed())
+
+    def test_a_stale_scan_is_ignored(self) -> None:
+        root_scan.save(self.taken(), self.home)
+        with mock.patch.object(root_scan, "current_time", return_value=self.NOW + root_scan.MAX_AGE_SECONDS + 1):
+            self.assert_opaque(self.listed())
+        with mock.patch.object(root_scan, "current_time", return_value=self.NOW + root_scan.MAX_AGE_SECONDS - 1):
+            self.assertIn("etc:/etc/polkit-1/rules.d/99-extra.rules", self.listed())
+
+    def test_a_scan_of_another_host_is_ignored(self) -> None:
+        root_scan.save(self.taken(), self.home)
+        with mock.patch.object(root_scan, "current_host", return_value="laptop"):
+            self.assert_opaque(self.listed())
+
+    def test_a_scan_dated_in_the_future_is_ignored(self) -> None:
+        root_scan.save(self.taken(), self.home)
+        with mock.patch.object(root_scan, "current_time", return_value=self.NOW - 3600):
+            self.assert_opaque(self.listed())
+
+    def test_a_malformed_or_forged_scan_is_ignored(self) -> None:
+        path = root_scan.scan_path(self.home)
+        document = {"schema": 1, "host": self.HOST, "taken": self.NOW, "dirs": {}, "conffiles": {}}
+        for broken in (
+            "{not json",
+            "[]",
+            json.dumps({**document, "schema": 2}),
+            json.dumps({**document, "taken": "now"}),
+            json.dumps({**document, "dirs": {"/etc/polkit-1/rules.d": [["../shadow", "file"]]}}),
+            json.dumps({**document, "dirs": {"/tmp/x": [["a", "file"]]}}),
+            json.dumps({**document, "dirs": {"/etc/polkit-1/rules.d": [["a", "socket"]]}}),
+            json.dumps({**document, "conffiles": {"/etc/x": "tampered"}}),
+        ):
+            write(path, broken)
+            self.assertIsNone(root_scan.load(self.home), broken)
+            self.assert_opaque(self.listed())
+
+    def test_a_module_claim_makes_its_rule_file_tracked_and_the_rest_untracked(self) -> None:
+        self.module(
+            "memguard",
+            '[source]\nkind = "builtin"\n[[coverage]]\n'
+            'match = ["etc:/etc/polkit-1/rules.d/50-memguard-swap-drain.rules"]\nclass = "tracked"\n',
+        )
+        root_scan.save(self.taken(), self.home)
+        self.listed()
+        rules = load_rules(self.ctx)
+        classes = {item.id: classify(item, rules, {}).coverage for item in etc.discover(self.ctx)}
+        self.assertEqual(classes["etc:/etc/polkit-1/rules.d/50-memguard-swap-drain.rules"], Coverage.TRACKED)
+        self.assertEqual(classes["etc:/etc/polkit-1/rules.d/99-extra.rules"], Coverage.UNTRACKED)
+        self.assertEqual(classes["etc:/etc/polkit-1/rules.d/sub"], Coverage.UNTRACKED)
+
+    def test_a_profile_rule_for_the_opaque_items_keeps_the_coverage_exit_clean_without_a_scan(self) -> None:
+        write(
+            self.profile_root / "coverage.toml",
+            '[[coverage]]\nmatch = ["etc:/etc/polkit-1/rules.d", "etc:/etc/<conffiles>"]\nclass = "excluded"\n'
+            'reason = "r"\n',
+        )
+        self.listed()
+        rules = load_rules(self.ctx)
+        classes = {item.id: classify(item, rules, {}).coverage for item in etc.discover(self.ctx)}
+        self.assertEqual(classes["etc:/etc/polkit-1/rules.d"], Coverage.EXCLUDED)
+        self.assertEqual(classes["etc:/etc/<conffiles>"], Coverage.EXCLUDED)
 
 
 class EveryDiscoverIsReadOnlyTests(AdapterCase):

@@ -10,6 +10,8 @@ import io
 import json
 import sys
 import unittest
+from collections.abc import Sequence
+from pathlib import Path
 from unittest import mock
 
 from tests.util import TempDirCase, write
@@ -342,6 +344,88 @@ class OnlineTests(CheckCase):
         self.assertEqual(len(process.queries), 1)
 
 
+class CwdProcess(FakeProcess):
+    """A ``FakeProcess`` that also remembers where each query ran: ``gh`` names a bare ``#N`` after that checkout."""
+
+    def __init__(self, responses: dict[tuple[str, ...], CommandResult]) -> None:
+        super().__init__(responses)
+        self.cwds: list[Path | None] = []
+
+    def query(self, argv: Sequence[str], *, timeout: float = 60.0, cwd: Path | None = None) -> CommandResult:
+        self.cwds.append(cwd)
+        return super().query(argv, timeout=timeout, cwd=cwd)
+
+
+class TicketRepositoryTests(CheckCase):
+    OPEN = CommandResult(0, '{"state": "OPEN"}', "")
+
+    def asked(self) -> CwdProcess:
+        return CwdProcess({("gh", "issue", "view", "5", "--json", "state"): self.OPEN})
+
+    def test_a_module_rule_ticket_is_asked_in_the_tool_repository(self) -> None:
+        self.module("m", UNTRACKED.format(ticket="#5"))
+        process = self.asked()
+        self.assertEqual(self.check(online=True, process=process).problems, ())
+        self.assertEqual(process.cwds, [self.repo])
+
+    def test_a_profile_rule_ticket_is_asked_in_the_profile_checkout(self) -> None:
+        self.profile_rules(UNTRACKED.format(ticket="#5"))
+        process = self.asked()
+        self.check(online=True, process=process)
+        self.assertEqual(process.cwds, [self.profile.root])
+
+    def test_a_machine_overlay_rule_ticket_is_asked_in_the_profile_checkout(self) -> None:
+        write(self.profile.root / "machines" / "box" / "coverage.toml", UNTRACKED.format(ticket="#5"))
+        process = self.asked()
+        self.check(online=True, process=process)
+        self.assertEqual(process.cwds, [self.profile.root])
+
+    def test_a_profile_module_rule_ticket_is_asked_in_the_profile_checkout(self) -> None:
+        write(
+            self.profile.modules_dir / "mine" / "module.toml",
+            'description = "mine"\n[source]\nkind = "builtin"\n' + UNTRACKED.format(ticket="#5"),
+        )
+        process = self.asked()
+        self.check(online=True, process=process)
+        self.assertEqual(process.cwds, [self.profile.root])
+
+    def test_the_same_number_from_two_repositories_is_asked_of_each(self) -> None:
+        self.module("m", UNTRACKED.format(ticket="#5"))
+        self.profile_rules(UNTRACKED.format(ticket="#5"))
+        process = self.asked()
+        self.check(online=True, process=process)
+        self.assertCountEqual(process.cwds, [self.repo, self.profile.root])
+
+    def test_a_closed_ticket_of_the_tool_repository_names_where_it_was_asked(self) -> None:
+        self.module("m", UNTRACKED.format(ticket="#5"))
+        process = CwdProcess(
+            {("gh", "issue", "view", "5", "--json", "state"): CommandResult(0, '{"state": "CLOSED"}', "")}
+        )
+        (problem,) = self.problems(online=True, process=process)
+        self.assertIn("#5", problem)
+        self.assertIn("closed", problem)
+        self.assertIn("module m", problem)
+
+
+class BrokenManifestTests(CheckCase):
+    def test_every_broken_manifest_is_reported_and_the_good_modules_rules_are_still_checked(self) -> None:
+        self.module("good", '[[coverage]]\nmatch = ["~/x"]\nclass = "tracked"\n')  # a pattern that never matches
+        write(self.repo / "modules" / "bad-toml" / "module.toml", "this is = = not toml\n")
+        write(self.repo / "modules" / "bad-rule" / "module.toml", 'description = "x"\n[source]\nkind = "bogus"\n')
+        write(self.profile.modules_dir / "bad-mine" / "module.toml", 'description = "x"\n[source]\nkind = "bogus"\n')
+        problems = self.problems()
+        for name in ("bad-toml", "bad-rule", "bad-mine"):
+            self.assertEqual(sum(name in problem for problem in problems), 1, (name, problems))
+        self.assertTrue(any("module good" in problem and "~/x" in problem for problem in problems), problems)
+
+    def test_a_broken_profile_toml_does_not_hide_the_module_rules(self) -> None:
+        self.module("good", '[[coverage]]\nmatch = ["~/x"]\nclass = "tracked"\n')
+        write(self.profile.root / "profile.toml", "not = = toml\n")
+        problems = self.problems()
+        self.assertTrue(any("profile.toml" in problem for problem in problems), problems)
+        self.assertTrue(any("module good" in problem and "~/x" in problem for problem in problems), problems)
+
+
 class CommandTests(CheckCase):
     def run_command(self, **overrides: object) -> tuple[int, str]:
         values: dict[str, object] = {
@@ -361,6 +445,12 @@ class CommandTests(CheckCase):
         code, out = self.run_command()
         self.assertEqual(code, ExitCode.OK)
         self.assertIn("no problems", out)
+
+    def test_class_and_propose_are_refused_with_check_profile(self) -> None:
+        with self.assertRaisesRegex(ConfigError, "--class needs a scan"):
+            self.run_command(coverage_class="untracked")
+        with self.assertRaisesRegex(ConfigError, "--propose needs a scan"):
+            self.run_command(propose=True)
 
     def test_invalid_exits_2_and_lists_every_problem(self) -> None:
         self.profile_rules('[[coverage]]\nmatch = ["~/x"]\nclass = "untracked"\nreason = "r"\n')

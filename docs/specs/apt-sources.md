@@ -174,9 +174,11 @@ GPG key (never a vendor key), a fake `curl` / `apt-get` on `PATH` and the real `
 
 ## Coverage
 
-`modules/apt-sources/module.toml` claims `etc:/etc/apt/keyrings/*` as `tracked`. The managed source names come from the
-profile, so the profile declares `etc:/etc/apt/sources.list.d/<name>.sources` for each of its sources in its own
-`coverage.toml`; a hand-written source nobody declared stays an `untracked` finding, which is the point.
+`modules/apt-sources/module.toml` claims `etc:/etc/apt/keyrings/*` as `tracked`, and (`[[coverage_claim]]`, spec
+*Coverage*, *Module claims*) the files its current options make it write: `etc:/etc/apt/sources.list.d/<name>.sources`
+for every source that is not disabled and `etc:/etc/apt/preferences.d/<name>` for every one that has a `pin`. The profile
+lists none of them; switching a source off (or the module) drops its claim, so a file left behind is an `untracked`
+finding again, and a hand-written source nobody declared stays one, which is the point.
 
 ## Real-root verification
 
