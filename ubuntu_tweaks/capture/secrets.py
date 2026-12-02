@@ -133,6 +133,7 @@ def _replacement(kind: str, match: re.Match[str]) -> str:
 
 
 _MAX_PEM_LINES = 200  # a 4096-bit RSA key is about 55 lines; a BEGIN that never ends must not hide a whole run
+_CUT_KINDS = ("pem-block", *_MASKED_KINDS)  # what ``SecretMasker.safe_cut`` keeps whole
 
 
 class SecretMasker:
@@ -162,6 +163,26 @@ class SecretMasker:
                 continue
             text = _PATTERN_BY_KIND[kind].sub(lambda match, kind=kind: _replacement(kind, match), text)
         return text
+
+    def safe_cut(self, text: str, limit: int) -> int:
+        """A position ``<= limit`` at which ``text`` can be split without cutting in two a secret it already holds:
+        ``limit``, or the start of the secret that covers it. A secret that covers more than the first half of
+        ``limit`` is cut anyway (each part is then still a long run that ``line`` masks), so a line that is one endless
+        run still makes progress."""
+        cut = limit
+        spans = [
+            (found.start(), found.end())
+            for kind in _CUT_KINDS
+            for found in _PATTERN_BY_KIND[kind].finditer(text)
+            if _is_secret_match(kind, found.group())
+        ]
+        moved = True
+        while moved:
+            moved = False
+            for start, end in spans:
+                if start < cut < end:
+                    cut, moved = start, True
+        return cut if cut * 2 >= limit else limit
 
 
 def mask_secrets(text: str) -> str:

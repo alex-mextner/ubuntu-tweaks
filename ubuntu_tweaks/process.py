@@ -36,13 +36,19 @@ from __future__ import annotations
 import atexit
 import codecs
 import contextlib
+import fcntl
 import os
+import pty
+import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import termios
 import threading
 import time
+import tty
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -369,6 +375,142 @@ def run_streamed(
             else:
                 pipe.close()
     return returncode
+
+
+def _take_terminal() -> None:
+    """In the child, after ``setsid``: the pty on stdin becomes its controlling terminal (so ``/dev/tty`` opens and a
+    Ctrl-C typed on it signals the child's foreground group)."""
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
+def _copy_window_size(pty_fd: int, *terminals: int | None) -> None:
+    """Give the pty the size of the first of ``terminals`` that is a terminal (a TUI child lays itself out by it)."""
+    for terminal in terminals:
+        if terminal is not None and os.isatty(terminal):
+            with contextlib.suppress(OSError):
+                fcntl.ioctl(pty_fd, termios.TIOCSWINSZ, fcntl.ioctl(terminal, termios.TIOCGWINSZ, b"\0" * 8))
+            return
+
+
+@contextlib.contextmanager
+def _raw_keyboard(fd: int | None) -> Iterator[bool]:
+    """Put the terminal ``fd`` into raw input mode (every key, Ctrl-C included, reaches the pty of the child, whose
+    line discipline echoes it and turns ^C into SIGINT for the child); output processing stays on, so what this
+    process prints meanwhile still ends its lines properly. Restored afterwards. Yields whether ``fd`` is a terminal."""
+    if fd is None or not os.isatty(fd):
+        yield False
+        return
+    saved = termios.tcgetattr(fd)
+    tty.setraw(fd, termios.TCSANOW)
+    raw = termios.tcgetattr(fd)
+    raw[1] |= termios.OPOST
+    termios.tcsetattr(fd, termios.TCSANOW, raw)
+    try:
+        yield True
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
+def _relay(keyboard: int, master: int) -> bool:
+    """Copy what is waiting on ``keyboard`` to the pty ``master``; False once there is nothing more to copy (end of
+    input, or the keyboard or the pty is gone)."""
+    try:
+        typed = os.read(keyboard, _CHUNK)
+        if not typed:
+            return False
+        while typed:
+            typed = typed[os.write(master, typed) :]
+    except OSError:
+        return False
+    return True
+
+
+def _forward_until_exit(process: subprocess.Popen[bytes], keyboard: int | None, master: int) -> int:
+    """Wait for ``process`` to exit, copying what is typed on ``keyboard`` (when it is given) to the pty ``master``."""
+    pidfd = os.pidfd_open(process.pid)
+    watched = [pidfd] if keyboard is None else [pidfd, keyboard]
+    try:
+        while True:
+            ready, _, _ = select.select(watched, [], [])
+            if pidfd in ready:
+                break
+            if keyboard is not None and not _relay(keyboard, master):
+                watched.remove(keyboard)
+    finally:
+        os.close(pidfd)
+    return process.wait()
+
+
+def run_on_pty(
+    argv: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    last_line: list[str] | None = None,
+    keyboard: int | None = 0,
+) -> int:
+    """Run ``argv`` (never through a shell) on a pseudo-terminal of its own and return its exit status: the command
+    for the part of a step that needs you (a login, a TUI, a password prompt).
+
+    The child is the session leader of a fresh pty (``isatty`` is true on its stdin, stdout and stderr, ``/dev/tty``
+    opens, the window size is ours), and everything it prints, both streams merged in its own order, is copied as it
+    arrives to ``sys.stdout``, so the session log keeps it (``_pump``). What is typed on ``keyboard`` (a terminal's
+    file descriptor, default stdin; ``None`` or a non-terminal: nothing is forwarded) goes to the child through the
+    pty, with the terminal in raw mode meanwhile, so Ctrl-C reaches the child and nobody else. ``last_line`` (a list)
+    ends up holding the child's last non-blank line, masked as the log masks it (``run_streamed``). ``OSError`` when
+    the program cannot start. No watchdog: a step that waits for a person is quiet by nature.
+    """
+    master, slave = pty.openpty()
+    try:
+        _copy_window_size(slave, keyboard, 1)
+        process = subprocess.Popen(
+            list(argv),
+            cwd=cwd,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=dict(os.environ if env is None else env),
+            start_new_session=True,
+            preexec_fn=_take_terminal,  # noqa: PLW1509 - the one way to make the pty the child's controlling terminal
+        )
+    except BaseException:
+        os.close(master)
+        raise
+    finally:
+        os.close(slave)  # the child's copy keeps the pty alive; ours would keep the reader from ever seeing its end
+    pipe = os.fdopen(master, "rb", buffering=0)
+    abandoned = threading.Event()
+    lines = _LastLine(last_line) if last_line is not None else None
+    reader = threading.Thread(target=_pump, args=(pipe, "stdout", abandoned, None, None, lines), daemon=True)
+    reader.start()
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    previous_winch = (
+        signal.signal(signal.SIGWINCH, lambda _signum, _frame: _copy_window_size(master, keyboard, 1))
+        if on_main_thread
+        else None
+    )
+    try:
+        with _raw_keyboard(keyboard) as forward:
+            return _forward_until_exit(process, keyboard if forward else None, master)
+    except BaseException as error:
+        if isinstance(error, KeyboardInterrupt):  # the child may have got the same Ctrl-C: let it wind down first
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(_INTERRUPT_GRACE)
+        if process.poll() is None:
+            with contextlib.suppress(PermissionError):
+                process.kill()
+        raise
+    finally:
+        if previous_winch is not None:
+            signal.signal(signal.SIGWINCH, previous_winch)
+        reader.join(_DRAIN_GRACE)
+        if reader.is_alive():  # a grandchild still holds the terminal open
+            abandoned.set()
+            if lines is not None:
+                lines.flush()
+            _abandoned.append(pipe)
+        else:
+            pipe.close()
 
 
 def run(argv: Sequence[str], *, cwd: Path | None = None, capture: bool = False, timeout: float | None = None) -> str:

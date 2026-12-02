@@ -112,6 +112,9 @@ def masked_argv(argv: Iterable[str]) -> list[str]:
 
 
 _MAX_PENDING = 262144  # characters of one unfinished line held back before it is logged as a line of its own
+_KEPT_TAIL = (
+    4096  # ... of which the last ones stay unlogged across the cut: a credential that begins there is not yet whole
+)
 
 
 def _timestamp(moment: datetime) -> str:
@@ -147,13 +150,13 @@ class LineMasker:
             self._held += len(text)
             if self._held <= _MAX_PENDING:
                 return []
-            # One endless line (a minified file): log it in pieces, cut after a space so no token is split.
+            # One endless line (a minified file): log it in pieces. Hold back its last characters (a credential that
+            # begins there may be completed by the next write) and never cut inside a secret already complete.
             whole = self.take()
-            cut = whole.rfind(" ") + 1 or len(whole)
+            cut = self._masker.safe_cut(whole, len(whole) - _KEPT_TAIL)
             complete = [whole[:cut]]
-            if cut < len(whole):
-                self._pending.append(whole[cut:])
-                self._held = len(whole) - cut
+            self._pending.append(whole[cut:])
+            self._held = len(whole) - cut
         return self._shown(complete)
 
     def rest(self) -> list[tuple[str, str]]:

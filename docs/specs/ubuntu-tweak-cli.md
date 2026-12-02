@@ -2355,8 +2355,12 @@ place a dry run may write.
   `secret` (`--token X` and `--token=X`; the value may start with `-`) is `***` too, and so is what is typed at a
   prompt that, or the line before it, or an unfinished stderr line (where `getpass` writes), contains one of those
   words (a secret need not look like one). A line is held back until its newline arrives; one of more than 256 KiB
-  is logged in pieces, cut after a space where there is one so a token is not split. A PEM block whose `END` never comes is masked
-  for at most 200 lines.
+  is logged in pieces. The cut never falls inside a credential the text already holds whole (it moves back to where
+  the credential begins, unless that is in the first half of the piece), and the last 4 KiB of the pending text stay
+  unlogged across the cut, so a credential that begins there and is finished by the next write is masked as a whole;
+  the failure reason of a step shows the same masked text (`sessionlog.LineMasker`). A credential longer than
+  4 KiB that straddles the cut and is only completed after it is not covered. A PEM block whose `END` never comes is
+  masked for at most 200 lines.
 - **Never breaks the command.** When the log cannot be created (no writable state directory, no `$HOME`) or a
   write fails (disk full, permissions), logging is switched off for the rest of the run and one warning line goes
   to stderr once; the command carries on and keeps its exit code.

@@ -1,15 +1,19 @@
 """The real ``Process`` with harmless commands (no root, no machine state), and ``elevate`` with patched lookups."""
 
 import contextlib
+import fcntl
 import gc
 import io
 import json
 import os
+import pty
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import textwrap
 import threading
 import time
@@ -148,6 +152,16 @@ class StreamedOutputTests(unittest.TestCase):
         last: list[str] = []
         self.shown(lambda: process_module.run_streamed([sys.executable, "-c", script], last_line=last))
         self.assertEqual(last, ["https://***@example.org/"])
+
+    def test_last_line_masks_a_credential_where_a_line_without_spaces_is_cut(self) -> None:
+        script = (
+            "import sys, time; sys.stdout.write('x' * 262144 + 'https://alice:'); sys.stdout.flush(); time.sleep(0.3); "
+            "sys.stdout.write('SYNTHETIC-PASSWORD-123@example.org/\\n')"
+        )
+        last: list[str] = []
+        self.shown(lambda: process_module.run_streamed([sys.executable, "-c", script], last_line=last))
+        self.assertNotIn("SYNTHETIC-PASSWORD-123", last[0])
+        self.assertTrue(last[0].endswith("https://***@example.org/"), last[0][-60:])
 
     def test_last_line_is_what_the_session_log_shows_even_after_many_erased_lines(self) -> None:
         script = "import sys; sys.stdout.write('-----BEGIN ' + 'PRIVATE KEY-----\\n' + '\\x1b[2K\\n' * 201 + 'SYNTHETIC-KEY-FRAGMENT\\n')"
@@ -539,6 +553,118 @@ class HeartbeatWhileStreaming(unittest.TestCase):
             process_module.run_streamed([sys.executable, "-c", "import time; time.sleep(0.6); print('end')"])
 
         self.assertEqual(out.getvalue(), "end\n")
+
+
+class PtyChildTests(unittest.TestCase):
+    """``run_on_pty``: a child that owns a terminal of its own (ticket #150) while its output still passes through
+    ``sys.stdout``, so the session log keeps it."""
+
+    def shown(self, script: str, **kwargs: object) -> tuple[int, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = process_module.run_on_pty([sys.executable, "-c", script], keyboard=None, **kwargs)  # type: ignore[arg-type]
+        return code, out.getvalue()
+
+    def test_the_child_has_a_terminal_on_stdin_stdout_and_stderr_and_its_output_is_shown(self) -> None:
+        script = "import sys; print(sys.stdin.isatty(), sys.stdout.isatty(), sys.stderr.isatty()); print('to-err', file=sys.stderr)"
+
+        code, out = self.shown(script)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines(), ["True True True", "to-err"])
+
+    def test_a_failing_child_returns_its_status_and_its_last_line_comes_back_masked(self) -> None:
+        token = "ghp_" + "A1b2" * 9
+        script = f"import sys; print('working'); print('login failed {token}', file=sys.stderr); sys.exit(2)"
+        last: list[str] = []
+
+        code, out = self.shown(script, last_line=last)
+
+        self.assertEqual((code, last), (2, ["login failed ***"]))
+        self.assertIn(token, out)  # the screen shows what the child printed; only the log and the reason mask it
+
+    def test_the_child_owns_a_controlling_terminal(self) -> None:
+        code, out = self.shown("open('/dev/tty', 'rb').close(); print('has-tty')")
+
+        self.assertEqual((code, out.strip()), (0, "has-tty"))
+
+    def test_the_window_size_of_our_terminal_is_given_to_the_child(self) -> None:
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 101, 0, 0))
+        out = io.StringIO()
+
+        with contextlib.redirect_stdout(out):
+            code = process_module.run_on_pty(
+                [sys.executable, "-c", "import os; print(tuple(os.get_terminal_size()))"], keyboard=slave
+            )
+
+        self.assertEqual((code, out.getvalue().strip()), (0, "(101, 33)"))
+
+    def test_a_command_that_cannot_start_raises_like_run_streamed(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            process_module.run_on_pty(["/nonexistent/ubuntu-tweak-test"], keyboard=None)
+
+    def test_ctrl_c_typed_on_our_terminal_reaches_the_child_and_the_terminal_is_restored(self) -> None:
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        before = termios.tcgetattr(slave)
+        script = (
+            "import signal, sys, time\n"
+            "def stop(*_): print('got-sigint', flush=True); sys.exit(7)\n"
+            "signal.signal(signal.SIGINT, stop)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        out = io.StringIO()
+
+        def press_when_ready() -> None:
+            deadline = time.monotonic() + 20
+            while "ready" not in out.getvalue() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            os.write(master, b"\x03")
+
+        presser = threading.Thread(target=press_when_ready, daemon=True)
+        presser.start()
+        with contextlib.redirect_stdout(out):
+            code = process_module.run_on_pty([sys.executable, "-c", script], keyboard=slave)
+        presser.join()
+
+        self.assertEqual(code, 7)
+        self.assertIn("got-sigint", out.getvalue())
+        self.assertEqual(termios.tcgetattr(slave), before)
+
+    def test_what_is_typed_on_our_terminal_reaches_the_child(self) -> None:
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        script = "answer = input('name? '); print('hello ' + answer)"
+        out = io.StringIO()
+
+        def type_when_asked() -> None:
+            deadline = time.monotonic() + 20
+            while "name?" not in out.getvalue() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            os.write(master, b"world\r")
+
+        typist = threading.Thread(target=type_when_asked, daemon=True)
+        typist.start()
+        with contextlib.redirect_stdout(out):
+            code = process_module.run_on_pty([sys.executable, "-c", script], keyboard=slave)
+        typist.join()
+
+        self.assertEqual(code, 0)
+        self.assertIn("hello world", out.getvalue())
+
+    def test_a_grandchild_that_keeps_the_terminal_open_does_not_hang_the_step(self) -> None:
+        started = time.monotonic()
+        with mock.patch.object(process_module, "_DRAIN_GRACE", 0.3):
+            code, out = self.shown("import subprocess; subprocess.Popen(['sleep', '3']); print('parent-done')")
+
+        self.assertEqual((code, out.strip()), (0, "parent-done"))
+        self.assertLess(time.monotonic() - started, 2.5)
 
 
 class SudoRsBackgroundPtyModel(unittest.TestCase):
