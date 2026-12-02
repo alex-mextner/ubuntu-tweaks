@@ -204,6 +204,38 @@ class RigInstall(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.dir, "NEWS")))
 
     # -- needs manual (exit 10) and failures -----------------------------------------------------
+    def test_a_checkout_of_another_origin_is_never_fetched_and_plan_agrees(self):
+        self.assertEqual(self.run_install().returncode, 0)
+        other = os.path.join(self.tmp, "elsewhere", "rig-cli.git")
+        git("-C", self.dir, "remote", "set-url", "origin", other)
+        plan = self.run_install("--plan")
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertIn("needs manual", plan.stdout)
+        self.assertIn("remote set-url origin", plan.stdout)
+        self.assertNotIn("fast-forward", plan.stdout)
+        check = self.run_install("--check")
+        self.assertEqual(check.returncode, 3)
+        self.assertIn("origin", check.stdout)
+        res = self.run_install()
+        self.assertEqual(res.returncode, 10, res.stdout)
+        self.assertIn("remote set-url origin", res.stderr)
+        self.assertEqual(git("-C", self.dir, "config", "--get", "remote.origin.url").strip(), other)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, ".git", "FETCH_HEAD")))
+
+    def test_another_spelling_of_the_same_origin_is_not_a_mismatch(self):
+        self.assertEqual(self.run_install().returncode, 0)
+        git("-C", self.dir, "remote", "set-url", "origin", "git@forge.example.org:me/rig-cli.git")
+        spelled = {"repo": "https://forge.example.org/me/rig-cli"}
+        res = self.run_install(options=spelled)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("needs manual", self.run_install("--plan", options=spelled).stdout)
+
+    def test_without_a_repo_option_an_existing_checkout_keeps_its_origin_unchecked(self):
+        self.assertEqual(self.run_install().returncode, 0)
+        git("-C", self.dir, "remote", "set-url", "origin", os.path.join(self.tmp, "any.git"))
+        res = self.run_install(options={"repo": ""})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
     def test_an_unreachable_repo_is_a_manual_step(self):
         res = self.run_install(options={"repo": os.path.join(self.tmp, "nope.git")})
         self.assertEqual(res.returncode, 10, res.stdout)

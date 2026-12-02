@@ -562,8 +562,9 @@ manual = "how the user completes the step a `system` installer reports as manual
   whose placeholder expands to nothing is not planned. `check` exits 0 = satisfied (a failing or missing
   check means "not satisfied"). An absolute `argv[0]` that does not exist yet (brew before its install ran,
   e.g. under `--no-sudo`) makes the post a manual step instead of a crash. `after` defaults to `"install"`
-  (the module's install actions: its apt batch, its steps, its system installer); a post never runs while
-  what it waits for is unsatisfied. `unless_linked = [".bashrc", ...]` (`$HOME`-relative) drops the post
+  (also when `after` is left out; the module's install actions: its apt batch, its steps, its system installer,
+  whose own `check` the post probes with the module's `UBUNTU_TWEAK_MODULE_CONFIG` options, as the real action does);
+  a post never runs while what it waits for is unsatisfied. `unless_linked = [".bashrc", ...]` (`$HOME`-relative) drops the post
   from the plan when the profile's `files/` links one of those paths: the profile's own file is then the
   one that does the job (see *rc files* below).
 - **Manual steps.** An action whose `run()` raises `ManualStepRequired` is reported as
@@ -1457,7 +1458,7 @@ when python3 is missing) and exit 10 for a needed manual step; options arrive as
 
 | Module (order) | `install.sh` does | `--check` is satisfied when |
 |---|---|---|
-| `rig` (100) | clones the repository of the option `repo` to `~/dev/rig-cli` (`dir`), fast-forwards a tree without local changes, symlinks `~/.local/bin/rig`, runs `rig profile sync` (or `rig profile init <profile_url>` when none is set up; `profile_sync = false` skips), then `rig activate commit` (`activate = false` skips) | checkout and link are right, the rig profile is in sync (when one exists), `rig activate --json` has no config switch left to write and `rig status` reports no drift |
+| `rig` (100) | clones the repository of the option `repo` to `~/dev/rig-cli` (`dir`), fast-forwards a tree without local changes **whose `origin` is that repository** (`same_repo`, any URL spelling; another origin is exit 10 with the `git remote set-url origin` command before anything is fetched, shown by `--plan` as `needs manual` and by `--check` as drift; without a `repo` option the origin is not compared), symlinks `~/.local/bin/rig`, runs `rig profile sync` (or `rig profile init <profile_url>` when none is set up; `profile_sync = false` skips), then `rig activate commit` (`activate = false` skips) | checkout and link are right, the rig profile is in sync (when one exists), `rig activate --json` has no config switch left to write and `rig status` reports no drift |
 
 - **rig does the activating.** `rig activate commit` (rig-cli ticket 745, "rig profile carries tmux and omp
   config; rig activate bootstraps a machine") syncs the profile (config, `~/.tmux.conf` user region, omp
@@ -1523,7 +1524,7 @@ this machine (a mac `gpg.program`); only the git identity is read from `.gitconf
 | a checkout exists | fetches and fast-forwards it only when it has no local changes | exit 0 when it is a git checkout rooted there, its `origin` is the repository asked for (`same_repo`: URL spellings and case are ignored, two named hosts must agree; skipped when none is known), and it is not behind and not diverged (from the last-fetched state; local changes alone are not drift) |
 | gh finds no repository of that name | prints `no dotfiles repository found for <login> (looked for .files, dotfiles, .dotfiles, dot-files): nothing to install; ...`, exit 0 | exit 0 |
 | gh is missing, logged out or unreachable and no checkout is on disk | exit 10: `needs manual: not logged in to GitHub: run `gh auth login``; never a prompt | drift (exit 3) with the same text |
-| the checkout is another repository (`origin`), a regular file, a directory that is not a checkout, behind with local changes, diverged | exit 10, nothing is changed | drift |
+| the checkout is another repository (`origin`), a regular file, a directory that is not a checkout, behind with local changes, diverged | exit 10, nothing is changed; `--plan` prints the same `needs manual:` line for another `origin` (with the `git remote set-url origin` command) instead of promising a fast-forward | drift |
 
 - **It never touches non-profile files itself.** The installer writes nothing in `$HOME` but the checkout and the
   one state file `~/.local/state/ubuntu-tweaks/dotfiles.json` (*Profile discovery*), links nothing, and
@@ -1909,6 +1910,9 @@ conflicts` uuid `disable` drops it from `enabled-extensions` and adds it to
 `disabled-extensions` (the Shell lets `disabled-extensions` win over a system default);
 `retire` only drops the uuid from `enabled-extensions`. A user value that is unset counts
 as an empty list, so the first single-item write creates it.
+A `conflicts` uuid is only disabled when the enabling module's own extension sources resolve: when they are missing
+(an archive install without the submodule) the plan has no `disable` for it, the stock extension (the Ubuntu dock)
+stays enabled, and the module's `enable` step is the single manual step, so the machine never ends without a dock.
 
 Planner discovery: every `ubuntu_tweaks/planners/<name>.py` exposes `build(ctx, backend)`,
 returning all candidate actions (satisfied or not; `Plan.build` filters), and optionally

@@ -300,6 +300,39 @@ class ToggleTests(Scenario):
         with self.assertRaisesRegex(ManualStepRequired, "its sources are missing"):
             action.run()
 
+    def test_the_stock_dock_is_not_disabled_when_the_enabling_modules_source_is_missing(self) -> None:
+        # Archive install: the hyperdock submodule is an empty directory, so its uuid cannot resolve. Disabling the
+        # conflict anyway would leave the machine with no dock at all.
+        (self.repo / "gnome-extensions/later").mkdir()
+        self.add_module(
+            "later",
+            kind="submodule",
+            path="gnome-extensions/later",
+            extension='[extension]\nconflicts = ["ubuntu-dock@ubuntu.com"]\n',
+        )
+        backend = self.backend()
+        backend.set_user("org.gnome.shell", None, "enabled-extensions", "['ubuntu-dock@ubuntu.com']")
+        plan = Plan.build(toggle.build(self.context(), backend), only={"later"})
+        self.assertEqual([a.kind for a in plan.actions], ["enable"])
+        result = plan.execute()
+        self.assertEqual([action.scope for action, _ in result.manual], ["later"])
+        self.assertEqual(self.user(backend, "enabled-extensions"), ["ubuntu-dock@ubuntu.com"])
+        self.assertEqual(self.user(backend, "disabled-extensions"), [])
+
+    def test_the_stock_dock_is_disabled_and_the_module_enabled_when_its_source_is_present(self) -> None:
+        self.add_extension("gnome-extensions/hyperdock", "hyperdock@x")
+        self.add_module(
+            "hyperdock",
+            path="gnome-extensions/hyperdock",
+            extension='[extension]\nconflicts = ["ubuntu-dock@ubuntu.com"]\n',
+        )
+        backend = self.backend()
+        backend.set_user("org.gnome.shell", None, "enabled-extensions", "['ubuntu-dock@ubuntu.com']")
+        result = Plan.build(toggle.build(self.context(), backend), only={"hyperdock"}).execute()
+        self.assertEqual(result.manual, ())
+        self.assertEqual(self.user(backend, "enabled-extensions"), ["hyperdock@x"])
+        self.assertEqual(self.user(backend, "disabled-extensions"), ["ubuntu-dock@ubuntu.com"])
+
     def test_extras_list_enabled_extensions_no_module_declares(self) -> None:
         backend = self.backend()
         backend.set_user("org.gnome.shell", None, "enabled-extensions", "['hyper@x', 'gsconnect@x', 'lamp@x']")

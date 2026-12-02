@@ -109,9 +109,14 @@ class DisableConflict(_ExtensionListAction):
         uuid: Callable[[], str | None],
         subject: str,
         replacement_loaded: Callable[[], bool] = lambda: True,
+        replacement_uuid: Callable[[], str | None] = lambda: "",
     ) -> None:
         super().__init__(backend, module, uuid, subject)
         self._replacement_loaded = replacement_loaded
+        self._replacement_uuid = replacement_uuid
+
+    def _replacement_resolves(self) -> bool:
+        return self._replacement_uuid() is not None
 
     def describe(self) -> str:
         waiting = (
@@ -120,6 +125,10 @@ class DisableConflict(_ExtensionListAction):
         return f"disable {self._label()} (conflicts with module {self.scope}{waiting})"
 
     def check(self) -> bool:
+        # Without the module's sources (archive install without the submodule) nothing is planned here: the module's
+        # own enable step is the one manual step, and the stock extension keeps running.
+        if not self._replacement_resolves():
+            return True
         uuid = self._uuid()
         if uuid is None:
             return False
@@ -127,6 +136,8 @@ class DisableConflict(_ExtensionListAction):
 
     def run(self) -> None:
         uuid = self.resolved()
+        if not self._replacement_resolves():
+            raise ManualStepRequired(f"{uuid} stays enabled: module {self.scope} has no extension sources to replace it")
         if not self._replacement_loaded():
             raise ManualStepRequired(
                 f"{uuid} stays enabled until the shell has loaded {self.scope}: log out and back in, then run "
@@ -163,10 +174,10 @@ def _loaded_check(process: Process, replacement: Callable[[], str | None]) -> Ca
     def loaded() -> bool:
         if not cache:
             uuid = replacement()
-            if os.environ.get(ASSUME_LOADED_ENV) == "1":
-                cache.append(True)
-            elif uuid is None:
+            if uuid is None:
                 cache.append(False)
+            elif os.environ.get(ASSUME_LOADED_ENV) == "1":
+                cache.append(True)
             else:
                 result = process.query(["gnome-extensions", "list"], timeout=LIST_TIMEOUT_SECONDS)
                 cache.append(uuid in result.stdout.split() if result.ok else True)
@@ -197,7 +208,7 @@ def build(ctx: Context, backend: SettingsBackend, *, process: Process | None = N
         if spec is None:
             continue
         loaded = _loaded_check(runner, replacement)
-        actions += [DisableConflict(backend, module.name, _fixed(uuid), uuid, loaded) for uuid in spec.conflicts]
+        actions += [DisableConflict(backend, module.name, _fixed(uuid), uuid, loaded, replacement) for uuid in spec.conflicts]
         actions += [RetireExtension(backend, module.name, _fixed(uuid), uuid) for uuid in spec.retire]
     actions += _system_extension_actions(ctx, backend)
     return actions

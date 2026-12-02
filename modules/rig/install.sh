@@ -63,6 +63,15 @@ uv_tool="$HOME/.local/share/uv/tools/hyper-rig"
 profile_checkout="${XDG_CONFIG_HOME:-$HOME/.config}/rig/profile/repo"
 
 has_checkout() { [ -f "$dir/riglib/cli.py" ] && [ -x "$checkout_rig" ]; }
+# An existing checkout is only fetched and fast-forwarded when its origin is the repository asked for (any spelling
+# of it: https, ssh, a .git suffix); another origin would pull foreign code into the tool that activates the machine.
+# Without a repo option there is nothing to compare with.
+engine=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+origin_url() { git -C "$dir" config --get remote.origin.url 2>/dev/null || echo none; }
+origin_ok() {
+  [ -z "$repo_url" ] || PYTHONPATH="$engine" python3 -B -m ubuntu_tweaks.identity same-repo "$(origin_url)" "$repo_url"
+}
+origin_mismatch() { echo "$dir has origin $(origin_url), not $repo_url; run git -C $dir remote set-url origin $repo_url, or fix the repo option"; }
 link_ok() { [ -L "$link" ] && [ "$(readlink -f "$link")" = "$(readlink -f "$checkout_rig")" ]; }
 # The uv-managed launcher (`uv tool install hyper-rig`): a symlink that resolves to the tool's own bin/rig,
 # and that tool dir has uv's receipt. Only then is the install complete without a checkout.
@@ -89,6 +98,7 @@ if [ "$mode" = check ]; then
   problems=()
   if [ "$uv" = false ]; then
     has_checkout || problems+=("rig checkout missing at $dir")
+    if has_checkout && ! origin_ok; then problems+=("$(origin_mismatch)"); fi
     link_ok || problems+=("$link is missing or points elsewhere")
   fi
   if [ ${#problems[@]} -eq 0 ]; then
@@ -119,7 +129,8 @@ if [ "$mode" = plan ]; then
   if [ "$uv" = true ]; then
     echo "link: $link is the uv-managed hyper-rig launcher ($uv_tool): kept, rig-cli checkout not needed"
   else
-    if has_checkout; then echo "rig-cli: $dir present (fast-forward when clean)"
+    if has_checkout && ! origin_ok; then echo "needs manual: $(origin_mismatch)"
+    elif has_checkout; then echo "rig-cli: $dir present (fast-forward when clean)"
     elif [ -e "$dir" ]; then echo "$dir exists and is not a rig-cli checkout: needs manual"
     else echo "git clone $repo_url $dir"; fi
     if link_ok; then echo "link: $link already points at $rig"
@@ -158,6 +169,7 @@ else
     echo "cloning $repo_url -> $dir"
     git clone -- "$repo_url" "$dir" || manual "cannot clone $repo_url (git credentials for that forge, e.g. fj auth login, or the network); then re-run"
   elif has_checkout; then
+    origin_ok || manual "$(origin_mismatch)"
     if git -C "$dir" fetch --quiet origin 2>/dev/null; then
       if [ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ]; then
         git -C "$dir" merge --ff-only --quiet '@{u}' 2>/dev/null || echo "rig-cli: not fast-forwarded (diverged, no upstream or a local file in the way), left as it is"
