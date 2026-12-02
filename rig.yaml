@@ -8,6 +8,16 @@
 
 version: 1
 
+# CI gates of #18, written into .github/workflows by `rig apply commit --only ci`: gitleaks (secret-scan), semgrep
+# (sast), dependency-review, and the PR title lint (conventional commits). The unit tests and ruff run in ci.yml.
+ci:
+  enabled: true
+  items:
+    secret-scan: {enabled: true}
+    sast: {enabled: true}
+    dependency-review: {enabled: true}
+    pr-title-lint: {enabled: true}
+
 lint_checks:
   complexity:
     max_cognitive: 60 # ratchet down, see rig-cli#798 (worst touched today: planners/base.py build 53)
