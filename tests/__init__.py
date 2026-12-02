@@ -11,6 +11,9 @@ removes it where resolution is the subject). A test that wants a terminal passes
 Also points the session log of ``cli.main`` at a temporary directory (``UBUNTU_TWEAK_LOG_DIR``): every ``main`` call
 writes a log, and none may land in the developer's real ``~/.local/state``.
 
+``cli.main`` puts the user's tool directories on ``PATH`` (``tool_path``); the package does it once up front, so no test
+sees a ``PATH`` that depends on which ``main`` ran before it.
+
 Scratch directories stay outside the real HOME: the planners show a path under it as ``~/...``, so a test that
 compares the text of a path built in a temporary directory fails when ``TMPDIR`` is inside the home (a checkout
 under ``~/work`` on the offload server, a developer's ``~/tmp``). Such a ``TMPDIR`` is replaced by ``/tmp``;
@@ -25,6 +28,7 @@ from pathlib import Path
 from typing import TextIO
 
 from ubuntu_tweaks import ui
+from ubuntu_tweaks.tool_path import add_user_tool_dirs
 
 
 def _scratch_outside_home() -> None:
@@ -44,6 +48,7 @@ ui._is_tty = _only_fake_ttys
 for _name in ("CLICOLOR_FORCE", "NO_COLOR", "UBUNTU_TWEAK_LANG"):
     os.environ.pop(_name, None)
 os.environ["UBUNTU_TWEAKS_DIR"] = str(Path(__file__).resolve().parent.parent)
+add_user_tool_dirs(os.environ, Path.home())
 
 _LOG_DIR = tempfile.mkdtemp(prefix="ubuntu-tweak-test-logs-")
 os.environ["UBUNTU_TWEAK_LOG_DIR"] = _LOG_DIR
