@@ -56,6 +56,7 @@ and have the owner run the privileged part. A hand fix is not done until the eng
 **Reading settings:** agent shells resolve `gsettings` to Homebrew's build (keyfile backend, writes
 `~/.config/glib-2.0/settings/keyfile`, NOT the real dconf). For the user's real settings use `/usr/bin/gsettings` and
 `/usr/bin/dconf`, and change them only through ubuntu-tweak (profile bundle), never by hand.
+The CLI itself never trusts `PATH` for these: it runs `/usr/bin/gsettings` / `/usr/bin/dconf`, refuses a keyfile GSettings backend, and `status` / `apply --dry-run` warn while `~/.config/glib-2.0/settings/keyfile` exists (module `stray-gsettings-keyfile` retires it).
 
 ## Working here
 
