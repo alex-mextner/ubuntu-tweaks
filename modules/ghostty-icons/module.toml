@@ -1,0 +1,17 @@
+description = "Ghostty's icons in the icon theme GTK searches (~/.local/share/icons/hicolor) so the dock and the app grid show them, for a Ghostty unpacked under ~/.local/opt/ghostty"
+enabled = true
+order = 87   # after thumbnailers (86)
+
+# Installing Ghostty is not this module's job (the Ubuntu package, or the archive's debs extracted into ~/.local/opt/ghostty).
+# This one only makes an unpacked copy visible: with no such prefix there is nothing to do, because the package installs its icons into /usr/share/icons. Option `prefix` (default ~/.local/opt/ghostty) points elsewhere.
+# User level, no root: everything is under $HOME (spec: Ghostty icons).
+[source]
+kind = "system"
+root = false
+install = "ghostty-icons install"
+check = "ghostty-icons check"
+preview = "ghostty-icons plan"
+
+# gtk-update-icon-cache: the tool that writes icon-theme.cache (the package is a dependency of the GNOME desktop)
+[deps]
+apt = ["gtk-update-icon-cache"]

@@ -497,10 +497,12 @@ covers all of them; `tests/test_init_pipeline.py` fails when this table and a `m
 | `hyperdock` | 80 | submodule, link, toggle, settings (their own phases; the order is only the tie-break) | on |
 | `quicklook` | 85 | `packages` | on |
 | `thumbnailers` | 86 | `system` (user level, no root) | on |
+| `ghostty-icons` | 87 | `system` (user level, no root) | on |
 | `gsconnect` | 90 | `packages` | off |
 | `allowlockedremotedesktop` | 91 | local extension link, toggle | off |
 | `autoheal` | 95 | `base` (a user timer, never root; *Reconcile and failover*, *Self-heal*) | off |
 | `rig` | 100 | `system` | off |
+| `claude-code-settings` | 101 | `system` (user level, no root) | on |
 
 Steps 5-8 and 10 belong to their own modules; this section defines the mechanism they plug into.
 
@@ -650,6 +652,27 @@ files (TS, TSX, Vue, CSS, JSON, YAML, HTML, Dockerfile, notebooks, WOFF2): a use
 that writes a thumbnailer entry, MIME definitions and nothing outside `$HOME`. GNOME's bubblewrap sandbox shows a thumbnailer only `/usr`, so
 the renderers are one pure-Python package carried inside the entry's `Exec=` line. Full spec: [thumbnailers.md](thumbnailers.md).
 
+### Ghostty icons (`ghostty-icons`)
+
+A Ghostty unpacked into a private prefix (`~/.local/opt/ghostty`, option `prefix`: absolute or starting with `~/`) keeps its icons in `<prefix>/usr/share/icons/hicolor`, which GTK never searches,
+so the dock and the app grid draw a placeholder (ticket #160). A user-level `system` module (`root = false`, order 87) copies every
+`*/apps/com.mitchellh.ghostty.{png,svg}` into `$XDG_DATA_HOME/icons/hicolor` (default `~/.local/share/icons/hicolor`), keeping the size directory, and removes the copies of an
+earlier Ghostty that the prefix no longer has (a removed prefix, a size a release dropped): the user's data home is searched before `/usr/share/icons`, so they would shadow the package's art.
+It runs `gtk-update-icon-cache -f -t` only when the theme **already has** an `icon-theme.cache`; where there is none GTK scans the size directories and finds the icons, and a cache created
+here would hide icons other tools copy into those directories later (GTK trusts a cache while the theme root is not newer than it). Without a cache the module touches the theme directory so a running Shell rescans.
+`check` is satisfied when every icon is byte-identical, no stale copy is left and an existing cache is newer than the theme's directories (compared in whole seconds, as GTK does) and lists the icon; a second `apply`
+therefore reports nothing to do. With no prefix and no copy there is nothing to do. No restart of the Shell is needed. A real GTK 4 icon theme resolves the icon after the module ran (test `IconLookup`).
+
+### Claude Code settings (`claude-code-settings`)
+
+Claude Code deletes session transcripts older than `cleanupPeriodDays` (30 by default) on every start, which purged about 13k restored sessions within minutes
+(ticket #206). A user-level `system` module (`root = false`, order 101, after `rig`, which also writes `~/.claude`) keeps `cleanupPeriodDays = 3650` in
+`$CLAUDE_CONFIG_DIR/settings.json` (else `~/.claude/settings.json`). `install` rewrites that one key and keeps every other key; a missing file or directory is created; a second
+`apply` reports nothing to do. Never rewritten or created, with a manual finding (check exit 3) naming the problem: a file that is not a single JSON object, a link (or a config directory that is a link) whose target does not exist, and a
+`settings.json` that is a link into a git checkout (the profile's `files/.claude/settings.json`): that tracked file would be left dirty and stop the `dotfiles` module from fast-forwarding, so the key
+belongs in the profile and the step says to add it and commit. The system phase runs before the profile's `files/` links, so on a fresh machine the first `apply` may write a plain file that the files phase then replaces by the
+link; the next check reports the profile copy as the manual step instead of the setting silently staying unset.
+
 ### Base modules
 
 Steps 1-4. All are `kind = "builtin"`, `phase = "base"`, enabled by default.
@@ -770,6 +793,7 @@ After doing one, run `ubuntu-tweak apply --commit` again.
 | rig clone | `rig` (opt-in) | its repository has no default (private forge), then forge credentials, or a directory in the way | set `[modules.rig] repo` to the git URL of rig-cli; `gh auth login` / `fj auth login`; move the directory; `rig profile sync --take local\|remote` |
 | a source file the module will not settle | `apt-sources` | a hand-written file declares a declared repository together with other ones, or a file the module wrote belongs to a source dropped from the profile; the module never edits the first and never deletes the second on its own | remove the duplicate lines from the file the output names, or declare the dropped source again (`enabled = false` removes it), then run `apply` again |
 | docker, the nvidia toolkit or a valid daemon.json missing | `docker-daemon` | the module configures docker, it does not install it, and never overwrites a daemon.json that is not a JSON object | add `docker.io` (or docker-ce via the `apt-sources` docker repository) and, for `nvidia_runtime = true`, `nvidia-container-toolkit` to `packages.toml`; fix a broken `/etc/docker/daemon.json` by hand; then run `apply` again |
+| settings file that is not a JSON object, a repeated key, or a dangling link | `claude-code-settings` | the module never rewrites a file it cannot read and never creates the folders behind a broken link | fix or remove `~/.claude/settings.json` (the message names the line), or restore the link target, then run apply again |
 | missing `python3` | `rig`, `dotfiles` | their installers need it (it ships with Ubuntu) | `sudo apt-get install -y python3` |
 
 ### Finish (`finish`): the human-only steps in one command
