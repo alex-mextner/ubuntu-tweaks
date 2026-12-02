@@ -85,6 +85,7 @@ class FakeMachine(Process):
         self.fail_stop = False
         self.fail_setfacl = False
         self.fail_list_units = False
+        self.fail_mount_table = False
         self.fail_start = None
         self.loaded = set()
         self.active = set()
@@ -170,6 +171,8 @@ class FakeMachine(Process):
             errors = (1 if self.broken_before else 0) + (1 if self.verify_errors and ours else 0)
             return CommandResult(1 if errors else 0, f"0 parse errors, {errors} errors, 2 warnings\n", "")
         if argv[0] == "findmnt" and "-M" not in argv:  # the whole mount table, no path is looked at
+            if self.fail_mount_table:
+                return CommandResult(1, "", "findmnt: timed out")
             rows = [(point, kind) for point, (kind, _) in sorted(self.mounted.items())]
             rows += [(lib.automount_point(unit), "autofs") for unit in sorted(self.active) if unit.endswith(".automount")]
             return CommandResult(0, "".join(f"{point} {kind}\n" for point, kind in rows), "")
@@ -1056,6 +1059,32 @@ class NewMountPointUnderARunningOldAutomountTest(DisksCase):
         point = facts["win: mount point /mnt/mac-backups/win"]
         self.assertTrue(point.manual and "cannot tell" in point.detail)  # check and plan do not look inside either
         self.assertTrue(any("cannot tell" in line for line in self.module(machine, self.NESTED).plan()))
+
+    def test_install_stops_when_the_mount_table_cannot_be_read(self):
+        machine = self.machine(attached=False)
+        machine.mounted["/mnt/mac-backups"] = ("fuse", "ro")
+        machine.fail_mount_table = True
+        with self.assertRaises(ModuleError):
+            self.module(machine, self.NESTED).apply()
+        self.assertEqual(machine.executed, [])
+        self.assertFalse((self.root / "mnt/mac-backups/win").exists())
+        facts = {f.subject: f for f in self.module(machine, self.NESTED).findings()}
+        self.assertTrue(facts["win: mount point /mnt/mac-backups/win"].manual)
+        self.assertTrue(any("cannot read the mount table" in line for line in self.module(machine, self.NESTED).plan()))
+
+    def test_a_mounted_disk_above_a_non_ascii_mount_point_is_found(self):
+        machine = self.machine(attached=False)
+        machine.mounted["/mnt/Диск"] = ("fuse", "ro")
+        machine.fail_mount_table = False
+        table = self.module(machine, self.NESTED)._mount_table()
+        self.assertIn(("/mnt/Диск", "fuse"), table)
+
+    def test_check_and_plan_say_so_when_the_dropped_units_cannot_be_listed(self):
+        machine = self.old_disk_running()
+        machine.fail_list_units = True
+        module = self.module(machine, self.NESTED)
+        self.assertTrue(any(f.manual and "cannot list" in f.subject for f in module.findings()))
+        self.assertTrue(any("cannot list the running automount units" in line for line in module.plan()))
 
     def test_a_new_mount_point_below_a_plain_mounted_disk_is_a_manual_step(self):
         machine = self.machine(attached=False)

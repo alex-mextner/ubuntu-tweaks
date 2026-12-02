@@ -243,6 +243,7 @@ class UnitNameTest(unittest.TestCase):
         ):
             self.assertEqual(disks.automount_point(disks.unit_name(path, "automount")), path)
         self.assertEqual(disks.automount_point("-.automount"), "/")
+        self.assertEqual(disks.unescape_hex("/mnt/\\xd0\\x94"), "/mnt/Д")
 
 
 class PinTest(unittest.TestCase):
