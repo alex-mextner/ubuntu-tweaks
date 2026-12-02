@@ -327,6 +327,51 @@ class Sampler:
                     pids[int(p)] = None
         return list(pids)
 
+    def _classified_cgroup(self, rel, need_cmdline):
+        """(rel, path, pids, leader, uid, cls) of a matched cgroup that has members and a class, else None."""
+        path = os.path.join(self.cg_root, rel)
+        pids = self._cgroup_pids(path)
+        if not pids:
+            return None
+        heads = {pid: _stat(self.proc_root, pid) for pid in pids}
+        inside = set(pids)
+        leader = next((pid for pid in pids if heads[pid] and heads[pid][0] not in inside), pids[0])
+        comms = [h[1] for h in heads.values() if h]
+        cmdlines = [_cmdline(self.proc_root, pid) for pid in pids] if need_cmdline else []
+        uid = _status(self.proc_root, leader)[0]
+        cls = classify(self.policy, UnitFacts(cgroup=rel, comms=comms, cmdlines=cmdlines, uid=uid))
+        return None if cls is None else (rel, path, pids, leader, uid, cls)
+
+    def _cgroup_unit(self, rel, path, pids, leader, uid, cls, excluded):
+        """The unit of an actionable classified cgroup over its pids not already taken, or None
+        when none is left. With a protected/ignored cgroup inside, cgroup.freeze would take it
+        too, so the unit is handled per pid and measured per pid (memory.stat covers the insider)."""
+        leader = leader if leader in pids else pids[0]
+        if not any(o.startswith(rel + "/") for o in excluded):
+            return Unit(
+                key=rel, kind="cgroup", cgroup=rel, pids=pids, leader=leader, uid=uid, cls=cls, **cgroup_footprint(path)
+            )
+        procs = {p: read_proc(self.proc_root, p) for p in pids}
+        pids = [p for p in pids if procs[p] is not None]
+        if not pids:
+            return None
+        pss = tree_pss(pids, self.proc_root, procs)
+        swap = sum(procs[p].swap for p in pids)
+        return Unit(
+            key=rel,
+            kind="tree",
+            cgroup=rel,
+            pids=pids,
+            leader=leader,
+            anon=pss,
+            shmem=0,
+            swap=swap,
+            cache=sum(procs[p].cache for p in pids),
+            footprint=pss + swap,
+            uid=uid,
+            cls=cls,
+        )
+
     def _cgroup_units(self, need_cmdline):
         """(units, protected pids, every pid of a classified cgroup, the classified cgroups).
         Protect and ignore classes take their pids first, at any depth: a protected parent
@@ -336,21 +381,7 @@ class Sampler:
         deepest wins: an ancestor is dropped only when a *classified* descendant exists, so
         a child that fails its class's extra conditions leaves its parent (and its pids) in
         place."""
-        found = []  # (rel, path, pids, leader, uid, cls) of every classified cgroup
-        for rel in self._matched_cgroups():
-            path = os.path.join(self.cg_root, rel)
-            pids = self._cgroup_pids(path)
-            if not pids:
-                continue
-            heads = {pid: _stat(self.proc_root, pid) for pid in pids}
-            inside = set(pids)
-            leader = next((pid for pid in pids if heads[pid] and heads[pid][0] not in inside), pids[0])
-            comms = [h[1] for h in heads.values() if h]
-            cmdlines = [_cmdline(self.proc_root, pid) for pid in pids] if need_cmdline else []
-            uid = _status(self.proc_root, leader)[0]
-            cls = classify(self.policy, UnitFacts(cgroup=rel, comms=comms, cmdlines=cmdlines, uid=uid))
-            if cls is not None:
-                found.append((rel, path, pids, leader, uid, cls))
+        found = [f for f in (self._classified_cgroup(rel, need_cmdline) for rel in self._matched_cgroups()) if f]
         units, protected, scoped = {}, set(), set()
         for rel, path, pids, leader, uid, cls in found:
             scoped.update(pids)  # a classified cgroup's pids never fall through to a tree
@@ -367,34 +398,9 @@ class Sampler:
             pids = [p for p in pids if p not in taken]
             if not pids:
                 continue
-            leader = leader if leader in pids else pids[0]
-            if any(o.startswith(rel + "/") for o in excluded):
-                # a protected/ignored cgroup inside: cgroup.freeze would take it too, so this
-                # unit is handled per pid and measured per pid (memory.stat covers the insider)
-                procs = {p: read_proc(self.proc_root, p) for p in pids}
-                pids = [p for p in pids if procs[p] is not None]
-                if not pids:
-                    continue
-                pss = tree_pss(pids, self.proc_root, procs)
-                swap = sum(procs[p].swap for p in pids)
-                units[rel] = Unit(
-                    key=rel,
-                    kind="tree",
-                    cgroup=rel,
-                    pids=pids,
-                    leader=leader,
-                    anon=pss,
-                    shmem=0,
-                    swap=swap,
-                    cache=sum(procs[p].cache for p in pids),
-                    footprint=pss + swap,
-                    uid=uid,
-                    cls=cls,
-                )
-                continue
-            units[rel] = Unit(
-                key=rel, kind="cgroup", cgroup=rel, pids=pids, leader=leader, uid=uid, cls=cls, **cgroup_footprint(path)
-            )
+            unit = self._cgroup_unit(rel, path, pids, leader, uid, cls, excluded)
+            if unit is not None:
+                units[rel] = unit
         return units, protected, scoped, [f[0] for f in found]
 
     def _in_classified(self, pid, classified):
