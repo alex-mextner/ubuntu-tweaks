@@ -89,6 +89,33 @@ class ScalarTests(unittest.TestCase):
         self.assertEqual(tomllib.loads(doc.text()), {"timezone": "A", "locale": "en"})
 
 
+class DottedAndInlineParentTests(unittest.TestCase):
+    """Ticket #42: valid TOML that ``profile.py`` accepts must take a new key, or be refused by name."""
+
+    def test_a_new_key_in_a_table_whose_keys_are_dotted_keeps_the_dotted_prefix(self) -> None:
+        doc = TomlDoc.parse('timezone = "A"\nkeyboard.layout = "us"  # keep\n\n[other]\nk = "v"\n', "system.toml")
+        doc.set_string(("keyboard",), "model", "pc105")
+        self.assertIn('keyboard.layout = "us"  # keep\nkeyboard.model = "pc105"\n', doc.text())
+        self.assertEqual(tomllib.loads(doc.text())["keyboard"], {"layout": "us", "model": "pc105"})
+
+    def test_a_dotted_key_below_a_header_keeps_its_prefix_for_the_nested_table(self) -> None:
+        doc = TomlDoc.parse('[a]\nb.c = "1"\n', "system.toml")
+        doc.set_string(("a", "b"), "d", "2")
+        self.assertEqual(tomllib.loads(doc.text()), {"a": {"b": {"c": "1", "d": "2"}}})
+
+    def test_an_inline_table_parent_is_refused_with_the_file_and_line(self) -> None:
+        doc = TomlDoc.parse('timezone = "A"\nkeyboard = { layout = "us" }\n', "system.toml")
+        with self.assertRaises(ConfigError) as caught:
+            doc.set_string(("keyboard",), "model", "pc105")
+        self.assertIn("system.toml:2:", str(caught.exception))
+        self.assertEqual(doc.text(), 'timezone = "A"\nkeyboard = { layout = "us" }\n')
+
+    def test_a_table_below_an_inline_table_is_refused_too(self) -> None:
+        doc = TomlDoc.parse('a = { b = { c = "1" } }\n', "system.toml")
+        with self.assertRaises(ConfigError):
+            doc.set_string(("a", "b"), "d", "2")
+
+
 class ReasonTests(unittest.TestCase):
     def test_item_reason_reads_trailing_then_above(self) -> None:
         doc = TomlDoc.parse('apt = [\n  # for builds\n  "make",\n  "gcc",  # compiler\n]\n', "p")

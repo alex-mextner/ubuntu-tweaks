@@ -1755,7 +1755,9 @@ longer has stay) and the file is written atomically; an adopted file is copied i
 replaced atomically by an absolute symlink to the profile copy, so a failure before the last step
 leaves the original untouched; `packages.toml` gets the proposed names appended to their array
 (existing order and comments untouched) and `system.toml` the proposed values replaced or added in
-place, both edited by `toml_edit.py` and re-parsed and compared with the intended data before
+place, both edited by `toml_edit.py` (a table written with dotted keys such as `keyboard.layout = "us"` gets the new
+key with the same dotted prefix; a table written as an inline table `keyboard = { ... }` cannot take a key and is
+refused with a `ConfigError` naming the file and line) and re-parsed and compared with the intended data before
 anything is written (ticket #29). Before anything is written the commit refuses (exit 5, nothing
 written) a directory that resolves outside `$HOME` or the profile, a destination that is a symlink
 or a directory, and an adopted file whose bytes differ from the ones scanned for the preview: what
