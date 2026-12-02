@@ -576,5 +576,238 @@ class Defaults(unittest.TestCase):
                 self.assertEqual(watchdog.stall_seconds({watchdog.STALL_ENV: bad}), 120.0)
 
 
+class BlockingStream(io.StringIO):
+    """A terminal paused with Ctrl-S: after ``allow`` writes, ``write`` does not return until ``release`` is set."""
+
+    def __init__(self, release: threading.Event, allow: int = 0) -> None:
+        super().__init__()
+        self._release = release
+        self._allow = allow
+        self.blocked = threading.Event()
+
+    def isatty(self) -> bool:
+        return True
+
+    def write(self, text: str) -> int:
+        if self._allow > 0:
+            self._allow -= 1
+            return super().write(text)
+        self.blocked.set()
+        self._release.wait(10)
+        return super().write(text)
+
+
+class BlockedTerminal(Fixture):
+    """Ticket #139 (1): a terminal that stopped reading (Ctrl-S) holds a write for ever; nothing the watchdog writes may
+    keep the end of a step waiting."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        ui.configure(color="always")
+        self.release = threading.Event()
+        self.addCleanup(self.release.set)
+        self.stream = BlockingStream(self.release)
+
+    def test_erasing_the_heartbeat_at_the_end_of_a_step_does_not_wait_for_a_paused_terminal(self) -> None:
+        beat = Heartbeat("run earlyoom", io.StringIO(), clock=self.clock, after=0)
+        dog = Watchdog(10, step="s", stall_seconds=120, clock=self.clock, processes=self.processes, heartbeat=beat)
+        self.clock.advance(5)
+        dog.poll()  # the line is on screen
+        beat._stream = self.stream  # the terminal is paused from now on
+
+        started = time.monotonic()
+        dog.finish()
+
+        self.assertLess(time.monotonic() - started, watchdog.WRITE_TIMEOUT_SECONDS + 1.0)
+
+    def test_a_stall_warning_does_not_wait_for_a_paused_terminal(self) -> None:
+        dog = Watchdog(10, step="s", stall_seconds=30, clock=self.clock, processes=self.processes)
+        self.clock.advance(31)
+
+        with mock.patch("sys.stdout", self.stream), mock.patch("ubuntu_tweaks.sessionlog.note") as note:
+            started = time.monotonic()
+            dog.poll()
+            waited = time.monotonic() - started
+
+        self.assertLess(waited, watchdog.WRITE_TIMEOUT_SECONDS + 1.0)
+        note.assert_called_once()  # the session log still gets the warning
+
+    def test_a_write_still_blocked_from_before_is_not_queued_again(self) -> None:
+        self.assertFalse(watchdog.bounded_write(self.stream, "a", timeout=0.05))
+
+        started = time.monotonic()
+        self.assertFalse(watchdog.bounded_write(self.stream, "b", timeout=5))
+
+        self.assertLess(time.monotonic() - started, 1.0)  # no second wait on the wedged stream
+
+    def test_run_streamed_returns_while_the_terminal_is_paused(self) -> None:
+        from ubuntu_tweaks import process
+
+        stream = BlockingStream(self.release, allow=1)  # the heartbeat is drawn; the terminal pauses; the step ends
+        with (
+            mock.patch("sys.stdout", stream),
+            mock.patch("ubuntu_tweaks.sessionlog.note"),
+            process.watching("quiet step", stall_seconds=5, poll_seconds=0.6, heartbeat_after=0.05),
+        ):
+            started = time.monotonic()
+            code = process.run_streamed(["sleep", "1"])
+            waited = time.monotonic() - started
+
+        self.assertEqual(code, 0)
+        self.assertIn("still running", stream.getvalue())
+        self.assertLess(waited, 1.0 + watchdog.WRITE_TIMEOUT_SECONDS + 2.0)
+        self.assertTrue(stream.blocked.is_set())  # the erase really hit the paused terminal
+
+
+class ClosedDuringPoll(Fixture):
+    """Ticket #139 (2): a poll already past its closed check must not signal after the step was closed."""
+
+    def test_a_process_table_read_that_finishes_after_the_step_ended_resumes_nothing(self) -> None:
+        dog = self.dog()
+        self.table[13] = proc(13, 12, "T", comm="apt-get")
+        self.run_for(dog, 9)
+        self.clock.advance(2)
+        read = self.processes
+
+        def read_then_finish() -> dict[int, Proc]:
+            table = read()
+            dog.finish()  # the step was cancelled while the table was being read
+            return table
+
+        dog._processes = read_then_finish
+        dog.poll()
+
+        self.assertEqual((self.resumed, self.stalls), ([], []))
+
+    def test_a_second_stopped_process_is_not_resumed_when_the_step_ended_during_the_first_resume(self) -> None:
+        dog = self.dog()
+        self.table[13] = proc(13, 12, "T", comm="apt-get")
+        self.table[14] = proc(14, 12, "T", comm="dpkg")
+        self.run_for(dog, 9)
+        self.clock.advance(2)
+
+        def resume_and_cancel(pid: int) -> bool:
+            self.resumed.append(pid)
+            dog.finish()
+            return True
+
+        dog._resume = resume_and_cancel
+        dog.poll()
+
+        self.assertEqual(len(self.resumed), 1)
+
+
+class PromptOnTheTerminal(Fixture):
+    """Ticket #139 (3): a ``sudo`` or ``pkexec`` that asks for the password again mid-run writes to the terminal
+    itself; the engine sees it only as a process of the tree that has no child and waits."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        ui.configure(color="always")
+        self.stream = io.StringIO()
+        self.beat = Heartbeat("run earlyoom", self.stream, clock=self.clock, after=3.0)
+        self.dog_with_heartbeat = Watchdog(
+            10,
+            step="run earlyoom",
+            stall_seconds=30,
+            clock=self.clock,
+            processes=self.processes,
+            resume=self.resume,
+            report=self.stalls.append,
+            heartbeat=self.beat,
+        )
+
+    def ask_for_password(self) -> None:
+        self.table = {1: proc(1, 0), 10: proc(10, 1, comm="sudo")}  # sudo with nothing below it: it is asking
+
+    def test_the_heartbeat_is_not_drawn_over_a_password_prompt(self) -> None:
+        self.ask_for_password()
+
+        self.run_for(self.dog_with_heartbeat, 10)
+
+        self.assertEqual(self.stream.getvalue(), "")
+
+    def test_a_heartbeat_already_on_screen_is_not_erased_together_with_a_prompt_written_after_it(self) -> None:
+        self.run_for(self.dog_with_heartbeat, 5)
+        self.assertIn("still running", self.stream.getvalue())
+        self.ask_for_password()
+        self.run_for(self.dog_with_heartbeat, 2)
+        before = self.stream.getvalue()
+
+        self.dog_with_heartbeat.activity("output\n")
+
+        self.assertEqual(self.stream.getvalue(), before)  # no erase of the line the prompt is on
+
+    def test_a_quiet_report_waits_while_a_password_is_asked_for(self) -> None:
+        self.ask_for_password()
+
+        self.run_for(self.dog_with_heartbeat, 120)
+
+        self.assertEqual(self.stalls, [])
+
+    def test_the_quiet_time_counts_from_the_answered_prompt(self) -> None:
+        self.ask_for_password()
+        self.run_for(self.dog_with_heartbeat, 100)
+        self.table = {1: proc(1, 0), 10: proc(10, 1, comm="sudo"), 11: proc(11, 10, comm="sudo"), 12: proc(12, 11)}
+
+        self.run_for(self.dog_with_heartbeat, 25)
+        self.assertEqual(self.stalls, [])
+        self.run_for(self.dog_with_heartbeat, 10)
+
+        self.assertEqual([s.kind for s in self.stalls], ["quiet"])
+
+    def test_a_warning_printed_while_a_prompt_is_open_starts_on_a_line_of_its_own(self) -> None:
+        out = io.StringIO()
+        dog = Watchdog(10, step="s", stall_seconds=30, clock=self.clock, processes=self.processes, resume=self.resume)
+        self.table = {  # a module script (10) with a stopped dpkg (13) and a second sudo (11) asking for the password
+            1: proc(1, 0),
+            10: proc(10, 1, comm="module"),
+            11: proc(11, 10, comm="sudo"),
+            13: proc(13, 10, "T", comm="dpkg"),
+        }
+
+        with contextlib.redirect_stdout(out), mock.patch("ubuntu_tweaks.sessionlog.note"):
+            self.run_for(dog, 12)
+
+        self.assertTrue(out.getvalue().startswith("\n"))
+
+
+class UnfinishedLine(Fixture):
+    """Ticket #139 (5): after a child line without its newline the cursor is not in column 0."""
+
+    def printed(self, child_text: str) -> str:
+        out = io.StringIO()
+        dog = Watchdog(10, step="run earlyoom", stall_seconds=30, clock=self.clock, processes=self.processes)
+        with contextlib.redirect_stdout(out), mock.patch("ubuntu_tweaks.sessionlog.note"):
+            dog.activity(child_text)
+            self.run_for(dog, 31)
+        return out.getvalue()
+
+    def test_the_warning_after_an_unfinished_child_line_starts_on_a_new_line(self) -> None:
+        self.assertTrue(self.printed("Continue? [Y/n] ").startswith("\n"))
+
+    def test_a_progress_line_drawn_with_a_carriage_return_counts_as_unfinished(self) -> None:
+        self.assertTrue(self.printed("Reading package lists... 45%\r").startswith("\n"))
+
+    def test_after_a_finished_line_the_warning_adds_no_blank_line(self) -> None:
+        text = self.printed("done\n")
+
+        self.assertIn("run earlyoom", text)
+        self.assertFalse(text.startswith("\n"))
+
+    def test_the_second_warning_after_the_first_one_needs_no_extra_newline(self) -> None:
+        out = io.StringIO()
+        dog = Watchdog(10, step="s", stall_seconds=30, clock=self.clock, processes=self.processes)
+        with contextlib.redirect_stdout(out), mock.patch("ubuntu_tweaks.sessionlog.note"):
+            dog.activity("Continue? [Y/n] ")
+            self.run_for(dog, 31)
+            first = out.getvalue()
+            dog.activity("\n")  # the child's line ended; output re-arms the report
+            self.run_for(dog, 31)
+
+        self.assertTrue(first.startswith("\n"))
+        self.assertNotIn("\n\n", out.getvalue()[1:])
+
+
 if __name__ == "__main__":
     unittest.main()

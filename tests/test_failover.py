@@ -533,6 +533,31 @@ class StatusLastRunTests(unittest.TestCase):
         self.assertIn("  failed: [bad] do bad: apt broke", lines)
         self.assertIn("  deferred: [waiting] do waiting: needs root", lines)
 
+    def test_status_names_the_step_an_interrupted_run_stood_at_and_the_stall_it_was_in(self) -> None:
+        from unittest import mock
+
+        from ubuntu_tweaks.commands import status
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run-journal.json"
+            run_journal = journal.RunJournal(path, "apply --commit")
+            quiet, stalled = Step("quiet"), Step("apt")
+            run_journal.begin([quiet, stalled])
+            run_journal.record(quiet, "running")
+            run_journal.record(
+                stalled, "running", "stalled: apt-get (pid 7) stopped for 12 s; resume with: sudo kill -CONT 7"
+            )
+            with mock.patch.object(journal, "journal_path", return_value=path):
+                lines = status.last_run_lines()
+        self.assertEqual(
+            lines[0], "Last run: interrupted before it finished; `ubuntu-tweak apply --commit` continues it"
+        )
+        self.assertIn("  stood at: [quiet] do quiet", lines)
+        self.assertIn(
+            "  stood at: [apt] do apt (stalled: apt-get (pid 7) stopped for 12 s; resume with: sudo kill -CONT 7)",
+            lines,
+        )
+
 
 class JournalMaskingTests(unittest.TestCase):
     def test_secrets_in_an_error_are_masked_and_long_text_is_clipped(self) -> None:
