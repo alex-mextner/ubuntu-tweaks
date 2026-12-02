@@ -4,6 +4,8 @@ Run: python3 -B -m unittest discover -s modules/memguard/tests
 """
 
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pwd
@@ -15,6 +17,7 @@ import textwrap
 import time
 import tomllib
 import unittest
+from unittest import mock
 
 MODULE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, MODULE)
@@ -103,6 +106,20 @@ class Case(unittest.TestCase):
         if dry:
             argv.append("--dry-run")
         return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+
+    def fake_gate(self, runners):
+        # one file per variant: a rewrite in the same second would be served from a stale .pyc
+        return self.put(
+            f"gate{runners}.py",
+            textwrap.dedent(f"""\
+            from collections import namedtuple
+            R = namedtuple("R", "pid label")
+            def scan_live_runners():
+                return [R(1000 + i, "pytest") for i in range({runners})]
+            def _max_live():
+                return 2
+            """),
+        )
 
     def state(self):
         return ms.read_state(self.state_dir)
@@ -218,7 +235,7 @@ class DryRunDecisions(Case):
         root-owned file in sticky /tmp) so a heavy run queued after the drain started waits
         for it instead of starting mid-drain; a path that cannot be created skips."""
         absent = self.path("absent.lock")
-        self.config(heavy_gate="", heavy_locks=[absent], user=pwd.getpwuid(os.getuid()).pw_name)
+        self.config(heavy_gate="", heavy_locks=[absent])
         self.fixtures(avail_mb=27974, used_mb=15869)
         r = self.run_drain()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -243,20 +260,6 @@ class DryRunDecisions(Case):
             r = self.run_drain()
             self.assertEqual(r.returncode, 10, r.stdout + r.stderr)
             self.assertIn(f"skip heavy-lock: {lock} cannot be checked", r.stdout)
-
-    def fake_gate(self, runners):
-        # one file per variant: a rewrite in the same second would be served from a stale .pyc
-        return self.put(
-            f"gate{runners}.py",
-            textwrap.dedent(f"""\
-            from collections import namedtuple
-            R = namedtuple("R", "pid label")
-            def scan_live_runners():
-                return [R(1000 + i, "pytest") for i in range({runners})]
-            def _max_live():
-                return 2
-            """),
-        )
 
     def test_heavy_runners_at_limit_skip(self):
         self.fixtures(avail_mb=27974, used_mb=15869)
@@ -300,6 +303,77 @@ class DryRunDecisions(Case):
         self.fixtures(avail_mb=27974, used_mb=15869)
         self.run_drain("--swapoff", "/bin/false")
         self.assertEqual(os.listdir(self.state_dir), [])
+
+
+class RootBranch(Case):
+    """swap-drain.service runs as root and reaches the desktop user through runuser, which lives in
+    /usr/sbin on Ubuntu. The heavy scan hands its child an explicit PATH without any sbin, and
+    subprocess looks a bare command name up there: the scan raised FileNotFoundError and every
+    drain skipped (ticket #24). The tests run the script's root branch as the test user: geteuid
+    says 0 and SBIN_PATH points at a directory holding a stub `runuser` (which records its
+    arguments and runs the command after `--`), so what runs is the script's real subprocess call."""
+
+    def setUp(self):
+        super().setUp()
+        # the script's module-level code puts its directory on sys.path: undone after the test
+        path_patch = mock.patch.object(sys, "path", list(sys.path))
+        path_patch.start()
+        self.addCleanup(path_patch.stop)
+        loader = importlib.machinery.SourceFileLoader("swap_drain_under_test", SWAP_DRAIN)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        self.drain = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.drain)
+        geteuid_patch = mock.patch.object(os, "geteuid", return_value=0)
+        geteuid_patch.start()
+        self.addCleanup(geteuid_patch.stop)
+        self.sbin = self.path("sbin")
+        os.makedirs(self.sbin)
+        self.runuser_log = self.path("runuser.args")
+        stub = self.put("sbin/runuser", f'#!/bin/sh\nprintf \'%s\\n\' "$@" >"{self.runuser_log}"\nshift 3\nexec "$@"\n')
+        os.chmod(stub, 0o755)
+        sbin_patch = mock.patch.object(self.drain, "SBIN_PATH", self.sbin)
+        sbin_patch.start()
+        self.addCleanup(sbin_patch.stop)
+
+    def cfg(self, **swap):
+        self.config(**swap)
+        return ms.load_config(self.path("memguard.toml"))
+
+    def runuser_args(self):
+        with open(self.runuser_log) as f:
+            return f.read().splitlines()
+
+    def test_heavy_scan_runs_the_gate_as_the_desktop_user_through_runuser_by_absolute_path(self):
+        cfg = self.cfg(heavy_gate=self.fake_gate(1), heavy_locks=[])
+        runners, limit = self.drain.heavy_runners(cfg)
+        self.assertEqual((runners, limit), (["pid 1000 pytest"], 2))
+        self.assertEqual(self.runuser_args()[:4], ["-u", ME, "--", sys.executable])
+
+    def test_missing_heavy_lock_is_provisioned_as_the_desktop_user_through_runuser(self):
+        absent = self.path("absent.lock")
+        cfg = self.cfg(heavy_gate="", heavy_locks=[absent])
+        fds, busy = self.drain.take_heavy_locks(cfg)
+        self.assertIsNone(busy)
+        for fd in fds:
+            self.addCleanup(os.close, fd)
+        self.assertTrue(os.path.isfile(absent))
+        self.assertEqual(self.runuser_args()[:4], ["-u", ME, "--", sys.executable])
+
+    def test_no_runuser_is_a_scan_failure_not_a_guess(self):
+        cfg = self.cfg(heavy_gate=self.fake_gate(1), heavy_locks=[])
+        os.remove(os.path.join(self.sbin, "runuser"))
+        with self.assertRaises(self.drain.HeavyScanError) as caught:
+            self.drain.heavy_runners(cfg)
+        self.assertIn("runuser", str(caught.exception))
+
+    def test_no_runuser_leaves_a_missing_lock_uncreated_and_the_drain_skipping(self):
+        absent = self.path("absent.lock")
+        cfg = self.cfg(heavy_gate="", heavy_locks=[absent])
+        os.remove(os.path.join(self.sbin, "runuser"))
+        fds, busy = self.drain.take_heavy_locks(cfg)
+        self.assertIsNone(fds)
+        self.assertIn("runuser", busy)
+        self.assertFalse(os.path.lexists(absent), "root must not create the lock itself")
 
 
 class Watchdog(Case):

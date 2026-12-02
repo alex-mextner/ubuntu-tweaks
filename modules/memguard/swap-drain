@@ -17,6 +17,7 @@ import errno
 import json
 import os
 import pwd
+import shutil
 import signal
 import subprocess
 import sys
@@ -47,6 +48,24 @@ print(json.dumps({"limit": gate._max_live(), "runners": [f"pid {r.pid} {r.label}
 
 def log(msg):
     print(f"swap-drain: {msg}", flush=True)
+
+
+# runuser lives in /usr/sbin (and /sbin) on Ubuntu. The heavy scan hands its child an explicit
+# env whose PATH has no sbin, and subprocess looks a bare command name up in that env's PATH:
+# `runuser` raised FileNotFoundError and every drain skipped (ticket #24). So root finds runuser
+# here and execs it by absolute path, whatever PATH the child gets.
+SBIN_PATH = "/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+
+
+def as_user(user, argv):
+    """`argv` as the desktop user: through runuser when we are root, unchanged otherwise.
+    Raises FileNotFoundError when root has no runuser to drop privileges with."""
+    if os.geteuid() != 0:
+        return argv
+    runuser = shutil.which("runuser", path=SBIN_PATH)
+    if runuser is None:
+        raise FileNotFoundError(errno.ENOENT, f"runuser not found in {SBIN_PATH}")
+    return [runuser, "-u", user, "--", *argv]
 
 
 def user_home(user):
@@ -89,11 +108,9 @@ def heavy_runners(cfg):
         raise HeavyScanError(f"{e.__class__.__name__}: {e}") from e
     if gate is None:
         return None
-    argv = [sys.executable, "-c", HEAVY_SCAN, gate]
-    if os.geteuid() == 0:
-        argv = ["runuser", "-u", cfg["user"], "--"] + argv
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": user_home(cfg["user"]), "LC_ALL": "C.UTF-8"}
     try:
+        argv = as_user(cfg["user"], [sys.executable, "-c", HEAVY_SCAN, gate])
         r = subprocess.run(argv, capture_output=True, text=True, timeout=20, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise HeavyScanError(f"{e.__class__.__name__}: {e}") from e
@@ -121,10 +138,8 @@ def provision_heavy_lock(path, cfg):
     root-owned file in sticky /tmp would lock the user out of `flock <path> <cmd>`), so the
     drain can hold it and a heavy run queued after the drain started waits. Raises OSError
     when the file cannot be created."""
-    argv = [sys.executable, "-c", PROVISION_LOCK, path]
-    if os.geteuid() == 0:
-        argv = ["runuser", "-u", cfg["user"], "--"] + argv
     try:
+        argv = as_user(cfg["user"], [sys.executable, "-c", PROVISION_LOCK, path])
         r = subprocess.run(argv, capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired as e:
         raise OSError(errno.ETIMEDOUT, str(e)) from e
