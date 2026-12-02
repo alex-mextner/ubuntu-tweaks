@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Sequence
 
 from ubuntu_tweaks import journal, ui
 from ubuntu_tweaks.actions import Action, Plan
@@ -87,7 +88,7 @@ def _group(actions: list[Action]) -> dict[str, list[Action]]:
 
 def _item_lines(action: Action, *, show_why: bool) -> list[str]:
     tag = "[sudo] " if action.needs_root else ""
-    lines = ui.wrap(action.describe(), first=f"    {ui.symbol('need')} ", names=(), accent=tag)
+    lines = ui.wrap(action.display(full=False), first=f"    {ui.symbol('need')} ", names=(), accent=tag)
     if show_why and action.why():
         lines += ui.wrap(f"{ui.t('why')} {action.why()}", indent=6)
     return lines
@@ -107,14 +108,15 @@ def render_rich(
     header: list[str],
     missing: list[Action],
     modified: list[Action],
-    extras: list[str],
+    extras: list[str] | None,
     warnings: list[str],
     *,
     explain: bool,
     coverage: Totals | None = None,
+    outlook: Sequence[tuple[str, str]] = (),
 ) -> str:
     lines = [*header, ""]
-    lines += verdict(len(missing), len(modified), len(extras), len(warnings))
+    lines += verdict(len(missing), len(modified), len(extras or ()), len(warnings))
     for key, actions in (("missing", missing), ("modified", modified)):
         lines += _section_lines(key, "error" if actions else "ok", len(actions), explain=explain)
         for group, members in _group(actions).items():
@@ -123,12 +125,23 @@ def render_rich(
             for action in members:
                 lines += _item_lines(action, show_why=action.kind not in seen)
                 seen.add(action.kind)
-    lines += _section_lines("extra", "extra", len(extras), explain=explain)
-    for extra in extras:
+    if extras is None:  # --only: extras are not looked for, which is not the same as none
+        lines += [
+            "",
+            ui.section(ui.t("section.extra"), None, "extra"),
+            *ui.wrap(ui.t("section.extra.not_checked"), indent=2),
+        ]
+    else:
+        lines += _section_lines("extra", "extra", len(extras), explain=explain)
+    for extra in extras or ():
         lines += ui.wrap(extra, first=f"    {ui.symbol('extra')} ", names=())
     lines += _section_lines("manual", "manual", len(warnings), explain=explain)
     for warning in warnings:
         lines += ui.wrap(warning, first=f"    {ui.symbol('manual')} ", names=("yellow",))
+    if outlook:
+        lines += ["", ui.section(ui.t("section.outlook"), len(outlook), "ok")]
+        for module, line in outlook:
+            lines += ui.wrap(f"{module}: {line}", first=f"    {ui.symbol('ok')} ", names=())
     if coverage is not None:
         lines += ["", *coverage_command.summary_rich(coverage)]
     lines += ["", *ui.legend()]
@@ -147,9 +160,10 @@ def _json(
     ctx: Context,
     missing: list[Action],
     modified: list[Action],
-    extras: list[str],
+    extras: list[str] | None,
     warnings: list[str],
     coverage: Totals | None = None,
+    outlook: Sequence[tuple[str, str]] = (),
 ) -> str:
     def entry(action: Action) -> dict[str, object]:
         return {
@@ -167,8 +181,9 @@ def _json(
         "in_sync": not drift,
         "missing": [entry(action) for action in missing],
         "modified": [entry(action) for action in modified],
-        "extra": None if ctx.only else extras,  # not checked with --only: null, not an empty list
+        "extra": extras,  # None with --only: null, not an empty list
         "manual": warnings,
+        "outlook": dict(outlook),  # module -> the line it reports about what comes next
         "coverage": None
         if coverage is None
         else {**{kind.value: coverage[kind] for kind in coverage_command.ORDER}, "ticketed": coverage.ticketed},
@@ -184,18 +199,26 @@ def last_run_lines() -> list[str]:
         return []
     problems = last.problems()
     if not last.finished:
-        lines = ["Last run: interrupted before it finished; `ubuntu-tweak apply --commit` continues it"]
+        lines = [ui.local("lastrun.interrupted")]
         for entry in last.running():
-            lines.append(f"  stood at: [{entry.kind}] {entry.text}" + (f" ({entry.detail})" if entry.detail else ""))
+            lines.append(
+                f"  {ui.local('lastrun.stood_at')} [{entry.kind}] {entry.text}"
+                + (f" ({entry.detail})" if entry.detail else "")
+            )
         return lines
     if not problems:
         return []
-    lines = [f"Last run (`{last.command}`, exit {last.exit_code}): {len(problems)} item(s) did not converge"]
+    lines = [ui.local("lastrun.header", command=last.command, code=last.exit_code, n=len(problems))]
     lines += [
-        f"  {entry.status}: [{entry.kind}] {entry.text}" + (f": {entry.detail}" if entry.detail else "")
+        f"  {_status_word(entry.status)}: [{entry.kind}] {entry.text}" + (f": {entry.detail}" if entry.detail else "")
         for entry in problems
     ]
     return lines
+
+
+def _status_word(status: str) -> str:
+    """A journal status in the language of the interactive layout; one without wording stays as the journal wrote it."""
+    return ui.local(f"lastrun.status.{status}") if status in ("failed", "blocked", "deferred") else status
 
 
 def _print_last_run() -> None:
@@ -209,31 +232,42 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
 
     require_gi()
     from ubuntu_tweaks import reconcile
-    from ubuntu_tweaks.planners import collect_extras, collect_warnings
+    from ubuntu_tweaks.planners import collect_extras, collect_warnings, system_modules
 
     backend = reconcile.open_backend(ctx)
     plan = reconcile.build_plan(ctx, backend)
     missing, modified = classify(plan)
-    extras = [] if ctx.only else collect_extras(ctx, backend)
+    extras = None if ctx.only else collect_extras(ctx, backend)  # not looked for with --only: None, not "none"
     warnings = collect_warnings(ctx, backend)
     coverage = None if ctx.only else coverage_command.counts(coverage_command.scan(ctx))
+    outlook = system_modules.outlooks(ctx)
     code = int(ExitCode.DRIFT if missing or modified else ExitCode.OK)
     explain = getattr(args, "explain", False)  # direct callers (tests) pass a bare Namespace
     if getattr(args, "json", False):
-        print(_json(ctx, missing, modified, extras, warnings, coverage))
+        print(_json(ctx, missing, modified, extras, warnings, coverage, outlook))
         return code
     if ui.rich() or (explain and not ui.plain()):
         header = reconcile.header_lines(ctx, "status")
-        print(render_rich(header, missing, modified, extras, warnings, explain=explain, coverage=coverage))
+        print(
+            render_rich(
+                header, missing, modified, extras, warnings, explain=explain, coverage=coverage, outlook=outlook
+            )
+        )
         _print_last_run()
         return code
     print("\n".join(reconcile.profile_lines(ctx)))
-    _section("Missing", [f"[{a.kind}] {a.describe()}" for a in missing])
-    _section("Modified", [f"[{a.kind}] {a.describe()}" for a in modified])
-    _section("Extra", extras)
+    _section("Missing", [f"[{a.kind}] {a.line()}" for a in missing])
+    _section("Modified", [f"[{a.kind}] {a.line()}" for a in modified])
+    if extras is None:
+        print(f"Extra: {ui.local('section.extra.not_checked')}")
+    else:
+        _section("Extra", extras)
     if warnings:
         print("Warnings:")
         print("\n".join(f"  {line}" for line in warnings))
+    if outlook:
+        print("Outlook:")
+        print("\n".join(f"  {module}: {line}" for module, line in outlook))
     if coverage is not None:
         print(coverage_command.summary_plain(coverage))
     _print_last_run()

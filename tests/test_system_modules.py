@@ -1,5 +1,6 @@
 """The ``system`` module planner: one root action per enabled module, decided by its checker."""
 
+import os
 import stat
 import unittest
 from collections.abc import Sequence
@@ -7,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests.util import TempDirCase, write
-from ubuntu_tweaks import process
+from ubuntu_tweaks import identity, process, ui
 from ubuntu_tweaks.actions import ActionFailed, Phase, Plan, RetryPolicy
 from ubuntu_tweaks.context import Context
 from ubuntu_tweaks.planners import system_modules
@@ -339,6 +340,145 @@ class SystemModulePlannerTests(TempDirCase):
         runner.plan_exit = 2
         (action,) = Plan.build(self.candidates(runner)).actions
         self.assertEqual(action.describe().splitlines()[1:], ["        (preview unavailable: exit 2: no network)"])
+
+    def test_a_nested_preview_keeps_its_relative_indentation_in_the_terminal_form(self) -> None:
+        write(
+            self.repo / "modules/passkey/module.toml",
+            MANIFEST.format(enabled="true").replace(
+                'check = "install.sh --check"', 'check = "install.sh --check"\npreview = "install.sh plan"'
+            ),
+        )
+
+        class Nested(Recorder):
+            def query(self, argv, *, timeout=60.0, cwd=None):  # type: ignore[no-untyped-def]
+                if argv[-1] == "plan":
+                    return process.CommandResult(0, "  - a\n      context\n  - b\n", "")
+                return super().query(argv, timeout=timeout, cwd=cwd)
+
+        (action,) = Plan.build(self.candidates(Nested(check_exit=3))).actions
+        self.assertEqual(action.display().splitlines()[1:], ["  - a", "      context", "  - b"])
+
+    def test_a_preview_that_exits_10_without_a_word_says_a_manual_step_comes_first(self) -> None:
+        write(
+            self.repo / "modules/passkey/module.toml",
+            MANIFEST.format(enabled="true").replace(
+                'check = "install.sh --check"', 'check = "install.sh --check"\npreview = "install.sh plan"'
+            ),
+        )
+
+        class Manual(Recorder):
+            def query(self, argv, *, timeout=60.0, cwd=None):  # type: ignore[no-untyped-def]
+                if argv[-1] == "plan":
+                    return process.CommandResult(10, "", "")
+                return super().query(argv, timeout=timeout, cwd=cwd)
+
+        (action,) = Plan.build(self.candidates(Manual(check_exit=3))).actions
+        self.assertIn(ui.english("module.preview_manual"), action.describe())
+        ui.configure(color="always", lang="ru")
+        self.addCleanup(ui.configure)
+        self.assertIn("нужен ручной шаг", action.display())
+
+    def test_module_option_values_are_never_printed_only_their_names(self) -> None:
+        self.module("ssh-server")
+        write(
+            self.profile.machine_toml,
+            '[modules.ssh-server]\nenabled = true\naccount = "owner@example.org"\nports = [22]\n',
+        )
+        (action,) = Plan.build(self.candidates(Recorder(check_exit=3))).actions
+        self.assertNotIn("owner@example.org", action.describe())
+        self.assertIn("[options: account, ports]", action.describe())
+        ui.configure(color="always", lang="ru")
+        self.addCleanup(ui.configure)
+        shown = action.display()
+        self.assertNotIn("owner@example.org", shown)
+        self.assertIn("параметры: account, ports", shown)
+        self.assertNotIn("UBUNTU_TWEAK_MODULE_CONFIG", shown)
+
+    SECRET = "owner@example.org"
+
+    def secret_module(self, extra_source: str = "") -> None:
+        write(
+            self.repo / "modules/ssh-server/module.toml",
+            MANIFEST.format(enabled="true").replace(
+                'check = "install.sh --check"', f'check = "install.sh --check"{extra_source}'
+            ),
+        )
+        write(self.profile.machine_toml, f'[modules.ssh-server]\nenabled = true\naccount = "{self.SECRET}"\n')
+
+    def test_a_check_that_crashes_is_missing_or_times_out_never_prints_an_option_value(self) -> None:
+        self.secret_module()
+        for code, stderr in ((1, "boom"), (127, "x: command not found"), (124, "x: timed out after 60 s")):
+            with self.subTest(code=code), self.assertRaises(ActionFailed) as caught:
+                Plan.build(self.candidates(Recorder(check_exit=code, stderr=stderr)))
+            self.assertIn("ssh-server: ", str(caught.exception))
+            self.assertNotIn(self.SECRET, str(caught.exception))
+            self.assertNotIn("UBUNTU_TWEAK_MODULE_CONFIG", str(caught.exception))
+
+    def test_a_failing_installer_never_reports_an_option_value_to_the_screen_or_the_journal(self) -> None:
+        self.secret_module()
+        for install_exit in (2, 75):
+            seen: list[str] = []
+            plan = Plan.build(self.candidates(Recorder(check_exit=3, install_exit=install_exit)))
+            result = plan.execute(
+                policy=RetryPolicy(attempts=1, sleep=lambda _: None, jitter=lambda low, high: high),
+                observer=lambda action, status, detail: seen.append(detail),
+            )
+            with self.subTest(install_exit=install_exit):
+                (failure,) = result.failed
+                self.assertIn("exited with status", failure.message)
+                self.assertNotIn(self.SECRET, failure.message)
+                self.assertEqual([detail for detail in seen if self.SECRET in detail], [])
+
+    def test_status_json_texts_stay_english_whatever_the_terminal_language_is(self) -> None:
+        write(
+            self.repo / "modules/passkey/module.toml",
+            MANIFEST.format(enabled="true").replace(
+                'check = "install.sh --check"', 'check = "install.sh --check"\npreview = "install.sh plan"'
+            ),
+        )
+
+        class Manual(Recorder):
+            def query(self, argv, *, timeout=60.0, cwd=None):  # type: ignore[no-untyped-def]
+                if argv[-1] == "plan":
+                    return process.CommandResult(10, "", "")
+                return super().query(argv, timeout=timeout, cwd=cwd)
+
+        (action,) = Plan.build(self.candidates(Manual(check_exit=3))).actions
+        ui.configure(color="always", lang="ru")
+        self.addCleanup(ui.configure)
+        self.assertIn("needs a manual step first", action.describe())
+        self.assertIn("нужен ручной шаг", action.display())
+
+    def test_the_outlook_command_runs_inside_the_module_directory(self) -> None:
+        write(
+            self.repo / "modules/clock/module.toml",
+            MANIFEST.format(enabled="true").replace(
+                'check = "install.sh --check"', 'check = "install.sh --check"\noutlook = "install.sh outlook"'
+            ),
+        )
+        runner = Recorder(check_exit=3)
+        (action,) = Plan.build(self.candidates(runner)).actions
+        runner.calls.clear()
+        action.outlook()
+        ((argv, cwd, _, _),) = runner.calls
+        self.assertEqual((argv[-1], cwd), ("outlook", self.repo / "modules/clock"))
+
+    def test_the_home_directory_is_shortened_per_word_not_as_a_text_prefix(self) -> None:
+        write(
+            self.repo / "modules/memguard/module.toml",
+            MANIFEST.format(enabled="true").replace("install.sh --now", "install.sh /home/bobby/data"),
+        )
+        for home, wanted in (
+            ("/home/bobby", "install.sh ~/data"),
+            ("/home/bob", "install.sh /home/bobby/data"),
+            ("/", "install.sh /home/bobby/data"),
+        ):
+            with self.subTest(home=home), mock.patch.dict(os.environ, {"HOME": home}):
+                (action,) = Plan.build(self.candidates(Recorder(check_exit=3))).actions
+                self.assertIn(wanted, action.display())
+
+    def test_the_dotfiles_discovery_fits_inside_a_module_check(self) -> None:
+        self.assertLess(identity.DISCOVERY_BUDGET_SECONDS, system_modules.CHECK_TIMEOUT_SECONDS)
 
 
 class DefaultRunnerTests(TempDirCase):

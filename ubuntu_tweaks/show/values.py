@@ -19,7 +19,9 @@ Public API:
 
 from __future__ import annotations
 
+import math
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -29,6 +31,7 @@ BOOL_FALSE = "Выкл"
 EMPTY = "(пусто)"
 UNASSIGNED = "не назначено"
 _MAX_TEXT = 160
+_LAYOUT_CONTROLS = frozenset("\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")  # separators, bidi
 _COLOR = re.compile(r"^#(?P<hex>[0-9a-fA-F]{6})(?:[0-9a-fA-F]{2})?$")
 _GDK_COLOR = re.compile(
     r"^#(?P<r>[0-9a-fA-F]{2})[0-9a-fA-F]{2}(?P<g>[0-9a-fA-F]{2})[0-9a-fA-F]{2}(?P<b>[0-9a-fA-F]{2})[0-9a-fA-F]{2}$"
@@ -54,8 +57,21 @@ def format_bool(value: bool) -> str:
     return BOOL_TRUE if value else BOOL_FALSE
 
 
+def visible(text: str) -> str:
+    """``text`` with control characters (ESC, newlines, C1, line/paragraph separators, bidi overrides) written as
+    ``\\x1b``-style escapes, so a value read from another machine cannot move the cursor, recolour or re-flow the
+    report in a terminal, in Markdown or in a browser."""
+    return "".join(char.encode("unicode_escape").decode("ascii") if _is_control(char) else char for char in text)
+
+
+def _is_control(char: str) -> bool:
+    return unicodedata.category(char) == "Cc" or char in _LAYOUT_CONTROLS
+
+
 def format_duration(seconds: float) -> str:
     """``300`` -> ``5 мин``, ``90`` -> ``1 мин 30 с``, ``45`` -> ``45 с``, ``7200`` -> ``2 ч``."""
+    if not math.isfinite(seconds):  # round() raises on nan/inf; a dump from another machine can carry either
+        return f"{seconds:g} (не конечное число)"
     total = int(round(seconds))
     if total < 60:
         return f"{total} с"

@@ -182,6 +182,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
 
     def current_steps() -> list[Step]:
         """Collected again after every attempt: `apply` may have cloned the profile, which holds more steps."""
+        ctx.reload()  # `apply` ran as a child process: the manifests read before it do not know what it cloned
         steps = collect_steps(
             ctx,
             shell=finish.SubprocessShell(),

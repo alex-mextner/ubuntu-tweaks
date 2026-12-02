@@ -1,0 +1,21 @@
+description = "The umbrella updates itself: a user timer follows the release tags (or main), notifies or applies, and rolls a failing release back"
+enabled = true       # on by default; [modules.autoupdate] channel = "off" removes the timer, enabled = false only stops managing it
+order = 96           # system phase, just before rig (100); the link, files and settings phases run after it
+manual = "run `ubuntu-tweak apply --commit` again from a desktop login session: the user systemd manager (systemctl --user) did not answer here, so the timer could not be enabled"
+
+# A user timer runs `autoupdate run` (release channel, auto-apply, daily by default); spec: docs/specs/autoupdate.md.
+# It never asks for root: its apply is `apply --commit --no-sudo`, and root actions wait for the next interactive
+# `ubuntu-tweak apply --commit`. Options under [modules.autoupdate]:
+#   channel  = "release" | "main" | "off"         default "release": the newest tag vX.Y.Z of the umbrella
+#   mode     = "auto-apply" | "notify"            default "auto-apply"; notify only announces a release once
+#   interval = "daily" | "hourly" | "weekly" | "6h" | "30min" | "2d" ...    default "daily", at least 30min
+[source]
+kind = "system"
+root = false
+install = "autoupdate install"
+check = "autoupdate check"
+preview = "autoupdate plan"
+
+# git for the pull, notify-send for the notifications
+[deps]
+apt = ["git", "libnotify-bin"]

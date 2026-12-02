@@ -40,15 +40,20 @@ def _header(profile: Profile) -> list[str]:
     return lines
 
 
-def _module_lines(ctx: Context, config: Config) -> list[str]:
-    manifests = {manifest.name: manifest for manifest in ctx.manifests()}
+def _module_names(ctx: Context, config: Config) -> tuple[list[str], set[str]]:
+    """The modules to list (known manifests plus names only the config mentions, within the selection) and the
+    names that have a manifest."""
+    known = {manifest.name for manifest in ctx.manifests()}
     configured = {path[1] for path in config.origins if len(path) > 2 and path[0] == "modules"}
-    ctx.require_modules(manifests.keys())
+    ctx.require_modules(known)
+    return [name for name in sorted(known | configured) if ctx.selects(name)], known
+
+
+def _module_lines(ctx: Context, config: Config) -> list[str]:
+    names, known = _module_names(ctx, config)
     lines = ["", "modules:"]
-    for name in sorted(manifests.keys() | configured):
-        if not ctx.selects(name):
-            continue
-        note = "" if name in manifests else " (no such module)"
+    for name in names:
+        note = "" if name in known else " (no such module)"
         state = "enabled" if config.module_enabled(name) else "disabled"
         lines.append(f"  {name}: {state} ({_LAYER_LABEL[config.origin('modules', name, 'enabled') or 'module']}){note}")
         for path, layer in sorted(config.origins.items()):
@@ -61,17 +66,13 @@ def _format(value: TomlValue | None) -> str:
     return json.dumps(value, default=str, ensure_ascii=False)
 
 
+_PLAIN_BUNDLE_ORIGIN = {"both": "overlay over shared (key-level)", "overlay": "overlay", "shared": "shared"}
+
+
 def _panel_lines(profile: Profile) -> list[str]:
     lines = ["", "settings bundles:"]
-    origins: dict[str, set[str]] = {}
-    for bundle in profile.bundle_files():
-        origins.setdefault(bundle.name, set()).add(bundle.origin)
-    for name in sorted(origins):
-        if origins[name] == {"shared", "overlay"}:
-            origin = "overlay over shared (key-level)"
-        else:
-            origin = "overlay" if "overlay" in origins[name] else "shared"
-        lines.append(f"  {name}: {origin}")
+    origins = _bundle_origins(profile)
+    lines += [f"  {name}: {_PLAIN_BUNDLE_ORIGIN[origin]}" for name, origin in origins.items()]
     if not origins:
         lines.append("  (none)")
     return lines
@@ -103,29 +104,127 @@ def _root_lines(profile: Profile) -> list[str]:
     ]
 
 
-_EXPLAIN = {
-    "modules:": "Each module, whether it is on for this machine, and which layer decided: "
-    "module default < shared profile < machine overlay.",
-    "settings bundles:": "Groups of GNOME settings kept in the profile; for this machine an overlay key beats a shared one.",
-    "linked files:": "Profile files that are symlinked into your home directory.",
-}
+_OPTION_ROWS = 6  # option rows per module before the rest is folded (apt-sources has dozens)
+
+
+def _bundle_origins(profile: Profile) -> dict[str, str]:
+    """Bundle name -> ``both`` (an overlay bundle over a shared one), ``overlay`` or ``shared``."""
+    origins: dict[str, set[str]] = {}
+    for bundle in profile.bundle_files():
+        origins.setdefault(bundle.name, set()).add(bundle.origin)
+    return {
+        name: "both" if found == {"shared", "overlay"} else "overlay" if "overlay" in found else "shared"
+        for name, found in sorted(origins.items())
+    }
+
+
+def _rich_header(profile: Profile) -> list[str]:
+    source = ui.t("machine.from_flag" if profile.machine_source == "flag" else "machine.from_hostname")
+    where = str(profile.root) if profile.exists else f"{profile.root} ({ui.t('machine.profile_missing')})"
+    overlay = f"{profile.overlay_dir} ({ui.t('machine.present' if profile.has_overlay else 'machine.overlay_absent')})"
+    rows = [
+        (ui.t("header.machine"), f"{profile.machine} ({source})"),
+        (ui.t("header.profile"), where),
+        (ui.t("machine.overlay_label"), overlay),
+    ]
+    return [ui.heading("ubuntu-tweak " + ui.t("machine.title")), *ui.kv(rows)]
+
+
+def _rich_block(title_key: str) -> list[str]:
+    return ["", ui.heading(ui.t(title_key)), *ui.wrap(ui.t(title_key + ".what"), indent=2)]
+
+
+def _rich_modules(ctx: Context, config: Config) -> list[str]:
+    names, known = _module_names(ctx, config)
+    size = max((len(name) for name in names), default=0)
+    lines = _rich_block("machine.modules")
+    for name in names:
+        if config.module_enabled(name):
+            state = ui.badge("ok", label=ui.t("machine.enabled"))
+        else:
+            state = ui.style("- " + ui.t("machine.disabled"), "dim")
+        layer = ui.t(f"machine.layer.{config.origin('modules', name, 'enabled') or 'module'}")
+        note = "" if name in known else " " + ui.style(f"({ui.t('machine.no_module')})", "yellow")
+        lines.append(f"  {ui.pad(name, size)}  {ui.pad(state, 12)} {ui.style(f'({layer})', 'dim')}{note}")
+        options = [
+            (path, layer_name)
+            for path, layer_name in sorted(config.origins.items())
+            if path[:2] == ("modules", name) and path != ("modules", name, "enabled")
+        ]
+        # names only: a value may be an account name or a token; `--plain machine` is the script view and has them
+        for path, layer_name in options[:_OPTION_ROWS]:
+            text = f"{'.'.join(path[2:])} ({ui.t('machine.layer.' + layer_name)})"
+            lines += ui.wrap(text, first="      ", names=("dim",))
+        if len(options) > _OPTION_ROWS:
+            lines += ui.wrap(
+                ui.t("machine.options_more", n=len(options) - _OPTION_ROWS), first="      ", names=("dim",)
+            )
+    return lines
+
+
+def _rich_bundles(profile: Profile) -> list[str]:
+    lines = _rich_block("machine.bundles")
+    origins = _bundle_origins(profile)
+    size = max((len(name) for name in origins), default=0)
+    lines += [
+        f"  {ui.pad(name, size)}  {ui.style(ui.t('machine.bundle.' + origin), 'dim')}"
+        for name, origin in origins.items()
+    ]
+    if not origins:
+        lines.append("  " + ui.style(ui.t("machine.list.none"), "dim"))
+    return lines
+
+
+def _rich_files(profile: Profile) -> list[str]:
+    files = profile.files()
+    shadowing = [entry for entry in files if entry.shadows]
+    overlay = sum(entry.origin == "overlay" for entry in files)
+    lines = _rich_block("machine.files")
+    if not files:
+        return [*lines, "  " + ui.style(ui.t("machine.files.none"), "dim")]
+    summary = ui.t("machine.files.summary", n=len(files), shared=len(files) - overlay, overlay=overlay)
+    lines.append("  " + ui.style(summary, "cyan"))
+    if shadowing:
+        lines.append("  " + ui.t("machine.files.shadowing"))
+        lines += [f"    ~/{entry.rel}" for entry in shadowing]
+    lines.append("  " + ui.style(ui.t("machine.files.full"), "dim"))
+    return lines
+
+
+def _rich_lists(profile: Profile) -> list[str]:
+    rows = [
+        ("packages.toml", profile.packages_toml, profile.overlay_packages_toml),
+        ("system.toml", profile.system_toml, profile.overlay_system_toml),
+        ("units.toml", profile.units_toml, profile.overlay_units_toml),
+    ]
+    lines = _rich_block("machine.lists")
+    for name, shared, overlay in rows:
+        found = (shared.is_file(), overlay.is_file())
+        key = "both" if all(found) else "overlay" if found[1] else "shared" if found[0] else "none"
+        lines.append(f"  {ui.pad(name, 13)} {ui.style(ui.t('machine.list.' + key), 'dim')}")
+    return lines
+
+
+def _render_rich(ctx: Context, config: Config) -> str:
+    profile = ctx.profile
+    lines = _rich_header(profile)
+    lines += _rich_modules(ctx, config)
+    lines += _rich_bundles(profile)
+    lines += _rich_files(profile)
+    lines += _rich_lists(profile)
+    return "\n".join(lines)
 
 
 def render(ctx: Context) -> str:
     profile = ctx.profile
     config = profile.load_config(module_defaults(ctx.manifests()))
+    if ui.rich():
+        return _render_rich(ctx, config)
     lines = _header(profile)
     lines += _module_lines(ctx, config)
     lines += _panel_lines(profile)
     lines += _file_lines(profile)
     lines += _root_lines(profile)
-    if ui.rich():
-        explained: list[str] = []
-        for line in lines:
-            explained.append(line)
-            if line in _EXPLAIN:
-                explained += ui.wrap(_EXPLAIN[line], indent=2)
-        return ui.decorate("\n".join(explained), "machine")
     return "\n".join(lines)
 
 

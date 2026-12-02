@@ -22,7 +22,8 @@ as any behavior change.
 5. «про вопросам пока B, но с архитектунрой возможности добавить в будущем C» — modules
    cover extensions and built-in GNOME settings now; extensions.gnome.org later.
 6. «обновления должны происходить автоматически бесшовно по релизу (должно
-   настраиваться)» ([#19](https://github.com/alex-mextner/ubuntu-tweaks/issues/19)).
+   настраиваться)» ([#19](https://github.com/alex-mextner/ubuntu-tweaks/issues/19)) — the `autoupdate` module
+   (*Automatic updates*).
 7. «у меня есть на гх .files. давай там сделаем поддиректорию ubuntu. и пусть все что я
    настраиваю помимо дотфайлов тоже там хранится. так же надо отдельные .config файлы там
    хранить а в .config держить симлинки. и нужна система развертывания всего этого добра.
@@ -116,6 +117,9 @@ as any behavior change.
     туда все новые патчи. Запиши в agents md» — every change to the system or the home directory is a declarative
     module or profile patch applied by `ubuntu-tweak apply`, never a hand-made change; the rule is recorded in the
     repository's `AGENTS.md` (`CLAUDE.md` links to it).
+27. (3 Nov 2026, ticket [#20](https://github.com/alex-mextner/ubuntu-tweaks/issues/20)) «сделать по умолчанию
+    переключение темного и светлого режима» — the light and dark mode follow sunset and sunrise from the first
+    `apply`, with a configurable schedule: the `auto-dark` module (*Auto dark mode*).
 
 ## Requirements
 
@@ -196,9 +200,9 @@ Covered by `tests/test_launcher.py`.
 |---|---|
 | `init [--commit] [--no-sudo]` | Fresh system. Runs `doctor` (read-only without `--commit`; with `--commit` it installs the missing apt packages as part of the run, with no question: `--commit` is the consent, the preview names the packages; `--no-sudo` skips that install and goes on), then plans `git submodule update --init --recursive` and a symlink of the CLI into `~/.local/bin` (kinds `cli-link` / `cli-link-replace`: not extension code, so no re-login hint), then the `apply` plan; without `--commit` it only prints all of that, with `--commit` it executes it (*Repair in one command*). `--only` limits it to the named modules (no CLI link). A missing default profile directory is not an error: `init` says which dotfiles repository gh found (or what was looked for, or `needs manual: ... gh auth login`), the `dotfiles` module clones it with `--commit` and the same run applies it (*Profile discovery*); without one the plan covers the modules only. Re-running is safe. |
 | `apply [--commit] [--no-sudo]` | Prints the plan: every action needed to make the system match modules + profile, the `N changed` count after `--commit`, and the re-login hint. Without `--commit` it changes nothing and says so. In a terminal: badges, `[sudo]` marks, a reason per action, numbered progress and a summary (*Output*). |
-| `apply --commit` | Executes the plan. Idempotent: a second run reports `0 changed`. When the plan holds root actions (and not `--no-sudo`), root is obtained once before the first of them runs (*Elevation*); when it cannot be, the run finishes all user-level work, lists the root remainder and exits 6 (*Reconcile and failover*). When the plan installs code that adds new schemas (submodule init, schema compile, extension link), the plan is rebuilt once the earlier actions ran, so settings of a fresh extension are applied in the same invocation (at most three passes); the preview says so. |
+| `apply --commit` | Executes the plan. Idempotent: a second run reports `0 changed`. Only one `apply --commit` runs at a time: it holds a non-blocking lock on `<state>/ubuntu-tweaks/apply.lock` and a second one ends with `another ubuntu-tweak apply is running` (exit 1) instead of racing the first on dconf and the run journal; the `autoupdate` module's child apply goes on under its parent's lock (*Automatic updates*). When the plan holds root actions (and not `--no-sudo`), root is obtained once before the first of them runs (*Elevation*); when it cannot be, the run finishes all user-level work, lists the root remainder and exits 6 (*Reconcile and failover*). When the plan installs code that adds new schemas (submodule init, schema compile, extension link), the plan is rebuilt once the earlier actions ran, so settings of a fresh extension are applied in the same invocation (at most three passes); the preview says so. |
 | `status [--explain\|-v] [--json]` | Drift both ways (see *Drift*, *Output*), grouped as Missing / Modified / Extra / Manual, with a verdict line, a definition of each group and the next command in a terminal; compact text when piped; `--json` for scripts. Exit 3 when anything declared is Missing or Modified; extras and manual items alone exit 0. |
-| `update [--commit] [--no-sudo]` | `git pull --ff-only` of the umbrella, `git submodule update --init --recursive`, then `apply`. Without `--commit` it prints the two git commands it would run and the `apply` preview of the current checkout. Channel and schedule come from #19. |
+| `update [--commit] [--no-sudo]` | `git pull --ff-only` of the umbrella, `git submodule update --init --recursive`, then `apply`. Without `--commit` it prints the two git commands it would run and the `apply` preview of the current checkout. It follows `origin`'s main by hand; following releases by itself, on a timer, is the `autoupdate` module (*Automatic updates*). |
 | `doctor [--yes]` | Checks `python3-gi`, `dconf-cli`, `git`, `glib-compile-schemas` and every enabled module's `[deps] apt`. A tool that an enabled module installs itself (`[install] apt`, e.g. `git` by `base-tools`) is reported `planned`, not `MISSING` (*Init pipeline*); `init --no-sudo` keeps them hard because its root actions are skipped. Exit 3 when something is missing; `--yes` installs the missing apt packages with `sudo apt-get install` (root is obtained first, *Elevation*). |
 | `list` | Modules with kind, enabled state and source, from the manifests and the merged config. Read-only. |
 | `machine` | Read-only: detected machine name, whether its overlay exists, and for each module setting, settings bundle and linked file whether it comes from the shared profile or the machine overlay. |
@@ -350,7 +354,8 @@ kind = "submodule"            # submodule | local | builtin | system   (ego: res
 path = "gnome-extensions/hyperdock"
 
 [extension]                    # submodule and local; builtin only with `enable`
-conflicts = ["ubuntu-dock@ubuntu.com"]                       # disabled while enabled
+conflicts = ["ubuntu-dock@ubuntu.com"]                       # disabled while enabled, and only once this module's
+                                                             # uuid resolves (sources present) and the shell loaded it
 retire = ["compiz-alike-magic-lamp-effect@hermes83.github.com"]  # dropped from enabled
 
 [[settings]]
@@ -378,9 +383,9 @@ that is absolute or contains `..` are invalid config (exit 2).
   - `submodule`: a git submodule; uuid, schema id and schema dir are read from its
     `metadata.json`, never hardcoded, so the module keeps working across the hyperdock
     rename.
-  - `local`: an extension directory inside this repo (`english-in-overview@ultra`, `quiet-notifications@ubuntu-tweaks`, `allowlockedremotedesktop@kamens.us`).
+  - `local`: an extension directory inside this repo (`english-in-overview@ubuntu-tweaks`, `quiet-notifications@ubuntu-tweaks`, `allowlockedremotedesktop@kamens.us`).
   - `builtin`: no code, only settings for GNOME's own schemas (e.g. the app grid, the
-    keyboard, the color scheme from #20).
+    keyboard).
   - `system`: root-level code installed outside `$HOME` (memguard's units and polkit rule, the
     apple-hid-battery livepatch). The manifest names its installer and a read-only checker,
     both command lines relative to the module directory:
@@ -414,7 +419,7 @@ that is absolute or contains `..` are invalid config (exit 2).
     real root can verify is listed in `docs/specs/memguard.md`, *Real-root verification*). `apple-hid-battery` checks the running
     kernel: module present, loaded at
     boot, livepatch enabled, or absent on kernels with the upstream fix (>= 7.3).
-    A `system` module may also set `root = false`, `preview` and `repo` (the default git URL of the tool it
+    A `system` module may also set `root = false`, `preview`, `outlook` (a read-only command whose one line `status` shows) and `repo` (the default git URL of the tool it
     installs, handed to the installer as the option `repo`: *Author-published tool modules*), read
     `UBUNTU_TWEAK_MODULE_CONFIG` and exit 10 from its installer; see *Init pipeline*.
   - `ego`: an extension from extensions.gnome.org by uuid and optional version. The
@@ -462,11 +467,13 @@ switchable per machine with `[modules.<name>] enabled = false` in `machines/<hos
 | 8 | dock | `hyperdock` (80) |
 | 8b | Space previews the selected file in Files (Quick Look) | `quicklook` (85) |
 | 8c | thumbnails in Files, the file chooser and the dock for 3D and web-development files | `thumbnailers` (86) |
+| 8d | the light and dark mode follow sunset and sunrise | `auto-dark` (87) |
 | 8d | cursor lag under load: the shell never swaps and wins CPU contention | `session-priority` (87) |
 | 9 | GNOME settings and profile files | the settings and files phases (no module order: they follow the install phases) |
-| 10 | rig (opt-in: + tmux, omp, `ctmux`) | `rig` (100) |
+| 10 | the umbrella updates itself from its releases (user timer) | `autoupdate` (96) |
+| 11 | rig (opt-in: + tmux, omp, `ctmux`) | `rig` (100) |
 
-`ctmux` is installed by `rig activate` inside step 10 (a first-class rig tool, `tools.items.ctmux`) and, for a profile
+`ctmux` is installed by `rig activate` inside step 11 (a first-class rig tool, `tools.items.ctmux`) and, for a profile
 that wants it without rig, by the profile module `ctmux` (*Profile modules*), which runs the same `install.sh` of
 ctmux-cli; both end in ctmux's own installer, whose `--check` keeps them idempotent.
 
@@ -498,10 +505,12 @@ covers all of them; `tests/test_init_pipeline.py` fails when this table and a `m
 | `hyperdock` | 80 | submodule, link, toggle, settings (their own phases; the order is only the tie-break) | on |
 | `quicklook` | 85 | `packages` | on |
 | `thumbnailers` | 86 | `system` (user level, no root) | on |
+| `auto-dark` | 87 | `system` (a user timer, no root; *Auto dark mode*) | on |
 | `session-priority` | 87 | `system` (user level, no root) | on |
 | `gsconnect` | 90 | `packages` | off |
 | `allowlockedremotedesktop` | 91 | local extension link, toggle | off |
 | `autoheal` | 95 | `base` (a user timer, never root; *Reconcile and failover*, *Self-heal*) | off |
+| `autoupdate` | 96 | `system` (a user timer, no root; *Automatic updates*) | on |
 | `error-intercept` | 96 | `system` (user level, `root = false`; [`error-intercept.md`](error-intercept.md)) | off |
 | `rig` | 100 | `system` | off |
 
@@ -565,7 +574,8 @@ manual = "how the user completes the step a `system` installer reports as manual
   whose placeholder expands to nothing is not planned. `check` exits 0 = satisfied (a failing or missing
   check means "not satisfied"). An absolute `argv[0]` that does not exist yet (brew before its install ran,
   e.g. under `--no-sudo`) makes the post a manual step instead of a crash. `after` defaults to `"install"`
-  (the module's install actions: its apt batch, its steps, its system installer); a post never runs while
+  (the module's install actions: its apt batch, its steps, its system installer, whose read-only `check` is run
+  with the module's `[modules.<name>]` options in `UBUNTU_TWEAK_MODULE_CONFIG`, like the installer itself); a post never runs while
   what it waits for is unsatisfied. `unless_linked = [".bashrc", ...]` (`$HOME`-relative) drops the post
   from the plan when the profile's `files/` links one of those paths: the profile's own file is then the
   one that does the job (see *rc files* below).
@@ -669,6 +679,18 @@ unreachable user manager (no session bus) is an unmet fact (exit 3) for `check` 
 swappiness and zram are not changed without measurements. A tracker (localsearch) scope module was dropped: the schema's
 `ignored-directories-with-content` (`.git`) already skips repository trees, and the indexer already runs at nice 19 and the idle I/O class.
 Tests: `modules/session-priority/tests`.
+
+### Auto dark mode (`auto-dark`)
+
+Request 27, ticket #20: the light and dark mode follow sunset and sunrise, on after the first `apply`: a user-level `system`
+module (`root = false`, order 87) whose user timer switches `color-scheme` and the matching Yaru `gtk-theme`. Options
+`[modules.auto-dark]`; full spec: [auto-dark.md](auto-dark.md).
+
+### Automatic updates (`autoupdate`)
+
+Request 6, ticket #19: the umbrella follows its own releases and undoes one that fails: a user-level `system` module
+(`root = false`, order 96) whose user timer runs `autoupdate run`. Options `[modules.autoupdate]`; full spec:
+[autoupdate.md](autoupdate.md).
 
 ### Base modules
 
@@ -777,7 +799,7 @@ After doing one, run `ubuntu-tweak apply --commit` again.
 | `gh auth login` | `git-gh` | the GitHub token must not live in the repo or profile | store a token once: `keychain set <your token_ref>` (GNOME keyring; the item `[git] token_ref` names, no default), or run `gh auth login`; an expired or rejected token and an offline machine land here too |
 | git identity | `git-gh` | planned from the first source that knows it; only when none does: warned, not an error | set `[git] name` / `email` in `profile.toml`, or `git config --global user.name ...` |
 | login shell, `brew-prefix` / `brew-install` under `--no-sudo` | `zsh`, `brew` | they need root | run without `--no-sudo`, or `chsh -s /usr/bin/zsh`; a root-owned existing prefix: `sudo chown -R <user>:<group> /home/linuxbrew/.linuxbrew` |
-| `sudo` password | every `[sudo]` action | root actions ask on the terminal | answer the prompt of `sudo` once, up front (*Elevation*; the same password covers the whole run). Without a terminal (ssh without `-t`, an agent or a sandbox with `no_new_privs`) every user-level action still runs, the root actions are listed as the root remainder with the command to run from a normal terminal, and the exit code is 6; or use a temporary NOPASSWD sudoers file for the remote run and remove it afterwards (ticket #54) |
+| `sudo` password, on a fresh machine and for a remote or agent run | `scripts/bootstrap.sh` (its prerequisite `sudo apt-get`), then every `[sudo]` action of `init --commit` | root actions ask on the terminal; `--yes` / `--commit` is the consent to install and apply and skips only apt's own confirmation, never the password | **Local fresh machine:** run `sh scripts/bootstrap.sh --yes` (or `init --commit`) in an interactive terminal and answer the `sudo` prompt once, up front (*Elevation*; the same password covers the whole run, bootstrap's `apt-get` asks first, then `init` asks once more only if the ticket has lapsed). **Remote or agent run** (ssh without `-t`, an agent shell: no terminal to answer on): `sudo` fails with its own message (`a terminal is required`, `a password is required`) and `init --commit` still runs every user-level action, lists the root actions as the root remainder with the command to repeat from a normal terminal, and exits 6. To let the remote run finish, create a **temporary** NOPASSWD sudoers file from a terminal where you can type the password once: `echo "$USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/90-ubuntu-tweak-tmp && sudo chmod 0440 /etc/sudoers.d/90-ubuntu-tweak-tmp && sudo visudo -cf /etc/sudoers.d/90-ubuntu-tweak-tmp`, run `bootstrap.sh --yes` / `init --commit` remotely (strategy row 4 of *Elevation* then needs no prompt), and **remove it afterwards**: `sudo rm /etc/sudoers.d/90-ubuntu-tweak-tmp` (also when the run failed). It does not help inside a `no_new_privs` sandbox (row 2: nothing can use sudo there; run from a normal terminal instead). Without sudo at all: `init --commit --no-sudo` skips the root actions and lists them (ticket #54) |
 | user manager unreachable, or a foreign override of a setting | `session-priority` | the module reloads the user manager and reads the kernel's cgroup files back; without a session bus (ssh without a login session, a sandbox) it cannot, and an override by another drop-in or `set-property` survives a reload | run `systemctl --user daemon-reload` from the desktop session; if a value still differs, `systemctl --user cat session.slice org.gnome.Shell@ubuntu.service` shows the overriding drop-in |
 | `ssh-server` lock-out guard | `ssh-server` | `password_auth = false` with no key would lock you out | add a public key to `~/.ssh/authorized_keys` (`ssh-copy-id`) |
 | FileVault volume, or the kernel module under Secure Boot | `disks` | an encrypted APFS volume needs a password no unit can type and the module never stores; a DKMS module needs a signing key enrolled with a reboot | mount it by hand (`apfs-fuse -r <password> <device> <dir>`); or `sudo mokutil --import /var/lib/shim-signed/mok/MOK.der`, reboot, confirm; or keep the default `driver = "fuse"` (*Disks*) |
@@ -794,140 +816,13 @@ After doing one, run `ubuntu-tweak apply --commit` again.
 | docker, the nvidia toolkit or a valid daemon.json missing | `docker-daemon` | the module configures docker, it does not install it, and never overwrites a daemon.json that is not a JSON object | add `docker.io` (or docker-ce via the `apt-sources` docker repository) and, for `nvidia_runtime = true`, `nvidia-container-toolkit` to `packages.toml`; fix a broken `/etc/docker/daemon.json` by hand; then run `apply` again |
 | The Firefox snap while root is unavailable | `firefox-snap-absent` | `snap remove firefox` needs root; the rootless run only removes the stale launcher | `ubuntu-tweak apply --only firefox-snap-absent --commit` (as your normal user: it asks for sudo itself, so your profile is found; no `--purge`, a snapshot is kept even with automatic snapshots off; `snap saved` lists it) (*`docs/specs/firefox-snap-absent.md`*) |
 | missing `python3` | `rig`, `dotfiles` | their installers need it (it ships with Ubuntu) | `sudo apt-get install -y python3` |
+| user systemd manager not reachable | `auto-dark`, `autoupdate` | their timers are `systemctl --user` units, and an ssh session without a desktop login has no user manager to enable them in | run `ubuntu-tweak apply --commit` again from a desktop login session |
 
 ### Finish (`finish`): the human-only steps in one command
 
-Request 24 (23 Oct 2026, Telegram, verbatim): «Если тебе нужны какие-то мои действия — всё подготовь, чтобы я очень
-легко смог это сделать». Everything in *Manual steps* is spread over several modules, the closing block of `apply`
-and the profile's own notes. `ubuntu-tweak finish` is the one list of what is **still** left on this machine, in
-the order it can be done, and it runs the machine parts of each step itself.
-
-`ubuntu-tweak finish [--step ID] [--yes] [--dry-run]` (the profile installs it as `finish-setup`, with a desktop
-launcher, see the profile's `files/`). Steps come from two places:
-
-- the built-in **`apply`** step: the root work (`ubuntu-tweak apply --commit`, which asks for the sudo password once
-  itself; `finish` never reads a password), always first;
-- `[[finish]]` tables of the enabled modules, the engine's and the profile's (a disabled module contributes none),
-  ordered by the module's `order`, then its name, then file order. `--only` is refused (a module filter would
-  drop the `apply` step that others require): `--step ID` walks one step and the steps it requires.
-
-```toml
-[[finish]]                       # in modules/<name>/module.toml or <profile>/modules/<name>/module.toml
-id = "icloud-signin"             # required, unique over all modules
-title = "Sign in to iCloud"      # required; title_ru / why_ru / action_ru are used with --lang ru
-why = "Apple ID, password and the 2FA code are yours to type; nothing here stores them"       # required
-action = "Type the Apple ID password, then the code from your other Apple device"             # required: what you do
-check = ["./finish", "icloud-signin", "check"]   # required: exit 0 = done; read-only, no prompt, fast
-prepare = ["./finish", "icloud-signin", "prepare"]   # optional machine part before the human one; non-zero = failed
-run = ["passwords-app", "signin"]    # optional: the interactive command, it owns the terminal
-gate = ["./finish", "icloud-signin", "gate"]   # optional: empty stdout = go; any output = wait (shown as the reason)
-requires = ["apply"]             # optional: step ids that must have finished first (settled or done, see below)
-optional = false                 # an optional step never keeps the exit code at 3
-reapply = false                  # true: once this step is done `apply` has more root work and runs once more
-```
-
-An argv whose first element starts with `./` runs from the module's directory (`finish` itself runs a script of
-the module next to `module.toml`; the profile's own modules work the same), any other first element is looked up
-on `PATH`. Every command gets `UBUNTU_TWEAK_MODULE_CONFIG` (the module's `[modules.<name>]` options as JSON, as for
-system modules), `UBUNTU_TWEAK_LANG` (`ru` or `en`) and `UBUNTU_TWEAK_FINISH_DRY_RUN=1` under `--dry-run`. The step texts
-are written by the module author in `title` / `title_ru` and so on; the missing `_ru` falls back to English. A
-command never prints a secret (the session log masks the usual ones anyway). `check` and `gate` run without a terminal
-and within 60 seconds. `prepare` and `run` have no time limit and show their output as it comes. `run` owns the terminal
-(the interactive part: it is not logged, as a child's own prompt never is). `prepare` is the machine part and needs no
-keyboard: it is a child with pipes like any other (*Session log*, child output), so its output reaches the screen and the
-session log, and when it fails the step's reason is the **last non-empty line it printed** (`exit code N` only when it
-printed nothing): a script says why it failed in its last line. Its stderr is merged into the stdout pipe (one stream, so
-"last" is the child's own order; the screen and the log then show its stderr lines without the `! ` prefix), and that line
-is masked like the log (a key fragment is hidden by the PEM block it belongs to) and stripped of escape sequences.
-
-A command inherits `finish`'s own environment. A shell that was started before the graphical login (a tmux server started
-at boot, SSH, cron) has no `DISPLAY` / `WAYLAND_DISPLAY`, so a step that opens a browser or a login window would fail
-there, sometimes silently. When the inherited environment has neither, `finish` fills `DISPLAY`, `WAYLAND_DISPLAY`,
-`XAUTHORITY`, `XDG_SESSION_TYPE` and `XDG_RUNTIME_DIR` (where the Wayland socket is) from `systemctl --user show-environment` (the user's systemd manager knows the
-session): only the ones that are not set already, nothing at all when the manager has no display or `systemctl` fails
-(`ubuntu_tweaks/graphical_env.py`), values that systemd quotes (`$'...'`, a path with a space) decoded. `finish` puts them
-into its own environment, so every step command and the child `apply` get them: no module has to import the session itself.
-
-State of a step, decided by the commands alone: **done** (`check` exits 0), **pending** (it does not), **wait** (a
-`gate` printed something: it says plainly `WAIT` and why, and the step is not run), **blocked** (a `requires` step
-has not finished, see below) and, after a run, **failed** (the `prepare` or `run` command failed, or `check` still
-fails). `requires` means *the other step has finished*, not *the other step is done*: a required step is satisfied when
-its check passes or when it is **settled**, i.e. it ran to its end and nothing is left that only another run could do.
-Only the built-in `apply` step can be settled without being done (below); every other step is settled exactly when it
-is done. The built-in `apply` step is **done** when no root action is left that `apply` could still do and the last
-finished journal run has no failed or deferred item (*Reconcile and failover*); a root action that run reported as
-`manual` waits for a person (another finish step says what to do) and does not count, so a root module that waits for
-the AMO key cannot keep the step that has to come first pending for ever. It is **settled** when the last journal run
-is finished (not interrupted) and every root action still in the live plan is one that run reported (`failed`,
-`blocked` or `manual`): nothing is left that no run attempted. A `deferred` action (root was not obtained, exit 6) is
-work a run with root still has to do, so it never settles. A settled `apply` whose own `gate` says wait does not satisfy
-`requires` either (the steps behind it stay blocked until the gate lets it run again). It stays unsettled when `apply`
-never ran, was
-interrupted, or root work remains that the last run did not report. So a failed module (a polkit action refused, an apt
-repository that does not update) keeps the `apply` step not done, with the step shown as failed and the problem list
-below, but does not keep the steps that require `apply` (the passwords-app sign-in, the Firefox steps, hyperdock) from
-starting: they are independent of that module and their own `check` says whether they can proceed. The plan cannot see
-that the key has since made that action possible, so a step with `reapply = true` sends `apply` back to *pending* (and
-unsettled) once it is done; that debt is kept in `finish-state.json` next to the run journal until `apply` has run
-without a problem, so quitting before it or a failing `apply` cannot lose it. The `gate` of `apply`
-comes from `[finish.apply]` in `profile.toml` / `machine.toml`:
-
-```toml
-[finish.apply]
-gate = ["gh", "pr", "list", "--repo", "alex-mextner/hyperdock", "--state", "open", "--json", "number,title", "--jq", ".[] | \"#\\(.number) \\(.title)\""]
-gate_why = "the dock code the apply links must be released first"      # and gate_why_ru
-```
-
-A gate that cannot run (non-zero exit, command not found) is **wait** with the error line: never a silent go.
-
-`apply --commit` ends with a non-zero exit when it did not converge: 7 (*PARTIAL*: an action failed or was blocked), 6
-(*NO_ROOT*: root could not be obtained and root actions were left) or 3 (*DRIFT*: the settings did not converge). The
-`apply` step does not treat that as a crashed command: right after the run `finish` prints, in the user's language, a
-plain explanation read from the last run journal (`run-journal.json`): for 7 how many items changed, failed and were
-blocked, every failed or blocked item with its module (the middle part of the `system-module|<module>|...` key; a
-failure that is not a module run is named by its description) and the first line of its cause (the journal already
-masks secrets; for a command failure the text after its last `exited with status N:` is the cause, clipped to 200
-characters), the exact retry `ubuntu-tweak apply --commit --only <module>` (the global flags the user gave are
-repeated; a failure that is not a module run says to run `ubuntu-tweak apply --commit`), and that the remaining steps
-go on and are finished with the `finish` command the summary names. For 6 it says root was not obtained, the root
-remainder was not applied and the command to run from a normal terminal; for 3 that the settings did not converge, to
-run `apply` again and that `ubuntu-tweak status` shows what differs. Any other non-zero code keeps the generic line
-(`The step's command exited with N`) and, when the session log path is known (`UBUNTU_TWEAK_SESSION_LOG`), names it. Exit
-130 (Ctrl-C) is *interrupted*, unchanged. The step is still not done after such a run: its failed detail says `apply`
-reported problems and that they are listed above, instead of an opaque exit number. Only a journal started after this
-`apply` was launched is read (a run that died before writing its own is never blamed for an older run's items); a
-command that failed without saying anything reads `exited with status N, no output` (the module's argv, which carries
-its options, is never shown); control characters of the journal text are dropped before printing; the module name in
-the retry command is shell-quoted.
-
-The profile's own steps (what belongs to no module, such as a chore on another host) are `[[finish.steps]]` in
-`profile.toml` and `machine.toml`, with the same keys; their `./` commands run from the profile directory and they
-come after every module's steps. The profile installs the launcher `finish-setup` and its desktop entry through
-`files/`, like any other file.
-
-`--dry-run` prints the checklist (state of every step, why, the exact action, the gate verdict) and runs only the
-read-only `check` and `gate` commands: no `prepare`, no `run`, no sudo; it exits 3 while a required step is not
-done. Without it `finish` walks the pending steps in order: shows the step (why, what you do) and waits: only Enter
-starts it, `s` skips it, `q` (or end of input) stops the walk, anything else is asked again, so a step with a sudo
-prompt behind it never starts on a stray `n` (`--yes`: no pause; optional steps are then left alone). It runs
-`prepare`, then `run`, then `check` again and prints `✓` or `✗`; after every step all states are recomputed (a later
-step may have become possible, a finished one may need running again: the AMO key makes `apply` pending once more).
-A step is tried at most twice per run. A `wait` or `blocked` step, and a step with neither `prepare` nor `run` (one
-you do on your own, such as logging out), is only listed. Ctrl-C inside a step's command goes to that command (it
-decides what it means); an exit of 130 ends the attempt, not the walk. `UBUNTU_TWEAK_FINISH_COMMAND` is the name the
-summary tells you to run again (the profile's launcher sets `finish-setup`); what the caller inherited as
-`UBUNTU_TWEAK_MODULE_CONFIG` or `UBUNTU_TWEAK_FINISH_DRY_RUN` is not passed on. A step that requires itself, or steps that require each other, are a configuration error (exit 2). The `apply`
-step runs through the session log like `update` does. Without a terminal on stdin nothing is run: the checklist is
-printed with a note that a terminal is needed (exit 3). The end prints what is done, what waits and the one command to run next. Exit 0: every required step is
-done; 3: a required step is pending, waiting, blocked or failed; usage errors are the usual 2. Re-running is always
-safe: done steps are only listed.
-
-| Step | Module | Why only you | What `finish` does itself |
-|---|---|---|---|
-| `apply` | built-in | the sudo password | the gate, then `ubuntu-tweak apply --commit` |
-| `icloud-signin` | `passwords-app` | Apple ID password, 2FA code, device passcode | probes what Apple answers to an init-only sign-in request for a fake id: `ec=-20970` means Apple accepts the client; `ec=-80045` means it refuses the client identity or the anisette data. On `-80045` it reinstalls the venv from the checkout, restarts the daemon and probes again, unless every installed copy of `passwords_app` already has exactly the files of the checkout's `src/passwords_app` (bytecode caches left out): then a reinstall would change nothing and it goes straight to the verdict; if that does not help it stops (exit 1) and says the refusal is either an old checkout or the anisette server (Dadoum/anisette-v3-server#61), not the installed venv. Every sign-in step asks GrandSlam for a token, continuing at the device passcode included, so none of them works while the refusal lasts. The probe goes through the anisette server **the sync service uses**: `PASSWORDS_APP_ANISETTE_URL` as the running `passwords-appd.service` sees it (its `/proc/<MainPID>/environ`, so drop-ins, `EnvironmentFile=` and values inherited from the user manager all count; a stopped or unreadable daemon falls back to the unit's `Environment=` from `systemctl --user show`, decoded the way systemd quotes it), else the installed package's own default; `finish`'s own environment is never consulted, so `prepare` agrees with the daemon about which server Apple has to accept (passwords-app#144: Apple refuses Android-ADI anisette, accepts Windows/macOS ADI). The URL may hold credentials: it reaches the probe in its environment, never on a command line, and is printed without user info and query. Every probe asks about a fresh made-up Apple ID, because Apple answers a name it was asked about about ten times with `ec=-20209` (locked), which is no verdict on the client. Then it runs `passwords-app signin --apple-id <apple_id option>` |
-| `amo-key` | `firefox` | the AMO API key belongs to the owner's Mozilla account | opens the AMO key page, asks for both halves with hidden input, stores them in the Secret Service, then the next `apply` signs the extension |
-| `firefox-backend-prompt` | `firefox-autologin` | the WebExtension-backend prompt only the owner can answer | starts Firefox through the module and waits until the extension is active |
+Request 24: `ubuntu-tweak finish [--step ID] [--yes] [--dry-run]` is the one list of the human-only steps still left on this
+machine, in the order they can be done, and it runs the machine parts of each step itself. Steps come from the built-in `apply`
+step, the `[[finish]]` tables of the enabled modules and the profile's own `[[finish.steps]]`. Full spec: [finish.md](finish.md).
 
 ### One command on a fresh machine
 
@@ -953,7 +848,7 @@ and says it is not cloned yet, and the *Manual steps* block lists the gh login i
 | Module | Kind | Notes |
 |---|---|---|
 | `hyperdock` | submodule `gnome-extensions/hyperdock` → `alex-mextner/hyperdock`, branch `mac-tahoe` | from today's `install.sh`: symlink, schemas, enable, Ubuntu Dock conflict, Magic Lamp retire, `dock.ini` (enforce), Screenshots stack seed, migration from `dash2dock-lite` |
-| `english-in-overview` | local `gnome-extensions/english-in-overview@ultra` | symlink, enable |
+| `english-in-overview` | local `gnome-extensions/english-in-overview@ubuntu-tweaks` | symlink, enable |
 | `quiet-notifications` | local `gnome-extensions/quiet-notifications@ubuntu-tweaks` | symlink, enable; on by default; app notifications (freedesktop and GTK daemon sources) are destroyed by an idle sweep as soon as they are neither the banner on screen nor queued, which includes ones that never get a banner (do-not-disturb, low urgency, the app's banners off, banner queue full); the calendar menu's message view ignores those sources; the Shell's own notifications keep the stock list; a banner the lock screen closes is queued again for after unlock and nothing is swept while locked; the first run after login purges the backlog in bulk; disabling restores the stock methods; when a Shell release has renamed a private member it patches, enable() logs one error naming it and patches nothing (`scripts/smoke-quiet-notifications.sh` runs that in a headless Shell). Turning it off takes `enabled = false` plus disabling the extension |
 | `memguard` | `system` | `modules/memguard/` already ships `install.sh`, the `swap-drain` units and the polkit rule; its manifest needs `install.sh --check`; per-machine (`enabled = false` on machines that do not want it). The desktop user is detected from `SUDO_USER` (else `PKEXEC_UID`), never a default name, and the installer writes it into the installed `/etc/memguard/memguard.toml`; the heavy-run options `heavy_gate`, `heavy_hook` and `heavy_locks` default to empty (off) |
 | `apple-hid-battery` | `system` (livepatch kernel module) | only for machines with Apple HID: `enabled = false` by default, a machine overlay enables it |
@@ -1012,8 +907,8 @@ without restating the shared ones. Every merged value remembers its layer (modul
 overlay), which is what `machine` prints.
 
 This replaces the earlier per-user `~/.config/ubuntu-tweaks/config.toml`: user overrides
-live in the profile, so they are versioned with the rest. The `[update]` table owned by #19
-lives in `profile.toml` as well.
+live in the profile, so they are versioned with the rest. The options of the `autoupdate` and `auto-dark` modules
+live in `[modules.<name>]` of `profile.toml` as well.
 
 #### `settings/**/*.ini`: settings bundles
 
@@ -1164,7 +1059,7 @@ the real file lives in the profile.
 
 ```toml
 [profile]
-description = "alex personal Ubuntu settings"
+description = "my personal Ubuntu settings"
 
 [modules.hyperdock]             # per-module override
 enabled = true
@@ -1174,8 +1069,15 @@ icon-size = "0.15"              # GVariant text, overrides the module's preset
 [modules.memguard]              # per machine: set in machines/<machine>/machine.toml
 enabled = false
 
-[update]                        # owned by #19
-channel = "release"
+[modules.autoupdate]            # releases by themselves (*Automatic updates*)
+channel = "release"             # release | main | off
+mode = "auto-apply"             # auto-apply | notify
+interval = "daily"              # hourly | daily | weekly | 6h | 30min | 2d, at least 30min
+
+[modules.auto-dark]             # light/dark by the sun (*Auto dark mode*)
+schedule = "auto"               # auto | manual | off
+latitude = 44.8                 # optional: where sunset is; else Night Light's position, else its hours
+longitude = 20.5
 
 [capture]                       # rules evaluated by `capture`
 exclude = ["/org/gnome/shell/app-picker-layout"]            # never captured
@@ -1389,7 +1291,8 @@ GitHub could not be asked), nothing is cached, and the run goes on with the modu
 and "none found" are cached. With no repository the header says `no dotfiles repository for <login> (looked
 for .files, dotfiles, .dotfiles, dot-files); only the modules apply` and how to create one.
 
-`gh` is never waited on for long: each `gh` call is capped at 15 s (a module check is killed at 60 s), an
+`gh` is never waited on for long: each `gh` call is capped at 15 s and the calls of one discovery share a 45 s budget
+([dotfiles-origin-check.md](dotfiles-origin-check.md)), an
 unreachable GitHub is cached for 60 s (one slow command, not every command), and the cache is keyed by gh's
 `hosts.yml` and by the token variables `GH_TOKEN` / `GITHUB_TOKEN` / `GH_ENTERPRISE_TOKEN` (hashed, never
 stored), so a new `gh auth login` or another account is never answered from the old cache.
@@ -1468,7 +1371,7 @@ and its Firefox extension), firefox-passkey-qr, rig and ctmux (installed by rig)
 
 ### The rig module
 
-Init step 10 (request 9; the name *Optional modules: rig, dotfiles* in requests 9 and 11 means this section and
+Init step 11 (request 9; the name *Optional modules: rig, dotfiles* in requests 9 and 11 means this section and
 *The dotfiles module*). `kind = "system"` with `root = false` (the installer runs as the user, no sudo, see
 *Service modules*), `enabled = false` by default, and switched on per machine in the profile:
 `machines/<host>/machine.toml`
@@ -1500,8 +1403,9 @@ when python3 is missing) and exit 10 for a needed manual step; options arrive as
   `uv-receipt.toml`, the install is complete as it is: the module needs neither a checkout nor `repo`, never
   fast-forwards or relinks anything, and runs `rig profile sync` / `rig activate` through that launcher. This is
   what stops the nightly autoheal from re-pointing an immutable `uv tool install hyper-rig` at a dirty checkout.
+- **The origin of an existing checkout is verified before anything is fetched** ([dotfiles-origin-check.md](dotfiles-origin-check.md)).
 - **Manual steps (exit 10):** no `repo` (`needs manual: set [modules.rig] repo ...`), a clone that fails (forge
-  credentials: `fj auth login` / `gh auth login`), a directory or file where the checkout or the symlink should
+  credentials: `fj auth login` / `gh auth login`), a checkout of another origin (above), a directory or file where the checkout or the symlink should
   go, a symlink at `~/.local/bin/rig` that is neither the checkout's `bin/rig` nor the uv launcher (broken, or
   another tool's: reported, never replaced; `--check` says drift), a profile conflict
   (`rig profile sync --take local|remote`). Anything else non-zero is a failure.
@@ -1554,6 +1458,8 @@ this machine (a mac `gpg.program`); only the git identity is read from `.gitconf
 | gh is missing, logged out or unreachable and no checkout is on disk | exit 10: `needs manual: not logged in to GitHub: run `gh auth login``; never a prompt | drift (exit 3) with the same text |
 | the checkout is another repository (`origin`), a regular file, a directory that is not a checkout, behind with local changes, diverged | exit 10, nothing is changed | drift |
 
+`--plan` says the same as `install.sh` for each of those rows ([dotfiles-origin-check.md](dotfiles-origin-check.md)).
+
 - **It never touches non-profile files itself.** The installer writes nothing in `$HOME` but the checkout and the
   one state file `~/.local/state/ubuntu-tweaks/dotfiles.json` (*Profile discovery*), links nothing, and
   fast-forwards only a tree without local changes; tests assert a `.zshrc` in the repository stays byte-identical
@@ -1564,8 +1470,7 @@ this machine (a mac `gpg.program`); only the git identity is read from `.gitconf
   module (the tool installs: `git`, `gh`), then the module's action, and no other action runs before it. Then it looks for the profile again (`identity.locate`), re-resolves the
   configuration, prints `profile: <dir> (cloned by this run)` and rebuilds the plan with it, so a profile that
   disables a module is honoured before that module runs, and one `init --commit` on a fresh machine applies the
-  settings too. No other system module triggers it. If the clone failed, the run ends as before, with the
-  manual step.
+  settings too. No other system module triggers it. The profile is adopted only when the `dotfiles` module itself ran to the end ([dotfiles-origin-check.md](dotfiles-origin-check.md)).
 - **`[modules.dotfiles] dir` wins.** A configured `dir` that holds a git checkout without a profile in it is
   still the module's directory: it is fast-forwarded, never cloned over.
 - Tests: `modules/dotfiles/tests/test_install.py` (a local git repository, a stub `gh` executable, throwaway
@@ -1831,7 +1736,7 @@ ubuntu-tweak show [--changed | --all] [--panel ID] [--format text|md|html] [--ou
   `по умолчанию` (shown only with `--all`, also for a user value equal to the default).
   `--changed` (default) lists changed and overridden keys; `--all` adds every key of every
   fixed-path schema (instances of relocatable schemas only when they have a user value).
-  `--panel ID` limits to one panel id (or `other`); an unknown id is invalid config (exit 2).
+  `--panel ID` limits to one panel id of `panels.toml` (or `other`); an unknown id is invalid config (exit 2).
 - **Explanation.** The hand-written text of `descriptions_ru.toml` (`[keys."<schema>"]`, `[[rule]]`
   families such as window sizes, per-application notification settings, the retired dash2dock-lite).
   A key without a hand-written text falls back to the schema's own `<summary>` marked
@@ -1842,19 +1747,23 @@ ubuntu-tweak show [--changed | --all] [--panel ID] [--format text|md|html] [--ou
   names the value 0: `никогда`); lists as one bullet per item; enum values as `nick — meaning`
   (`[enums."<schema>"."<key>"]`); colours `#rrggbb` (also `#rrggbbaa`, GDK 12-digit and `rgb()`) with a
   swatch in HTML; keybindings as `Super + ←`, `Ctrl + Alt + T`, `не назначено`, `отключено`; window
-  sizes `1200 × 800 пикс.`; Unix timestamps as UTC.
+  sizes `1200 × 800 пикс.`; Unix timestamps as UTC. Hardening of the report text: [cli-output-wording.md](cli-output-wording.md).
 - **Masking.** A key is shown as `скрыто` (nothing of its value is kept in the report, not even the
   raw text) when the capture rules class it secret/identity/hardware (`Rules.hard_exclude`, or a
   `skip` panel rule of those classes: gsconnect pairing, RDP key/cert, Wi-Fi identities, accounts)
   or when the capture secret scanner (`scan_value`) finds a token, key block, e-mail or LAN address
-  in the value. A hidden key shows only its key name (`…/tls-key`), because its directory can carry
+  in the user value, the override, the effective value or the schema default (the default column is
+  printed too). A hidden key shows only its key name (`…/tls-key`), because its directory can carry
   an identity (a device id, a connection uuid). Four or more instances of one relocatable key fold
-  into one row of `instance: value` lines (hidden instances: `скрыто`); the counts in the summary
-  are of the rows shown, after folding.
+  into one row of `instance: value` lines (hidden instances: `скрыто`); the row's status is the first
+  of `changed`, `override`, `default` among its instances, a row with at least one hidden instance
+  counts as hidden, and the counts in the summary are of the rows shown, after folding.
 - **Outside dconf**, as extra sections: *Файлы настроек* (default applications from
-  `mimeapps.list`, monitors from `monitors.xml` without serial numbers, autostart entries by name
-  and enabled/disabled state, never their commands), *Время, язык и клавиатура*
-  (`timedatectl show`, `localectl status`), *Пакеты* (counts only: apt total, apt manual, snap) and
+  `mimeapps.list`, monitors from `monitors.xml` without serial numbers (an absent or non-finite
+  refresh rate is left out), autostart entries by name
+  and enabled/disabled state from the `[Desktop Entry]` group only, never their commands), *Время, язык и клавиатура*
+  (`timedatectl show`, `localectl status` with the `LC_*` lines that continue `System Locale`),
+  *Пакеты* (counts only: apt total, apt manual, snap) and
   *Модули ubuntu-tweaks* (`list` data; local runs only). A missing tool or file is `нет данных`.
 - **Formats.** `text` (default) and `md` go to stdout unless `--output` is given; `html` is one
   self-contained file written to `--output`, default `/tmp/ubuntu-tweak-show-<machine>.html`
@@ -1869,7 +1778,8 @@ ubuntu-tweak show [--changed | --all] [--panel ID] [--format text|md|html] [--ou
   descriptions and masking rules are the *local* machine's, so a key whose schema only exists on
   the remote shows as raw GVariant text; the module section is omitted. The report label is the
   `--machine` name when given, else the ssh host. A target that starts with `-` or contains
-  whitespace is invalid config.
+  whitespace is invalid config, and `--ssh-option` without `--ssh` is invalid config too. When the
+  first probe fails, the error carries ssh's own stderr (one line, escaped, at most 300 characters).
 - **Code**: `ubuntu_tweaks/commands/show.py` (wiring), `ubuntu_tweaks/show/` (`collect`, `values`,
   `descriptions` + `descriptions_ru.toml`, `catalog`, `system`, `ssh`, `model`, `render`,
   `html_page`). Tests: `tests/test_show.py` (value formats, descriptions file, a `FakeBackend`
@@ -2266,7 +2176,7 @@ Request 14. Everything the CLI prints in an interactive terminal is **colored an
 commands piped or with `--plain` print the compact, byte-stable text that scripts and the golden tests
 read. All of it lives in one stdlib-only module, `ubuntu_tweaks/ui.py`: colors, badges, aligned text,
 wrapping and the sentences that status, apply and init share or translate (the wording table `ui._TEXT`,
-the per-kind reasons `ui._KIND_WHY`, the capture class help `ui.CAPTURE_CLASSES`). A command never
+the per-kind reasons `ui._KIND_WHY`). A command never
 hard-codes an escape sequence; the one-off description of a single command's table (`list`, `machine`,
 `bundles`, `doctor`, `update`) stays next to its renderer, in English, until ticket #58 moves it.
 
@@ -2315,8 +2225,8 @@ and ends with the same Manual steps block; `doctor` is a table of ✓/…/✗ ro
 needed; `update`, `list`, `machine`, `bundles`, `capture` (summary block colored, plus a legend of the
 skip classes), `show --format text`, `note`, `bundle-move` use the same colors and one-sentence
 explanations; errors are a red `✗ error` line with a cyan `fix:` hint where the exit code has a standard
-one. `--lang ru` translates the `status`, `apply` and `init` texts and every per-kind reason (the
-two tables are checked for the same keys by `tests/test_ui.py`); everything else stays English.
+one. `--lang ru` translates the interactive layout only; piped and `--plain` text, identifiers and the markdown `--report` stay
+English. What is translated and where the wording lives: [cli-output-wording.md](cli-output-wording.md).
 Covered by `tests/test_ui.py` (gating, helper goldens plain and ANSI, wrapping at 60/80/120 columns,
 the `status` layout against `tests/golden/status_explained.txt`, ANSI-stripped equals uncolored).
 
@@ -2588,7 +2498,7 @@ description = "MacBook backups (USB, APFS)"      # the comment above the fstab l
 mountpoint = "/mnt/mac-backups"   # default /mnt/<name>; allowed: below /mnt, /media/<you>, or "~/x" in the desktop user's home. Refused: those directories themselves, other homes, /var /root /etc /boot /usr /opt /srv /tmp /proc /sys /dev /run /snap, /
 read_only = true                  # true for ntfs, apfs, hfsplus, udf, iso9660 (a foreign OS owns the disk); false for the rest
 driver = "auto"                   # apfs: auto | fuse | kernel; ntfs: ntfs3 | ntfs-3g
-owner = "alex"                    # uid/gid for filesystems without POSIX owners (ntfs exfat vfat hfsplus udf iso9660 apfs); default the desktop user
+owner = "alice"                   # uid/gid for filesystems without POSIX owners (ntfs exfat vfat hfsplus udf iso9660 apfs); default the desktop user
 automount = true                  # x-systemd.automount: mounted on first access; false mounts at boot (still nofail)
 device_timeout = "10s"            # x-systemd.device-timeout: how long a missing disk delays anything
 idle_timeout = "5min"             # x-systemd.idle-timeout (unmount when idle); default unset
@@ -2667,7 +2577,7 @@ Apple's volumes: nothing here needs to change them, and a write bug would destro
 invalid config (`apfs-fuse cannot write`). A FileVault-encrypted volume is detected with `apfsutil` (`FileVault: Yes`) and
 ends as `needs manual` (exit 10) after the entry is written: the module never stores or asks for a password.
 
-`apfs-fuse` shows the volume root as the directory `root` (and a `private-dir`): the `backups` volume of `ubuntu-pc` is
+`apfs-fuse` shows the volume root as the directory `root` (and a `private-dir`): a `backups` volume is
 `/mnt/mac-backups/root/...`; the kernel module shows the volume root itself.
 
 **Capture.** The `disk` adapter of the coverage scanner (`ubuntu_tweaks/adapters/disks.py`) lists the block devices that
@@ -2850,7 +2760,7 @@ machine's `hci0` the step prints `local adapter(s) found: hci0 - nothing to do`;
   ```
 
   The installer's package, build and install steps were run on a stock Ubuntu 26.04.1 root in an unprivileged
-  `bwrap` (no systemd session); the session-bound steps were verified on `ubuntu-pc`.
+  `bwrap` (no systemd session); the session-bound steps were verified on a real desktop session.
 - *Preview*: the module's `plan` is the installer's `--dry-run` output (every command, `sudo` marked, the
   token never printed), indented under the action.
 - *Run*: only through the installer's own bypass: `passkey-qr --yes [--remove-snap] install`
@@ -3049,8 +2959,11 @@ gh finds none, `init` says so and applies the modules only. `scripts/bootstrap.s
 - **`auto` is a class, not silence**: keys an app or the Shell registers by itself (ids, ordering
   lists) are not choices; dropping them quietly would hide what capture decides, so they get their
   own counted section and a one-line way back (`[capture] include`).
-- **Auto-apply is off until #19**: `apply` enforces and must not overwrite live tweaks the
-  user has not seen.
+- **Release auto-apply is on, and so is its safety net.** `autoupdate` applies a new release by itself
+  (request 6: «автоматически бесшовно»), unattended and without root (`apply --commit --no-sudo`), and rolls back a
+  release whose apply fails. The cost is that an unattended `apply` re-enforces what the profile declares over
+  live tweaks made since: `[modules.autoupdate] mode = "notify"` is the cautious setting, `channel = "off"` the
+  switch, and `capture` is how a live tweak is kept first.
 - **The hyperdock uuid is read from `metadata.json`**: the umbrella works before and after
   hyperdock#3; the migration covers the switch.
 - **Dev clone remotes**: in `~/xp/dash2dock-lite`, `origin` is `alex-mextner/hyperdock` (so recorded reviews
@@ -3081,9 +2994,10 @@ gh finds none, `init` says so and applies the modules only. `scripts/bootstrap.s
 
 ## Out of scope here (tickets)
 
-- Login-time or scheduled auto-apply and release-channel auto-update: [#19](https://github.com/alex-mextner/ubuntu-tweaks/issues/19)
-  (opt-in user-level systemd timer, default off).
-- `ego` source kind and auto dark mode: [#20](https://github.com/alex-mextner/ubuntu-tweaks/issues/20).
+- Login-time `apply` without a release: the opt-in `autoheal` module.
+- The `ego` source kind (an extension from extensions.gnome.org by uuid) stays reserved; the auto dark mode of
+  [#20](https://github.com/alex-mextner/ubuntu-tweaks/issues/20) is the `auto-dark` module (*Auto dark mode*), which
+  needs no extension and so no re-login.
 - Tests, checks, hooks and CI beyond what the profile work needs: [#18](https://github.com/alex-mextner/ubuntu-tweaks/issues/18).
 - Window overview as its own repo: [#17](https://github.com/alex-mextner/ubuntu-tweaks/issues/17).
 - Secrets sync (keyring, SSH keys, tokens): never in the profile. A separate mechanism

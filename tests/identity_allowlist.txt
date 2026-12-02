@@ -8,10 +8,10 @@
 
 .gitmodules | project reference: URL of the bundled hyperdock extension (a submodule)
 README.md | project reference: the project's own repository URL and the bundled hyperdock extension
+docs/specs/finish.md | project reference: moved verbatim out of ubuntu-tweak-cli.md; the hyperdock repository named in the sample finish gate
 docs/specs/mac-dock.md | project reference: issue links, the hyperdock repository, verbatim requests
 docs/specs/ubuntu-tweak-cli.md | project reference: the project's issue links; tool reference: author-published tools; verbatim requests
-gnome-extensions/english-in-overview@ultra/metadata.json | live extension uuid, kept on purpose: renaming it needs a migration (ticket for a neutral uuid)
-modules/english-in-overview/module.toml | path of the extension directory named by its live uuid (see metadata.json)
+modules/english-in-overview/module.toml | legacy extension uuid named by its [[migrations]] entry: it must match the id live machines still have enabled
 modules/firefox-autologin/firefox-autologin | tool reference: the passwords-app extension id
 modules/firefox-passkey-qr/firefox-passkey-qr | tool reference: the firefox-passkey-qr upstream pull request cited in a message
 modules/firefox-passkey-qr/module.toml | tool reference: default [source] repo of firefox-passkey-qr
@@ -25,7 +25,5 @@ modules/passwords-app/module.toml | tool reference: default [source] repo of pas
 modules/passwords-app/passwords-app | tool reference: passwords-app's bus name, object path, native host and extension id
 modules/passwords-app/tests/test_passwords_app.py | tool reference: the same identifiers in expectations
 scripts/bootstrap.sh | project reference: default URL of the project's own repository
-scripts/integration.sh | live extension uuid of english-in-overview (see its metadata.json)
 ubuntu_tweaks/panels.toml | tool reference: dconf path of passwords-app's settings, a panel rule
 ubuntu_tweaks/show/descriptions_ru.toml | tool reference: explanations of passwords-app's settings keys
-tests/golden/init_empty_machine.txt | tool reference: the default [source] repo URLs of passwords-app and firefox-passkey-qr shown in the init preview

@@ -44,12 +44,6 @@ _BADGE = {
     Coverage.EXCLUDED: "info",
     Coverage.TRACKED: "ok",
 }
-_MEANING = {
-    Coverage.TRACKED: "declared in the profile and reconciled by `apply`, or owned by a module",
-    Coverage.EXCLUDED: "deliberately not tracked, with a written reason (cache, state, generated, machine-bound)",
-    Coverage.SECRET: "credentials: kept in the keychain, never in the profile; only their existence is reported",
-    Coverage.UNTRACKED: "configuration nobody declared: track it, exclude it with a reason, or remove it",
-}
 
 
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -108,7 +102,8 @@ def counts(findings: Sequence[Finding]) -> Totals:
 
 
 def summary_text(counted: Totals) -> str:
-    """``N untracked (M ticketed), S secret, E excluded, T tracked``; the ticketed note only when one exists."""
+    """``N untracked (M ticketed), S secret, E excluded, T tracked``; the ticketed note only when one exists. The
+    class names are the ones ``coverage`` accepts, so they stay as they are in every language."""
     parts: list[str] = []
     for kind in ORDER:
         note = f" ({counted.ticketed} ticketed)" if kind is Coverage.UNTRACKED and counted.ticketed else ""
@@ -121,13 +116,11 @@ def summary_plain(counted: Totals) -> str:
 
 
 def summary_rich(totals: Totals) -> list[str]:
+    text = f"{ui.t('coverage.head')}: {summary_text(totals)}"
     if totals.open:
-        head = ui.wrap(f"coverage: {summary_text(totals)}", first=f"{ui.symbol('need')} ", names=("yellow", "bold"))
-        return [
-            *head,
-            *ui.wrap("`ubuntu-tweak coverage` lists them; `--propose` shows what capture would add", indent=2),
-        ]
-    return ui.wrap(f"coverage: {summary_text(totals)}", first=f"{ui.symbol('ok')} ", names=("green", "bold"))
+        head = ui.wrap(text, first=f"{ui.symbol('need')} ", names=("yellow", "bold"))
+        return [*head, *ui.wrap(ui.t("coverage.open_help"), indent=2)]
+    return ui.wrap(text, first=f"{ui.symbol('ok')} ", names=("green", "bold"))
 
 
 def _what(finding: Finding) -> str:
@@ -172,9 +165,9 @@ def _rich(ctx: Context, findings: Sequence[Finding], shown: Sequence[Finding], c
 
     totals = counts(findings)
     lines = [*reconcile.header_lines(ctx, "coverage"), "", *summary_rich(totals), ""]
-    lines += [ui.heading("Classes")]
+    lines += [ui.heading(ui.t("coverage.classes"))]
     for kind in ORDER:
-        lines += ui.wrap(f"{kind.value}: {_MEANING[kind]}", indent=2)
+        lines += ui.wrap(f"{kind.value}: {ui.t(f'coverage.meaning.{kind.value}')}", indent=2)
     every = _by_adapter(findings)
     with_tickets = any(finding.ticket for finding in shown)
     for adapter, members in _by_adapter(shown).items():
@@ -194,9 +187,12 @@ def _rich(ctx: Context, findings: Sequence[Finding], shown: Sequence[Finding], c
             )
             for finding in members
         ]
-        lines += ui.table(("CLASS", "ITEM", *(("TICKET",) if with_tickets else ()), "WHAT"), rows)
+        headers = (ui.t("coverage.col.class"), ui.t("coverage.col.item"))
+        headers += (ui.t("coverage.col.ticket"),) if with_tickets else ()
+        lines += ui.table((*headers, ui.t("coverage.col.what")), rows)
     if not shown:
-        lines += ["", "  " + ui.style(f"no {chosen.value} items" if chosen else "nothing found", "dim")]
+        nothing = ui.t("coverage.none_of", name=chosen.value) if chosen else ui.t("coverage.none")
+        lines += ["", "  " + ui.style(nothing, "dim")]
     return "\n".join(lines)
 
 

@@ -20,7 +20,7 @@ carrier: every badge has a symbol and a word (``✓ ok``, ``! apply``, ``✗ err
 
 Public API: ``configure``, ``cli_flags``, ``color_enabled``, ``rich``, ``width``, ``style``, ``symbol``,
 ``badge``, ``heading``, ``section``, ``kv``, ``table``, ``wrap``, ``legend``, ``progress``, ``command``,
-``say``, ``format_error``, ``decorate``, ``capture_class_help``, ``t`` (localized text), ``kind_why``,
+``say``, ``format_error``, ``decorate``, ``t`` (localized text), ``local`` (``t`` for both layouts), ``kind_why``,
 ``visible_len``, ``pad``.
 """
 
@@ -39,6 +39,7 @@ LANG_ENV = "UBUNTU_TWEAK_LANG"  # the language of the explanations when --lang i
 ANSI = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33", "cyan": "36"}
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 MIN_WIDTH, MAX_WIDTH = 40, 120
+REASON_LIMIT = 80  # characters of a reason shown after an action or a report row
 
 
 @dataclass
@@ -120,6 +121,10 @@ def visible_len(text: str) -> int:
     return len(_ANSI_RE.sub("", text))
 
 
+def clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
 def style(text: str, *names: str, stream: TextIO | None = None) -> str:
     if not names or not text or not color_enabled(stream):
         return text
@@ -138,27 +143,29 @@ def _unicode(stream: TextIO | None = None) -> bool:
     return True
 
 
-# kind of badge -> (unicode symbol, ASCII symbol, word, color)
+# kind of badge -> (unicode symbol, ASCII symbol, color); the word next to it is the "badge.<kind>" wording
 _BADGES = {
-    "ok": ("✓", "v", "ok", "green"),
-    "need": ("!", "!", "apply", "yellow"),
-    "run": ("→", "->", "running", "cyan"),
-    "error": ("✗", "x", "error", "red"),
-    "manual": ("…", "~", "manual", "yellow"),
-    "extra": ("+", "+", "extra", "cyan"),
-    "info": ("i", "i", "info", "cyan"),
+    "ok": ("✓", "v", "green"),
+    "need": ("!", "!", "yellow"),
+    "run": ("→", "->", "cyan"),
+    "error": ("✗", "x", "red"),
+    "manual": ("…", "~", "yellow"),
+    "extra": ("+", "+", "cyan"),
+    "info": ("i", "i", "cyan"),
 }
 
 
 def symbol(kind: str, stream: TextIO | None = None) -> str:
-    glyph, ascii_glyph, _word, color = _BADGES[kind]
+    glyph, ascii_glyph, color = _BADGES[kind]
     return style(glyph if _unicode(stream) else ascii_glyph, color, "bold", stream=stream)
 
 
-def badge(kind: str, *, word: bool = True, stream: TextIO | None = None) -> str:
-    glyph, ascii_glyph, label, color = _BADGES[kind]
+def badge(kind: str, *, word: bool = True, label: str | None = None, stream: TextIO | None = None) -> str:
+    """Symbol and word in the badge's color; ``label`` replaces the stock word of the kind (a table that says
+    ``MISSING`` rather than ``error``)."""
+    glyph, ascii_glyph, color = _BADGES[kind]
     text = glyph if _unicode(stream) else ascii_glyph
-    return style(f"{text} {label}" if word else text, color, "bold", stream=stream)
+    return style(f"{text} {label or t('badge.' + kind)}" if word else text, color, "bold", stream=stream)
 
 
 def heading(text: str, *, stream: TextIO | None = None) -> str:
@@ -170,7 +177,7 @@ def command(text: str, *, stream: TextIO | None = None) -> str:
 
 
 def section(title: str, count: int | None, kind: str, *, stream: TextIO | None = None) -> str:
-    color = _BADGES[kind][3]
+    color = _BADGES[kind][2]
     label = title if count is None else f"{title} ({count})"
     return f"{symbol(kind, stream)} {style(label, color, 'bold', stream=stream)}"
 
@@ -220,12 +227,20 @@ def wrap(
     blank = " " * visible_len(lead)
     glued = accent.replace(" ", "\u00a0")
     pieces: list[str] = []
-    for paragraph in (glued + text).split("\n"):  # a message's own line breaks are kept
+    paragraphs = (glued + text).split("\n")  # a message's own line breaks are kept
+    # An indented later line (an installer's preview under its action) nests two columns under the first line
+    # and keeps its depth relative to the shallowest indented line, instead of carrying the producer's eight spaces.
+    depths = [len(p) - len(p.lstrip(" ")) for p in paragraphs[1:] if p.strip()]
+    shallowest = min((d for d in depths if d), default=0)
+    for number, paragraph in enumerate(paragraphs):
+        body = paragraph.lstrip(" ") if number else paragraph
+        depth = len(paragraph) - len(body) if number else 0
+        nested = blank + "  " + " " * (depth - shallowest) if depth else blank
         pieces += textwrap.wrap(
-            paragraph,
+            body,
             width=max(MIN_WIDTH, width() - 1),
-            initial_indent=blank,
-            subsequent_indent=blank,
+            initial_indent=nested,
+            subsequent_indent=nested,
             break_long_words=False,
             break_on_hyphens=False,
         ) or [blank]
@@ -254,11 +269,7 @@ def legend(*, stream: TextIO | None = None) -> list[str]:
     return lines
 
 
-_FIX_BY_EXIT = {
-    2: "check the file named above; `ubuntu-tweak machine` shows which files are read",
-    4: "`ubuntu-tweak list` shows the module names",
-    5: "nothing was written; remove the secret or the unsafe path named above and run again",
-}
+_FIX_EXIT_CODES = (2, 4, 5)  # the exit codes that have a generic hint ("fix.<code>" in the wording table)
 
 
 def format_error(message: str, exit_code: int, *, fix: str | None = None, stream: TextIO | None = None) -> str:
@@ -267,21 +278,28 @@ def format_error(message: str, exit_code: int, *, fix: str | None = None, stream
     if not rich(stream):
         return f"ubuntu-tweak: {message}"
     lines = [f"{badge('error', stream=stream)} {style(message, 'red', stream=stream)}"]
-    hint = fix or _FIX_BY_EXIT.get(exit_code)
+    hint = fix or (t(f"fix.{exit_code}") if exit_code in _FIX_EXIT_CODES else None)
     if hint:
-        lines.append(f"  {style('fix:', 'cyan', 'bold', stream=stream)} {style(hint, 'cyan', stream=stream)}")
+        lines.append(f"  {style(t('fix.label'), 'cyan', 'bold', stream=stream)} {style(hint, 'cyan', stream=stream)}")
     return "\n".join(lines)
 
 
 _DECORATIONS: dict[str, list[tuple[re.Pattern[str], tuple[str, ...]]]] = {
     "capture": [
         (re.compile(r"^(#{1,3} .*|= \d\. .*)$"), ("bold",)),
-        (re.compile(r"^(mode:|profile:|machine:|only:)"), ("dim",)),
+        (re.compile(r"^(mode:|profile:|machine:|only:|режим:|профиль:|машина:|только:)"), ("dim",)),
         (
-            re.compile(r"^(classes:|totals:|unmapped|at schema default|dconf user keys|files:|packages:|system:)"),
+            re.compile(
+                r"^(classes:|totals:|unmapped|at schema default|равны умолчанию|dconf user keys|files:|packages:|system:"
+                r"|классы:|итого:|без панели|по умолчанию|пользовательских ключей dconf|файлы:|пакеты:|система:"
+                r"|юниты:|переопределения keyfile:)"
+            ),
             ("cyan",),
         ),
-        (re.compile(r"^(secret findings in adopted items: [1-9].*)$"), ("red", "bold")),
+        (
+            re.compile(r"^(secret findings in adopted items: [1-9].*|секретных находок в принятых объектах: [1-9].*)$"),
+            ("red", "bold"),
+        ),
         (re.compile(r"^(nothing was committed.*|report written.*)$"), ("dim",)),
     ],
     "show": [
@@ -292,23 +310,6 @@ _DECORATIONS: dict[str, list[tuple[re.Pattern[str], tuple[str, ...]]]] = {
         (re.compile(r"^(\s+Сейчас:.*)$"), ("green",)),
         (re.compile(r"^(\s+По умолчанию:.*)$"), ("dim",)),
         (re.compile(r"^(\s{2}\S.*\[изменено вами\])$"), ("yellow", "bold")),
-    ],
-    "machine": [
-        (re.compile(r"^(modules:|settings bundles:|linked files:)$"), ("bold",)),
-        (re.compile(r"^(\s+)?(.*\(absent.*|.*missing.*|.*no such module.*)$"), ("yellow",)),
-        (re.compile(r"^\s{2}\S.*: enabled "), ("green",)),
-        (re.compile(r"^\s{2}\S.*: disabled "), ("dim",)),
-        (re.compile(r"^\s{4}\S"), ("dim",)),
-        (re.compile(r"^\s{2}[A-Z].*\.$"), ("dim",)),
-        (re.compile(r"^\s+\(none\)$"), ("dim",)),
-        (re.compile(r"^(machine|profile|overlay):"), ("cyan",)),
-    ],
-    "bundles": [
-        (re.compile(r"^(bundles of .*)$"), ("bold",)),
-        (re.compile(r"^(\s+NAME\s.*)$"), ("bold",)),
-        (re.compile(r"^(\s+inactive: .*)$"), ("yellow",)),
-        (re.compile(r"^(shadowed \(.*|duplicated \(.*)$"), ("yellow", "bold")),
-        (re.compile(r"^(CONFLICTS .*)$"), ("red", "bold")),
     ],
     "bundle": [
         (re.compile(r"^(# bundle .*)$"), ("bold",)),
@@ -432,12 +433,14 @@ _TEXT: dict[str, dict[str, str]] = {
         "section.modified": "Modified",
         "section.modified.what": "Present, but different from what is declared (a changed value, or a link replaced by a real file).",
         "section.modified.fix": "Fix: `apply --commit` overwrites it (files are backed up first). To keep your version instead, run `ubuntu-tweak capture` to copy it into the profile.",
+        "section.outlook": "What the modules do next",
         "section.extra": "Extra",
         "section.extra.what": "On this machine but declared nowhere. Reported only: ubuntu-tweak never removes anything and extras never make status fail.",
         "section.extra.fix": "Fix: declare it (`ubuntu-tweak capture`) or ignore it.",
         "section.manual": "Manual",
         "section.manual.what": "Things ubuntu-tweak cannot decide or do for you.",
         "section.manual.fix": "Fix: do each step yourself; the line says how.",
+        "section.extra.not_checked": "not checked: with --only status looks at the named modules only, and an extra item belongs to no module.",
         "none": "none",
         "group.general": "profile and system",
         "verdict.sync_manual": "in sync, but {n} item(s) need your attention (see Manual below)",
@@ -466,8 +469,8 @@ _TEXT: dict[str, dict[str, str]] = {
         "commit.changed": "{n} changed",
         "commit.manual": "{n} need you",
         "commit.skipped": "{n} skipped (--no-sudo)",
-        "commit.rerun": "Run `ubuntu-tweak status` to confirm: it should exit 0.",
-        "commit.rerun_pending": "`ubuntu-tweak status` will still list the skipped and manual items until you have done them.",
+        "commit.rerun": "Run `{command}` to confirm: it should exit 0.",
+        "commit.rerun_pending": "`{command}` will still list the skipped and manual items until you have done them.",
         "manual.title": "Manual steps",
         "manual.what": "What is left for you. Each line says how to finish it.",
         "skipped.title": "Skipped: needs root but --no-sudo was given",
@@ -542,6 +545,136 @@ _TEXT: dict[str, dict[str, str]] = {
         "stall.quiet": "step '{step}' looks stuck: no output and no CPU for {seconds} s.",
         "stall.quiet_hint": "It may just be slow: wait. A step that is quiet by nature can say so with stall_seconds in its module.toml or {env}. Ctrl-C stops this run, and the next run continues at this same step.",
         "heartbeat": "  … {step} (still running, {time})",
+        "module.options": "options: {names}",
+        "module.more_lines": "… {n} more line(s); `ubuntu-tweak apply --only {module}` shows them all",
+        "module.run": "run {module}: {command}",
+        "module.preview_manual": "(needs a manual step first; `apply --commit` says which)",
+        "module.preview_failed": "(preview unavailable: {detail})",
+        "badge.ok": "ok",
+        "badge.need": "apply",
+        "badge.run": "running",
+        "badge.error": "error",
+        "badge.manual": "manual",
+        "badge.extra": "extra",
+        "badge.info": "info",
+        "fix.label": "fix:",
+        "fix.2": "check the file named above; `ubuntu-tweak machine` shows which files are read",
+        "fix.4": "`ubuntu-tweak list` shows the module names",
+        "fix.5": "nothing was written; remove the secret or the unsafe path named above and run again",
+        "doctor.intro": "Checks the tools ubuntu-tweak and your enabled modules need to run.",
+        "doctor.col.state": "STATE",
+        "doctor.col.tool": "TOOL",
+        "doctor.col.why": "WHY IT IS NEEDED",
+        "doctor.state.ok": "ok",
+        "doctor.state.missing": "MISSING",
+        "doctor.state.planned": "planned",
+        "doctor.apt": "apt package {apt}",
+        "doctor.planned": "`init`/`apply` installs it (module {module})",
+        "doctor.by.cli": "the CLI",
+        "doctor.by.settings": "settings",
+        "doctor.by.git": "submodules, update",
+        "doctor.by.schemas": "extension schemas",
+        "doctor.by.module": "module {name}",
+        "doctor.all_present": "All requirements are present.",
+        "doctor.n_missing": "{n} missing.",
+        "doctor.install_with": "Install them with:",
+        "doctor.this_runs": "(this runs: sudo apt-get install -y {packages})",
+        "doctor.after": "After install:",
+        "doctor.would_install": "{command} --commit would first install: sudo apt-get install -y {packages}",
+        "doctor.no_sudo": "Not installing {packages} (--no-sudo). Later: sudo apt-get install -y {packages}",
+        "doctor.still_missing": "Still missing after install: {labels}",
+        "doctor.gi_missing": "{skipped} skipped: python3-gi is missing (install it first).",
+        "list.title": "ubuntu-tweak modules ({n})",
+        "list.intro": "A module is one tweak (an extension, a settings preset or a system installer). Enabled comes from the module default, overridden by profile.toml, then machine.toml.",
+        "list.kinds": "Kinds: system = installer script, builtin = settings only, local = extension in this repository, submodule = extension from a git submodule.",
+        "list.col.module": "MODULE",
+        "list.col.kind": "KIND",
+        "list.col.enabled": "ENABLED",
+        "list.col.source": "SOURCE",
+        "list.on": "on",
+        "list.off": "- off",
+        "list.settings_only": "(settings only)",
+        "list.profile_module": "profile module {where} ({run_as})",
+        "list.counts": "{on} enabled, {off} disabled",
+        "list.none": "No modules.",
+        "machine.title": "machine",
+        "machine.from_flag": "from --machine",
+        "machine.from_hostname": "from /etc/hostname",
+        "machine.overlay_label": "overlay",
+        "machine.present": "present",
+        "machine.profile_missing": "missing: module defaults only",
+        "machine.overlay_absent": "absent: shared profile only",
+        "machine.modules": "Modules",
+        "machine.modules.what": "Each module, whether it is on for this machine, and which layer decided: module default < shared profile < machine overlay.",
+        "machine.bundles": "Settings bundles",
+        "machine.bundles.what": "Groups of GNOME settings kept in the profile; for this machine an overlay key beats a shared one.",
+        "machine.files": "Linked files",
+        "machine.files.what": "Profile files that are symlinked into your home directory.",
+        "machine.lists": "Profile lists",
+        "machine.lists.what": "Packages, system settings and services; an overlay list is added to the shared one.",
+        "machine.layer.module": "module default",
+        "machine.layer.shared": "shared profile",
+        "machine.layer.overlay": "machine overlay",
+        "machine.enabled": "enabled",
+        "machine.disabled": "disabled",
+        "machine.no_module": "no such module",
+        "machine.bundle.both": "overlay over shared (key-level)",
+        "machine.bundle.overlay": "overlay",
+        "machine.bundle.shared": "shared profile",
+        "machine.files.summary": "{n} files: {shared} from the shared profile, {overlay} from the overlay",
+        "machine.files.shadowing": "the overlay replaces the shared file:",
+        "machine.files.full": "Full list: `ubuntu-tweak --plain machine`.",
+        "machine.list.shared": "shared",
+        "machine.list.overlay": "overlay",
+        "machine.list.both": "shared + overlay (lists unioned)",
+        "machine.list.none": "none",
+        "machine.files.none": "none",
+        "machine.options_more": "… {n} more option(s); `ubuntu-tweak --plain machine` shows them all",
+        "bundles.title": "settings bundles of {root} for machine {machine}",
+        "bundles.intro": "A bundle is a named group of GNOME settings that apply together; an overlay bundle (this machine only) beats a shared one key by key. `bundles --show NAME` prints the merged result.",
+        "bundles.col.name": "NAME",
+        "bundles.col.origin": "ORIGIN",
+        "bundles.col.keys": "KEYS",
+        "bundles.col.description": "DESCRIPTION",
+        "bundles.origin.shared": "shared",
+        "bundles.origin.overlay": "overlay",
+        "bundles.inactive": "does not apply here: {reason}",
+        "bundles.none": "(no bundles)",
+        "bundles.shadowed": "shadowed (an overlay key beats a shared one):",
+        "bundles.shadowed_by": "{key}: {shared} = {shared_value} shadowed by {overlay} = {overlay_value}",
+        "bundles.same_value": "(same value)",
+        "bundles.duplicated": "duplicated (same value in two bundles of one layer; warning):",
+        "bundles.duplicated_in": "{key}: {first} and {second}",
+        "bundles.conflicts": "CONFLICTS (different values in two bundles of one layer; apply refuses with exit 2):",
+        "bundles.conflict_in": "{key}: {first} = {first_value} vs {second} = {second_value}",
+        "update.preview": "(preview)",
+        "update.would_run": "would run in",
+        "update.plan_current": "Plan for the current checkout (computed before the pull; the pull may change it):",
+        "update.not_git_plan": "{root} is not a git checkout: nothing to pull, no submodules to update. Plan:",
+        "update.not_git_skip": "{root} is not a git checkout: skipping the pull and the submodule update.",
+        "update.step1": "Step 1/2: {commands}",
+        "update.step2": "Step 2/2: apply --commit with the updated code",
+        "scope.module": "(module {name})",
+        "submodule.extra": "submodule {path} is at {sha}, not the commit the umbrella records (dev work: apply never resets it, only `ubuntu-tweak update` moves it)",
+        "lastrun.interrupted": "Last run: interrupted before it finished; `ubuntu-tweak apply --commit` continues it",
+        "lastrun.stood_at": "stood at:",
+        "lastrun.header": "Last run (`{command}`, exit {code}): {n} item(s) did not converge",
+        "lastrun.status.failed": "failed",
+        "lastrun.status.blocked": "blocked",
+        "lastrun.status.deferred": "deferred",
+        "coverage.head": "coverage",
+        "coverage.open_help": "`ubuntu-tweak coverage` lists them and explains each class; `--propose` shows what capture would add",
+        "coverage.classes": "Classes",
+        "coverage.meaning.tracked": "declared in the profile and reconciled by `apply`, or owned by a module",
+        "coverage.meaning.excluded": "deliberately not tracked, with a written reason (cache, state, generated, machine-bound)",
+        "coverage.meaning.secret": "credentials: kept in the keychain, never in the profile; only their existence is reported",
+        "coverage.meaning.untracked": "configuration nobody declared: track it, exclude it with a reason, or remove it",
+        "coverage.col.class": "CLASS",
+        "coverage.col.item": "ITEM",
+        "coverage.col.ticket": "TICKET",
+        "coverage.col.what": "WHAT",
+        "coverage.none_of": "no {name} items",
+        "coverage.none": "nothing found",
     },
     "ru": {
         "header.machine": "машина",
@@ -563,12 +696,14 @@ _TEXT: dict[str, dict[str, str]] = {
         "section.modified": "Изменено",
         "section.modified.what": "Есть, но отличается от заявленного (другое значение или ссылка заменена файлом).",
         "section.modified.fix": "Исправление: `apply --commit` перезапишет (файлы сначала копируются в бэкап). Чтобы сохранить свой вариант, выполните `ubuntu-tweak capture`.",
+        "section.outlook": "Что модули сделают дальше",
         "section.extra": "Лишнее",
         "section.extra.what": "Есть на машине, но нигде не заявлено. Только отчёт: ничего не удаляется, status из-за этого не падает.",
         "section.extra.fix": "Исправление: заявите это (`ubuntu-tweak capture`) или проигнорируйте.",
         "section.manual": "Вручную",
         "section.manual.what": "То, что ubuntu-tweak не может решить или сделать за вас.",
         "section.manual.fix": "Исправление: выполните шаг сами, в строке написано как.",
+        "section.extra.not_checked": "не проверялось: с --only status смотрит только указанные модули, а лишнее не относится ни к одному модулю.",
         "none": "нет",
         "group.general": "профиль и система",
         "verdict.sync_manual": "синхронно, но {n} пунктов требуют вашего внимания (см. «Вручную» ниже)",
@@ -597,8 +732,8 @@ _TEXT: dict[str, dict[str, str]] = {
         "commit.changed": "изменено: {n}",
         "commit.manual": "ждут вас: {n}",
         "commit.skipped": "пропущено: {n} (--no-sudo)",
-        "commit.rerun": "Проверьте `ubuntu-tweak status`: должен вернуть 0.",
-        "commit.rerun_pending": "`ubuntu-tweak status` всё ещё покажет пропущенные и ручные пункты, пока вы их не выполните.",
+        "commit.rerun": "Проверьте `{command}`: должен вернуть 0.",
+        "commit.rerun_pending": "`{command}` всё ещё покажет пропущенные и ручные пункты, пока вы их не выполните.",
         "manual.title": "Ручные шаги",
         "manual.what": "Что осталось сделать вам. В каждой строке написано как.",
         "skipped.title": "Пропущено: нужен root, а указан --no-sudo",
@@ -673,6 +808,136 @@ _TEXT: dict[str, dict[str, str]] = {
         "stall.quiet": "шаг «{step}» не выводит ничего и не использует процессор уже {seconds} с.",
         "stall.quiet_hint": "Возможно, он просто медленный: подожди. Если шаг по природе тихий, задай stall_seconds в его module.toml или {env}. Ctrl-C остановит этот запуск, а следующий продолжит с этого же шага.",
         "heartbeat": "  … {step} (идёт, {time})",
+        "module.options": "параметры: {names}",
+        "module.more_lines": "… ещё строк: {n}; `ubuntu-tweak apply --only {module}` покажет все",
+        "module.run": "запустить {module}: {command}",
+        "module.preview_manual": "(нужен ручной шаг; `apply --commit` скажет, какой)",
+        "module.preview_failed": "(предпросмотр недоступен: {detail})",
+        "badge.ok": "ok",
+        "badge.need": "сделать",
+        "badge.run": "идёт",
+        "badge.error": "ошибка",
+        "badge.manual": "вручную",
+        "badge.extra": "лишнее",
+        "badge.info": "инфо",
+        "fix.label": "исправление:",
+        "fix.2": "проверьте указанный выше файл; `ubuntu-tweak machine` покажет, какие файлы читаются",
+        "fix.4": "`ubuntu-tweak list` покажет имена модулей",
+        "fix.5": "ничего не записано; уберите секрет или небезопасный путь, названный выше, и запустите снова",
+        "doctor.intro": "Проверяет, есть ли инструменты, нужные ubuntu-tweak и вашим включённым модулям.",
+        "doctor.col.state": "СОСТОЯНИЕ",
+        "doctor.col.tool": "ИНСТРУМЕНТ",
+        "doctor.col.why": "ЗАЧЕМ НУЖЕН",
+        "doctor.state.ok": "есть",
+        "doctor.state.missing": "НЕТ",
+        "doctor.state.planned": "будет",
+        "doctor.apt": "пакет apt {apt}",
+        "doctor.planned": "`init`/`apply` поставит его (модуль {module})",
+        "doctor.by.cli": "сам ubuntu-tweak",
+        "doctor.by.settings": "настройки",
+        "doctor.by.git": "подмодули и update",
+        "doctor.by.schemas": "схемы расширений",
+        "doctor.by.module": "модуль {name}",
+        "doctor.all_present": "Всё необходимое установлено.",
+        "doctor.n_missing": "Не хватает: {n}.",
+        "doctor.install_with": "Поставить:",
+        "doctor.this_runs": "(выполнится: sudo apt-get install -y {packages})",
+        "doctor.after": "После установки:",
+        "doctor.would_install": "{command} --commit сначала поставит: sudo apt-get install -y {packages}",
+        "doctor.no_sudo": "{packages} не ставится (--no-sudo). Позже: sudo apt-get install -y {packages}",
+        "doctor.still_missing": "После установки всё ещё нет: {labels}",
+        "doctor.gi_missing": "{skipped} пропущен: нет python3-gi (сначала поставьте его).",
+        "list.title": "модули ubuntu-tweak ({n})",
+        "list.intro": "Модуль — один твик: расширение, набор настроек или системный установщик. Включён ли он, решает значение из самого модуля, поверх него profile.toml, поверх него machine.toml.",
+        "list.kinds": "Типы: system — скрипт-установщик, builtin — только настройки, local — расширение из этого репозитория, submodule — расширение из git-подмодуля.",
+        "list.col.module": "МОДУЛЬ",
+        "list.col.kind": "ТИП",
+        "list.col.enabled": "ВКЛЮЧЁН",
+        "list.col.source": "ИСТОЧНИК",
+        "list.on": "да",
+        "list.off": "- нет",
+        "list.settings_only": "(только настройки)",
+        "list.profile_module": "модуль профиля {where} ({run_as})",
+        "list.counts": "включено: {on}, выключено: {off}",
+        "list.none": "Модулей нет.",
+        "machine.title": "машина",
+        "machine.from_flag": "из --machine",
+        "machine.from_hostname": "из /etc/hostname",
+        "machine.overlay_label": "оверлей",
+        "machine.present": "есть",
+        "machine.profile_missing": "нет: только настройки модулей по умолчанию",
+        "machine.overlay_absent": "нет: только общий профиль",
+        "machine.modules": "Модули",
+        "machine.modules.what": "Каждый модуль, включён ли он на этой машине и какой слой это решил: значение модуля < общий профиль < оверлей машины.",
+        "machine.bundles": "Наборы настроек",
+        "machine.bundles.what": "Группы настроек GNOME, которые хранятся в профиле; для этой машины ключ из оверлея главнее общего.",
+        "machine.files": "Файлы-ссылки",
+        "machine.files.what": "Файлы профиля, на которые в домашнем каталоге стоят символические ссылки.",
+        "machine.lists": "Списки профиля",
+        "machine.lists.what": "Пакеты, системные параметры и службы; список из оверлея добавляется к общему.",
+        "machine.layer.module": "по умолчанию из модуля",
+        "machine.layer.shared": "общий профиль",
+        "machine.layer.overlay": "оверлей машины",
+        "machine.enabled": "включён",
+        "machine.disabled": "выключен",
+        "machine.no_module": "нет такого модуля",
+        "machine.bundle.both": "оверлей поверх общего (по ключам)",
+        "machine.bundle.overlay": "оверлей",
+        "machine.bundle.shared": "общий профиль",
+        "machine.files.summary": "файлов: {n}, из общего профиля: {shared}, из оверлея: {overlay}",
+        "machine.files.shadowing": "оверлей заменяет общий файл:",
+        "machine.files.full": "Полный список: `ubuntu-tweak --plain machine`.",
+        "machine.list.shared": "общий",
+        "machine.list.overlay": "оверлей",
+        "machine.list.both": "общий + оверлей (списки объединяются)",
+        "machine.list.none": "нет",
+        "machine.files.none": "нет",
+        "machine.options_more": "… ещё параметров: {n}; `ubuntu-tweak --plain machine` покажет все",
+        "bundles.title": "наборы настроек {root} для машины {machine}",
+        "bundles.intro": "Набор — именованная группа настроек GNOME, которые применяются вместе; набор из оверлея (только эта машина) главнее общего по каждому ключу. `bundles --show ИМЯ` покажет итог слияния.",
+        "bundles.col.name": "ИМЯ",
+        "bundles.col.origin": "ОТКУДА",
+        "bundles.col.keys": "КЛЮЧЕЙ",
+        "bundles.col.description": "ОПИСАНИЕ",
+        "bundles.origin.shared": "общий",
+        "bundles.origin.overlay": "оверлей",
+        "bundles.inactive": "не применяется: {reason}",
+        "bundles.none": "(наборов нет)",
+        "bundles.shadowed": "перекрыто (ключ из оверлея главнее общего):",
+        "bundles.shadowed_by": "{key}: {shared} = {shared_value}, перекрыто {overlay} = {overlay_value}",
+        "bundles.same_value": "(то же значение)",
+        "bundles.duplicated": "дубли (одно значение в двух наборах одного слоя; предупреждение):",
+        "bundles.duplicated_in": "{key}: {first} и {second}",
+        "bundles.conflicts": "КОНФЛИКТЫ (разные значения в двух наборах одного слоя; apply откажется, код 2):",
+        "bundles.conflict_in": "{key}: {first} = {first_value} против {second} = {second_value}",
+        "update.preview": "(предпросмотр)",
+        "update.would_run": "выполнил бы в",
+        "update.plan_current": "План для текущей копии (считается до обновления; после обновления он может измениться):",
+        "update.not_git_plan": "{root} — не git-копия: тянуть нечего, подмодулей нет. План:",
+        "update.not_git_skip": "{root} — не git-копия: обновление кода и подмодулей пропущено.",
+        "update.step1": "Шаг 1/2: {commands}",
+        "update.step2": "Шаг 2/2: apply --commit уже с обновлённым кодом",
+        "scope.module": "(модуль {name})",
+        "submodule.extra": "подмодуль {path} стоит на коммите {sha}, а не на том, что записан в основном репозитории (рабочая версия: apply её не трогает, подмодуль переносит только `ubuntu-tweak update`)",
+        "lastrun.interrupted": "Прошлый запуск: оборвался, не закончив; `ubuntu-tweak apply --commit` продолжит его",
+        "lastrun.stood_at": "остановился на:",
+        "lastrun.header": "Прошлый запуск (`{command}`, код {code}): не сошлось пунктов: {n}",
+        "lastrun.status.failed": "ошибка",
+        "lastrun.status.blocked": "заблокировано",
+        "lastrun.status.deferred": "отложено",
+        "coverage.head": "покрытие",
+        "coverage.open_help": "`ubuntu-tweak coverage` покажет список и объяснит каждый класс; `--propose` покажет, что добавил бы capture",
+        "coverage.classes": "Классы",
+        "coverage.meaning.tracked": "заявлено в профиле и приводится `apply`, либо принадлежит модулю",
+        "coverage.meaning.excluded": "сознательно не отслеживается, причина записана (кэш, состояние, генерируемое, привязанное к машине)",
+        "coverage.meaning.secret": "учётные данные: лежат в keychain, а не в профиле; сообщается только о том, что они есть",
+        "coverage.meaning.untracked": "настройки, которые никто не заявил: добавьте в профиль, исключите с причиной или удалите",
+        "coverage.col.class": "КЛАСС",
+        "coverage.col.item": "ЭЛЕМЕНТ",
+        "coverage.col.ticket": "ТИКЕТ",
+        "coverage.col.what": "ЧТО ЭТО",
+        "coverage.none_of": "элементов класса {name} нет",
+        "coverage.none": "ничего не найдено",
     },
 }
 
@@ -688,6 +953,19 @@ def t(key: str, **values: object) -> str:
     return text.format(**values) if values else text
 
 
+def english(key: str, **values: object) -> str:
+    """``t`` pinned to English: for text that leaves the process as data (``status --json``, journals), which
+    must read the same whatever the terminal's language is."""
+    text = _TEXT["en"][key]
+    return text.format(**values) if values else text
+
+
+def local(key: str, **values: object) -> str:
+    """``t`` for a sentence that is printed in both layouts: the language applies to the interactive layout only,
+    plain (piped or ``--plain``) text stays English so scripts and logs read the same whatever ``--lang`` says."""
+    return t(key, **values) if rich() else english(key, **values)
+
+
 _SAY_COLOR = {"ok": "green", "need": "yellow", "manual": "yellow", "error": "red"}
 
 
@@ -698,42 +976,6 @@ def say(kind: str, text: str, *, stream: TextIO | None = None) -> str:
         return text
     color = _SAY_COLOR.get(kind, "cyan")
     return "\n".join(wrap(text, first=f"{symbol(kind, stream)} ", names=(color,), stream=stream))
-
-
-CAPTURE_CLASSES: tuple[tuple[str, str, str], ...] = (
-    ("secret", "red", "looks like a credential or token: never copied into the profile"),
-    (
-        "identity",
-        "red",
-        "names, accounts and addresses of you or your network: kept out so the profile stays shareable",
-    ),
-    ("hardware", "red", "pairings and devices that only make sense on this machine"),
-    (
-        "state",
-        "yellow",
-        "what apps rewrite by themselves (window sizes, recents, timestamps); lift with [capture] include",
-    ),
-    (
-        "auto",
-        "yellow",
-        "keys the system or an app registered on its own (ids, ordering lists); lift with [capture] include",
-    ),
-    ("no-schema", "dim", "set in dconf but no schema on this machine describes it"),
-    (
-        "excluded-by-rule",
-        "dim",
-        "excluded by a rule (the profile's [capture] exclude, or an extension handled by modules)",
-    ),
-)
-
-
-def capture_class_help(*, stream: TextIO | None = None) -> list[str]:
-    """What each ``not captured`` class means: red = never leaves the machine, yellow = skipped but promotable."""
-    lines = [heading("Why keys are not captured", stream=stream)]
-    size = max(len(name) for name, _color, _text in CAPTURE_CLASSES)
-    for name, color, text in CAPTURE_CLASSES:
-        lines.append(f"  {style(name.ljust(size), color, 'bold', stream=stream)}  {style(text, 'dim', stream=stream)}")
-    return lines
 
 
 def kind_why(kind: str, language: str | None = None) -> str:

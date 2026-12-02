@@ -78,8 +78,8 @@ def _modules(ctx: Context) -> list[ModuleState]:
 
 
 def build(ctx: Context, args: argparse.Namespace) -> Report:
-    from ubuntu_tweaks.capture.rules import PANEL_SELECTORS, load_rules
-    from ubuntu_tweaks.capture.system_scan import default_runner
+    from ubuntu_tweaks.capture.rules import load_rules
+    from ubuntu_tweaks.capture.system_scan import Runner, default_runner
     from ubuntu_tweaks.settings import GioBackend, parse_keyfile
     from ubuntu_tweaks.show.catalog import GioCatalog
     from ubuntu_tweaks.show.collect import PANEL_OTHER, collect_panels
@@ -87,14 +87,20 @@ def build(ctx: Context, args: argparse.Namespace) -> Report:
     from ubuntu_tweaks.show.ssh import ssh_runner, target_host
     from ubuntu_tweaks.show.system import collect_extras
 
-    if args.panel is not None and args.panel not in (*PANEL_SELECTORS, PANEL_OTHER):
-        raise ConfigError(f"unknown panel {args.panel!r}; known: {', '.join((*PANEL_SELECTORS, PANEL_OTHER))}")
+    rules = load_rules()
+    known = (*rules.panels, PANEL_OTHER)
+    if args.panel is not None and args.panel not in known:
+        raise ConfigError(f"unknown panel {args.panel!r}; known: {', '.join(known)}")
+    if args.ssh_option and args.ssh is None:
+        raise ConfigError("--ssh-option needs --ssh: the options are passed to ssh, and no machine was named")
     remote = args.ssh is not None
-    run = ssh_runner(args.ssh, args.ssh_option) if remote else default_runner
+    ssh = ssh_runner(args.ssh, args.ssh_option) if remote else None
+    run: Runner = ssh if ssh is not None else default_runner
     where = f"по ssh {args.ssh}" if remote else "локально"
     dump = run(["dconf", "dump", "/"])
     if dump is None:
-        raise CommandError(f"`dconf dump /` failed {where}: is dconf-cli installed and the machine reachable?")
+        reason = f" ({ssh.last_error})" if ssh is not None and ssh.last_error else ""
+        raise CommandError(f"`dconf dump /` failed {where}{reason}: is dconf-cli installed and the machine reachable?")
     override_text = run(KEYFILE_PROBE)
     try:
         override = parse_keyfile(override_text) if override_text else {}
@@ -106,7 +112,7 @@ def build(ctx: Context, args: argparse.Namespace) -> Report:
         override=override,
         backend=backend,
         catalog=GioCatalog(backend.schema_dirs),
-        rules=load_rules(),
+        rules=rules,
         texts=load_descriptions(),
         show_all=args.all,
         only_panel=args.panel,
@@ -141,7 +147,11 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(target, flags, 0o600)
-        os.fchmod(descriptor, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+        except OSError:
+            os.close(descriptor)  # fdopen has not taken ownership yet, so close it here
+            raise
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(text)
     except OSError as error:

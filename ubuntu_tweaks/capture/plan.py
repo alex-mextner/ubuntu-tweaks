@@ -85,12 +85,23 @@ def build_plan(
     packages, note = None, ""
     if not only or "packages" in only:
         packages, note = scan_packages(
-            run, rules.packages, profile.load_packages(), installer_baseline=installer_baseline, snap_seed=snap_seed
+            run,
+            rules.packages,
+            profile.load_packages(),
+            installer_baseline=installer_baseline,
+            snap_seed=snap_seed,
+            reasons=profile.package_reasons(),
         )
     system = None
     if not only or "system" in only:
         profile.load_system()  # validates both layers (ConfigError) before the raw tables are compared
-        system = scan_system(run, read_toml(profile.system_toml), read_toml(profile.overlay_system_toml), keyboard_file)
+        system = scan_system(
+            run,
+            read_toml(profile.system_toml),
+            read_toml(profile.overlay_system_toml),
+            keyboard_file,
+            profile.system_reasons(),
+        )
     units = None
     if not only or "units" in only:
         units = scan_units(home, profile, {skip.rel for skip in files.skipped} if files else ())

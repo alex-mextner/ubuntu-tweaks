@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import dataclasses
 import io
+import json
 import types
 import unittest
 from collections.abc import Callable
@@ -15,10 +16,10 @@ from tests.util import host, write
 try:
     from tests.actions_scenario import Scenario
     from ubuntu_tweaks import planners, reconcile
-    from ubuntu_tweaks.actions import Action, Phase
+    from ubuntu_tweaks.actions import Action, ManualStepRequired, Phase
     from ubuntu_tweaks.commands import _support, apply, doctor, init, status, update
     from ubuntu_tweaks.commands import coverage as coverage_command
-    from ubuntu_tweaks import process
+    from ubuntu_tweaks import process, ui
     from ubuntu_tweaks.process import CommandError
     from ubuntu_tweaks.context import Context
     from ubuntu_tweaks.elevation import RootSession
@@ -147,6 +148,47 @@ class ApplyTests(CommandScenario):
         self.assertIn("no dotfiles repository", out.getvalue())  # the preview said what was missing
         self.assertIn(f"profile: {root} (cloned by this run)", out.getvalue())
         self.assertGreaterEqual(self.factory_calls, 2)  # the plan was built again with the profile in place
+
+    def test_a_profile_is_not_adopted_when_the_dotfiles_module_failed(self) -> None:
+        root = self.tmp / "half-cloned"
+
+        class Dies(CloneProfile):
+            def run(self) -> None:
+                super().run()  # the clone left a profile behind, then the module failed
+                raise CommandError("git clone: exit 128")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = reconcile.apply(
+                Context(self.repo, Profile(root, "home")),
+                backend_factory=self.factory,
+                commit=True,
+                no_sudo=False,
+                extra_actions=(Dies(root),),
+                relocate=lambda: Location(root),
+            )
+        self.assertEqual(code, int(ExitCode.PARTIAL))
+        self.assertNotIn("cloned by this run", out.getvalue())
+
+    def test_a_profile_is_not_adopted_when_the_dotfiles_module_needs_a_manual_step(self) -> None:
+        root = self.tmp / "gh-login-missing"
+
+        class Asks(CloneProfile):
+            def run(self) -> None:
+                super().run()
+                raise ManualStepRequired("gh auth login")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            reconcile.apply(
+                Context(self.repo, Profile(root, "home")),
+                backend_factory=self.factory,
+                commit=True,
+                no_sudo=False,
+                extra_actions=(Asks(root),),
+                relocate=lambda: Location(root),
+            )
+        self.assertNotIn("cloned by this run", out.getvalue())
 
     def test_base_tool_installs_run_before_the_clone_so_git_and_gh_exist(self) -> None:
         root = self.tmp / "later-profile"
@@ -362,7 +404,47 @@ class StatusTests(CommandScenario):
         self.run_apply(commit=True)
         self.fake.set_user("org.gnome.shell", None, "enabled-extensions", "['eng@example', 'gsconnect@x']")
         _, out = self.run_status(self.context(frozenset({"eng"})))
-        self.assertIn("Extra (0):", out)
+        self.assertNotIn("Extra (0)", out)
+        self.assertIn("Extra: not checked", out)
+
+    def add_clock_module(self) -> None:
+        """A user-level system module that reports what it does next through its manifest's ``outlook`` command."""
+        directory = self.repo / "modules/clock"
+        write(
+            directory / "module.toml",
+            'description = "d"\n[source]\nkind = "system"\nroot = false\ninstall = "clock install"\n'
+            'check = "clock check"\noutlook = "clock outlook"\n',
+        )
+        script = write(
+            directory / "clock", '#!/bin/sh\ncase "$1" in outlook) echo "next switch at 19:05"; echo second ;; esac\n'
+        )
+        script.chmod(0o755)
+
+    def test_the_outlook_line_of_a_module_is_shown_in_every_layout(self) -> None:
+        self.add_clock_module()
+        _, plain = self.run_status()
+        self.assertIn("Outlook:\n  clock: next switch at 19:05\n", plain)
+        self.assertNotIn("second", plain, "one line per module")
+        ui.configure(color="always")
+        self.addCleanup(ui.configure)
+        _, rich = self.run_status()
+        self.assertIn("clock: next switch at 19:05", rich)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(reconcile, "open_backend", return_value=self.fake):
+            status.run(self.context(), argparse.Namespace(json=True))
+        self.assertEqual(json.loads(out.getvalue())["outlook"], {"clock": "next switch at 19:05"})
+
+    def test_only_leaves_out_the_outlook_of_the_other_modules(self) -> None:
+        self.add_clock_module()
+        _, out = self.run_status(self.context(frozenset({"eng"})))
+        self.assertNotIn("Outlook", out)
+
+    def test_a_failing_outlook_command_never_fails_status(self) -> None:
+        self.add_clock_module()
+        (self.repo / "modules/clock/clock").write_text("#!/bin/sh\nexit 1\n")
+        code, out = self.run_status()
+        self.assertNotIn("Outlook", out)
+        self.assertIn(code, (0, ExitCode.DRIFT))
 
     def test_classify_maps_set_key_and_link_replace_to_modified(self) -> None:
         plan = reconcile.build_plan(self.context(), self.fake, [RecordingAction(lambda: None, [])])

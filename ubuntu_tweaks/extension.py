@@ -22,7 +22,9 @@ Public API:
   extensions (``$XDG_DATA_HOME`` else ``<home>/.local/share``, then ``gnome-shell/extensions``);
   the same rule as ``settings.default_extension_roots``, kept here so this module needs no
   PyGObject.
-- ``tilde(path) -> str``: ``path`` with the home directory shortened to ``~``.
+- ``tilde(path) -> str`` / ``tilde_text(text) -> str``: the home directory shortened to ``~`` in a path / in one
+  word that may be a path (``~`` only for the whole home or a name below it, never for ``/home/bobby`` when home
+  is ``/home/bob``).
 """
 
 from __future__ import annotations
@@ -117,8 +119,13 @@ def user_extensions_dir(home: Path | None = None, env: Mapping[str, str] | None 
 
 
 def tilde(path: Path) -> str:
-    text = str(path)
+    return tilde_text(str(path))
+
+
+def tilde_text(text: str) -> str:
     home = str(Path.home())
+    if home == os.sep:  # every absolute path sits "below" the root: shortening none is the only honest answer
+        return text
     if text == home:
         return "~"
     return "~" + text[len(home) :] if text.startswith(home + os.sep) else text
