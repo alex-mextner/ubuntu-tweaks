@@ -79,6 +79,14 @@ APFS_FUSE_CXXFLAGS = "-include cstdint -include vector -include cstring"
 NTFS_3G_PACKAGE = "ntfs-3g"
 ACL_PACKAGE = "acl"
 LISTING_FAILED = ("", "")
+AUTOMOUNTS_UNLISTED = (
+    "cannot list the running automount units (`systemctl list-units` failed): a unit the profile no longer asks for "
+    "could not be looked for; run this again when systemd answers"
+)
+MOUNTS_UNREADABLE = (
+    "cannot read the mount table (`findmnt` failed), so it is unknown whether a disk is mounted above it; run this "
+    "again when findmnt answers"
+)
 PROC_FILESYSTEMS = "proc/filesystems"
 LOCKDOWN = "sys/kernel/security/lockdown"
 SIG_ENFORCE = "sys/module/module/parameters/sig_enforce"
@@ -396,6 +404,9 @@ class Disks(Module):
     def _leftover_findings(self, entries: list[tuple[lib.DiskSpec, str, str]]) -> list[Finding]:
         """Running automount units of this module that no declaration (and no block in the file) asks for."""
         in_block = lib.automount_points(lib.managed_lines(self._fstab()) or [])
+        dropped = self._active_dropped(entries)
+        if dropped is None:
+            return [Finding(False, AUTOMOUNTS_UNLISTED, "run this again when systemd answers", manual=True)]
         return [
             Finding(
                 False,
@@ -403,7 +414,7 @@ class Disks(Module):
                 self._busy_message(point) if mounted else "install stops it (below a declared mount point: stop it first)",
                 manual=mounted,
             )
-            for unit, point, mounted in self._active_dropped(entries)
+            for unit, point, mounted in dropped
             if unit not in in_block
         ]
 
@@ -446,7 +457,7 @@ class Disks(Module):
     def _stop_lines(self, entries: list[tuple[lib.DiskSpec, str, str]]) -> list[str]:
         return [
             f"systemctl stop {shlex.quote(unit)}  # {point} is no longer asked for and nothing is mounted behind it"
-            for unit, point, mounted in self._active_dropped(entries)
+            for unit, point, mounted in self._active_dropped(entries) or []
             if not mounted
         ]
 
@@ -619,7 +630,10 @@ class Disks(Module):
                 f"disk; stop it first (`systemctl stop {shlex.quote(unit)}`, after unmounting {point} if it is mounted), then run "
                 "this again"
             )
-        if (mounted_over := self._covering_mount(spec)) is not None:
+        table = self._mount_table()
+        if table is None:
+            return MOUNTS_UNREADABLE
+        if (mounted_over := self._covering_mount(spec, table)) is not None:
             return (
                 f"it is below {mounted_over}, a filesystem that is mounted: making a directory there writes to that "
                 f"disk; unmount it yourself (`umount {shlex.quote(mounted_over)}`), then run this again"
@@ -643,16 +657,22 @@ class Disks(Module):
         code, out = self._query("findmnt", "-rn", "-o", "FSTYPE", "-M", point)
         return code == 0 and any(line.split()[:1] not in ([], ["autofs"]) for line in out.splitlines())
 
-    def _covering_mount(self, spec: lib.DiskSpec) -> str | None:
+    def _mount_table(self) -> list[tuple[str, str]] | None:
+        """``(target, filesystem type)`` of every mount, ``None`` when ``findmnt`` fails and the caller only looks
+        (``install`` raises instead: a blind guess about what is mounted could write onto a disk)."""
+        code, out = self._query("findmnt", "-rn", "-o", "TARGET,FSTYPE")
+        if code != 0 and self._listing_must_work:
+            raise ModuleError(f"cannot read the mount table ({out or 'findmnt failed'}); nothing was changed")
+        if code != 0:
+            return None
+        rows = (line.rpartition(" ") for line in out.splitlines())
+        return [(lib.unescape_hex(target), fstype) for target, _, fstype in rows]
+
+    def _covering_mount(self, spec: lib.DiskSpec, table: list[tuple[str, str]]) -> str | None:
         """The mount point of a real (not autofs) filesystem strictly above the declared mount point and below its
         anchor. Read from the mount table, never by looking at the path."""
         anchor = self._anchor(spec)
-        code, out = self._query("findmnt", "-rn", "-o", "TARGET,FSTYPE")
-        if code != 0:
-            return None
-        for line in out.splitlines():
-            target, _, fstype = line.rpartition(" ")
-            target = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), target)
+        for target, fstype in table:
             if fstype != "autofs" and target.startswith(anchor + "/") and spec.mountpoint.startswith(target + "/"):
                 return target
         return None
@@ -688,8 +708,9 @@ class Disks(Module):
 
     def _active_dropped(
         self, entries: list[tuple[lib.DiskSpec, str, str]], *, late: bool = False
-    ) -> list[tuple[str, str, bool]]:
-        """``(unit, mount point, a filesystem is mounted behind it)`` of every running automount unit this module is
+    ) -> list[tuple[str, str, bool]] | None:
+        """``None`` when the running units cannot be listed (only a look, never ``install``); otherwise
+        ``(unit, mount point, a filesystem is mounted behind it)`` of every running automount unit this module is
         responsible for that the new block does not ask for: one the block in the file has (declaration removed,
         mount point moved, ``automount`` off), and an orphan: running with no unit file behind it (an fstab line
         removed by a version before the stop logic, then ``daemon-reload``) for a mount point the module could have
@@ -700,7 +721,10 @@ class Disks(Module):
         # never touched, it is somebody else's mount that happens to sit in a place the module could use.
         managed_before = self._path(FSTAB_BACKUP).exists()
         found = {}
-        for unit, point, load in self._running_automounts(late=late) or []:
+        running = self._running_automounts(late=late)
+        if running is None:
+            return None
+        for unit, point, load in running:
             orphan = (
                 load == "not-found"
                 and managed_before
@@ -733,7 +757,10 @@ class Disks(Module):
             for spec, _, _ in entries
             if (problem := self._mountpoint_problem(spec)) is not None
         ]
-        steps += [self._busy_message(point) for _, point, mounted in self._active_dropped(entries) if mounted]
+        if (dropped := self._active_dropped(entries)) is None:
+            steps.append(AUTOMOUNTS_UNLISTED)
+        else:
+            steps += [self._busy_message(point) for _, point, mounted in dropped if mounted]
         return steps
 
     def _refuse_unsafe(self, entries: list[tuple[lib.DiskSpec, str, str]]) -> None:
@@ -896,7 +923,7 @@ class Disks(Module):
         """Stop the automount units the profile no longer asks for: systemd keeps a running unit after its fstab line is
         gone. Asked again here, because a driver build can take minutes between the first look and this stop: a
         filesystem mounted meanwhile is refused (nothing is unmounted; the fstab is still the old one)."""
-        dropped = self._active_dropped(entries, late=True)
+        dropped = self._active_dropped(entries, late=True) or []
         busy = [self._busy_message(point) for _, point, mounted in dropped if mounted]
         if busy:
             raise NeedsManual("; ".join(busy) + "; the fstab was not changed")
