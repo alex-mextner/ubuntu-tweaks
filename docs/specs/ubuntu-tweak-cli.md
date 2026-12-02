@@ -2209,6 +2209,10 @@ that reason, never a silent `untracked`.
   or a file it cannot read: `untracked`, the detail ends with `mixed: needs a rule`. An email address counts as a
   secret pattern, as it does for `capture --commit` (so a `.gitconfig` with an `[user]` section is `secret`; link it
   from `files/` to track it).
+- `extensions`: an `extension:<uuid>` is `tracked` (owner `module <name>`) when an engine or profile module ships its
+  code (`metadata.json` of a `submodule` / `local` source), or when an ENABLED module lists it in `[extension] enable`
+  (code from a distribution package that the module switches on, e.g. `gsconnect`). A disabled module's list claims
+  nothing, so the same extension switched on by hand stays `untracked`.
 - `etc`: installer and debconf leftovers are engine rules with reasons (`*.curtin.orig` in `sources.list.d`,
   `snap.*` and `cloud-init-*` units, `/etc/default/{alsa,console-setup,kdump-tools,kexec,kexec.d,sysstat}`).
   `/etc/default/grub` is deliberately not one: it stays a finding until the profile claims it. An area this user

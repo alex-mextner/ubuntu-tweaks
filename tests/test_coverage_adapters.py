@@ -1066,6 +1066,27 @@ class ExtensionsTests(AdapterCase):
         self.machine()
         self.assertEqual(extensions.owned(self.ctx), {"extension:dock@me": "module dock"})
 
+    def test_a_builtin_module_owns_the_uuids_it_enables_only_while_the_module_is_enabled(self) -> None:
+        self.module(
+            "gsconnect", '[source]\nkind = "builtin"\n[extension]\nenable = ["gsconnect@andyholmes.github.io"]\n'
+        )
+        self.module("tray", 'enabled = false\n[source]\nkind = "builtin"\n[extension]\nenable = ["tray@example.org"]\n')
+        self.module("plain", '[source]\nkind = "builtin"\n')  # no [extension] table at all
+        self.module("dock", '[source]\nkind = "local"\npath = "ext/dock"\n')
+        write(self.repo / "ext/dock/metadata.json", '{"uuid": "dock@me"}')
+        self.machine()
+        self.assertEqual(
+            extensions.owned(self.ctx),
+            {"extension:gsconnect@andyholmes.github.io": "module gsconnect", "extension:dock@me": "module dock"},
+        )
+        write(
+            self.profile_root / "profile.toml", "[modules.gsconnect]\nenabled = false\n[modules.tray]\nenabled = true\n"
+        )
+        self.assertEqual(
+            extensions.owned(self.ctx),
+            {"extension:tray@example.org": "module tray", "extension:dock@me": "module dock"},
+        )
+
 
 def md5(text: str) -> str:
     return hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()

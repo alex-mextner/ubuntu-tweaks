@@ -9,7 +9,9 @@ Assumptions:
   user's ``~/.local/share/gnome-shell/extensions`` or comes from the system. A machine without the GNOME Shell schema
   has no extensions: nothing is reported.
 - ``owned`` is every extension uuid an engine or profile module ships (``metadata.json`` of the module's source, read
-  without requiring it: a submodule that is not checked out yet has no uuid to claim).
+  without requiring it: a submodule that is not checked out yet has no uuid to claim), and every uuid in the
+  ``[extension] enable`` list of an ENABLED builtin module (the code comes from a distribution package; the module
+  switches it on, so it is the module's own). A disabled builtin module claims nothing.
 
 Public API: ``NAME``, ``discover(ctx)``, ``owned(ctx)``.
 """
@@ -23,7 +25,7 @@ from ubuntu_tweaks.context import Context
 from ubuntu_tweaks.coverage import Item
 from ubuntu_tweaks.errors import ConfigError
 from ubuntu_tweaks.extension import ExtensionModule
-from ubuntu_tweaks.manifest import SourceKind
+from ubuntu_tweaks.manifest import SourceKind, module_defaults
 
 NAME = "extensions"
 _SCHEMA = "org.gnome.shell"
@@ -42,14 +44,19 @@ def discover(ctx: Context) -> Iterable[Item]:
 
 
 def owned(ctx: Context) -> Mapping[str, str]:
+    manifests = ctx.manifests()
+    config = ctx.profile.load_config(module_defaults(manifests))
     found: dict[str, str] = {}
-    for manifest in ctx.manifests():
-        if manifest.source.kind not in (SourceKind.SUBMODULE, SourceKind.LOCAL) or manifest.source.path is None:
-            continue
-        try:
-            metadata = ExtensionModule(manifest, ctx.repo_root / manifest.source.path).metadata()
-        except ConfigError:  # a broken metadata.json is the extension planners' error, not a coverage finding
-            continue
-        if metadata is not None:
-            found.setdefault(f"extension:{metadata.uuid}", f"module {manifest.name}")
+    for manifest in manifests:
+        owner = f"module {manifest.name}"
+        if manifest.source.kind in (SourceKind.SUBMODULE, SourceKind.LOCAL) and manifest.source.path is not None:
+            try:
+                metadata = ExtensionModule(manifest, ctx.repo_root / manifest.source.path).metadata()
+            except ConfigError:  # a broken metadata.json is the extension planners' error, not a coverage finding
+                continue
+            if metadata is not None:
+                found.setdefault(f"extension:{metadata.uuid}", owner)
+        elif manifest.extension is not None and config.module_enabled(manifest.name):
+            for uuid in manifest.extension.enable:
+                found.setdefault(f"extension:{uuid}", owner)
     return found
