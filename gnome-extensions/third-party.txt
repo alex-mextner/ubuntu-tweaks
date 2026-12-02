@@ -1,0 +1,2 @@
+# Installed from extensions.gnome.org by install.sh (version for the running GNOME Shell).
+compiz-alike-magic-lamp-effect@hermes83.github.com  # macOS genie minimize into the dock icon
