@@ -1,12 +1,65 @@
 """Plain-text and Markdown renderers of a ``show`` report. Pure: ``Report`` in, ``str`` out.
 
 Accessed via: ``commands/show.py``. Public API: ``render_text(report)``, ``render_markdown(report)``,
-``summary_line(report)``. The HTML renderer lives in ``show.html_page``.
+``summary_line(report)``, ``escape_report(report)``. The HTML renderer lives in ``show.html_page``.
+
+Every renderer first runs the report through ``escape_report``: values come from a dump that may belong to
+another machine, and a raw escape sequence or newline in one of them would garble the terminal or split a line.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ubuntu_tweaks.show.model import STATUS_LABELS, Entry, ExtraSection, PanelSection, Report, Row
+from ubuntu_tweaks.show.values import escape_controls
+
+
+def _all(lines: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(escape_controls(line) for line in lines)
+
+
+def _escape_row(row: Row) -> Row:
+    return replace(
+        row,
+        path=escape_controls(row.path),
+        key=escape_controls(row.key),
+        explanation=escape_controls(row.explanation),
+        value=_all(row.value),
+        default=_all(row.default),
+    )
+
+
+def escape_report(report: Report) -> Report:
+    """The same report with every control character in every text field written out as an escape."""
+    panels = tuple(
+        replace(
+            panel,
+            title=escape_controls(panel.title),
+            about=escape_controls(panel.about),
+            rows=tuple(_escape_row(row) for row in panel.rows),
+        )
+        for panel in report.panels
+    )
+    extras = tuple(
+        replace(
+            extra,
+            title=escape_controls(extra.title),
+            about=escape_controls(extra.about),
+            entries=tuple(
+                replace(entry, label=escape_controls(entry.label), lines=_all(entry.lines)) for entry in extra.entries
+            ),
+        )
+        for extra in report.extras
+    )
+    return replace(
+        report,
+        label=escape_controls(report.label),
+        source=escape_controls(report.source),
+        panels=panels,
+        extras=extras,
+        untouched=_all(report.untouched),
+    )
 
 
 def summary_line(report: Report) -> str:
@@ -53,6 +106,7 @@ def _text_extra(section: ExtraSection) -> list[str]:
 
 
 def render_text(report: Report) -> str:
+    report = escape_report(report)
     out = [_title(report), summary_line(report), ""]
     out += ["Содержание: " + "; ".join([*(p.title for p in report.panels), *(e.title for e in report.extras)]), ""]
     for panel in report.panels:
@@ -79,6 +133,7 @@ def _md_entry(entry: Entry) -> list[str]:
 
 
 def render_markdown(report: Report) -> str:
+    report = escape_report(report)
     out = [f"# {_title(report)}", "", summary_line(report), "", "## Содержание", ""]
     out += [f"- {panel.title} ({len(panel.rows)})" for panel in report.panels]
     out += [f"- {extra.title}" for extra in report.extras]

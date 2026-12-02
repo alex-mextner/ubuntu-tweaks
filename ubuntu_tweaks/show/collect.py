@@ -13,7 +13,8 @@ schema to compare with), ``override`` (no user value, the override file sets it)
 
 Masking: a key is ``hidden`` (value replaced by ``скрыто``, nothing of it kept in the report) when the
 capture rules class it secret/identity/hardware (``Rules.hard_exclude`` or a ``skip`` panel rule of
-those classes) or when the secret scanner finds a credential-looking value in it.
+those classes) or when the secret scanner finds a credential-looking value in it: the user value, the override,
+or the schema default (a default is shown in its own column). A folded row is hidden when any instance is.
 
 Instances of a relocatable schema (per-application notification settings, ...) with four or more
 instances of the same key are folded into one row with one ``instance: value`` line each.
@@ -145,7 +146,8 @@ def _row(
     key_text = texts.lookup(schema, source.key, source.full)
     explanation, translated = _explain(key_text, meta, resolved is not None)
     path = source.full
-    if _hidden(rules, source.full, [source.user, source.override, format_value(effective) if effective else None]):
+    texts_to_scan = [source.user, source.override, *(format_value(v) for v in (effective, default) if v is not None)]
+    if _hidden(rules, source.full, texts_to_scan):
         # the path of a hidden key can carry an identity too (a device id, a connection uuid): keep the key name only
         return Row(f"…/{source.key}", schema, source.key, status, explanation, translated, (HIDDEN,), (HIDDEN,), True)
     value = _render(effective, key_text)
@@ -153,6 +155,14 @@ def _row(
     return Row(
         path, schema, source.key, status, explanation, translated, value.lines, shown_default.lines, False, value.swatch
     )
+
+
+def _strongest_status(members: list[Row]) -> Status:
+    """Folded rows show one status: a change beats an override, an override beats the default."""
+    statuses = {member.status for member in members}
+    if "changed" in statuses:
+        return "changed"
+    return "override" if "override" in statuses else "default"
 
 
 def _fold(rows: list[Row], index: SchemaIndex) -> list[Row]:
@@ -175,7 +185,7 @@ def _fold(rows: list[Row], index: SchemaIndex) -> list[Row]:
                 f"{m.path.rstrip('/').rsplit('/', 2)[-2]}: {' / '.join(m.value)}" if not m.hidden else HIDDEN
                 for m in members
             )
-            status: Status = "changed" if any(m.status == "changed" for m in members) else members[0].status
+            status: Status = _strongest_status(members)
             result.append(
                 Row(
                     f"{row.schema} × {len(members)}",
@@ -186,7 +196,7 @@ def _fold(rows: list[Row], index: SchemaIndex) -> list[Row]:
                     row.translated,
                     lines,
                     next((m.default for m in members if not m.hidden), (HIDDEN,)),
-                    all(m.hidden for m in members),
+                    any(m.hidden for m in members),  # one private instance is enough to flag the whole row
                 )  # fmt: skip
             )
     return result

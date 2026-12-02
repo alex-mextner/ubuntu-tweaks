@@ -15,6 +15,8 @@ Public API: ``collect_extras(run, modules) -> tuple[ExtraSection, ...]``, ``pars
 
 from __future__ import annotations
 
+import math
+import re
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -74,10 +76,13 @@ def _mimeapps_entries(text: str | None) -> list[Entry]:
 def _resolution(mode: ElementTree.Element | None) -> str:
     if mode is None:
         return "режим не задан"
+    rate = ""
     try:
-        rate = f" @ {float(mode.findtext('rate') or 0):.2f} Гц"
+        hertz = float(mode.findtext("rate") or "")
     except ValueError:
-        rate = ""
+        hertz = math.nan
+    if math.isfinite(hertz) and hertz > 0:  # an absent, nan, inf or non-positive rate is no information
+        rate = f" @ {hertz:.2f} Гц"
     width, height = (text if (text := mode.findtext(name) or "").isdigit() else "?" for name in ("width", "height"))
     return f"{width}×{height}{rate}"
 
@@ -122,16 +127,24 @@ def _autostart_entries(run: Runner) -> list[Entry]:
             "sh",
             "-c",
             'cd "$HOME/.config/autostart" 2>/dev/null && for f in ./*.desktop; do [ -e "$f" ] || continue; '
-            'echo "$f:Seen=1"; grep -H -E "^(Name|Hidden|X-GNOME-Autostart-enabled)=" "$f"; done; true',
+            'echo "$f:Seen=1"; grep -H -E "^(\\[|Name=|Hidden=|X-GNOME-Autostart-enabled=)" "$f"; done; true',
         ]
     )
     if not output:
         return [Entry("Автозапуск", ("нет записей в ~/.config/autostart",))]
     apps: dict[str, dict[str, str]] = {}
+    group: dict[str, str] = {}  # the [group] each file's following lines belong to
     for line in output.splitlines():
         name, _, rest = line.partition(":")
+        name = name.removeprefix("./")
+        fields = apps.setdefault(name, {})
+        if rest.startswith("["):
+            group[name] = rest
+            continue
         key, _, value = rest.partition("=")
-        apps.setdefault(name.removeprefix("./"), {})[key] = value
+        # a [Desktop Action ...] group has its own Name= that must not rename the autostart entry
+        if key == "Seen" or group.get(name) == "[Desktop Entry]":
+            fields[key] = value
     entries = []
     for file, fields in sorted(apps.items()):
         enabled = fields.get("Hidden") != "true" and fields.get("X-GNOME-Autostart-enabled") != "false"
@@ -164,9 +177,27 @@ def _pairs(output: str | None, separator: str) -> dict[str, str]:
     return found
 
 
+_LOCALE_VARIABLE = re.compile(r"^(?:LANG|LANGUAGE|LC_[A-Z_]+)=")
+
+
+def _localectl(output: str | None) -> dict[str, str]:
+    """``localectl status`` pairs; the variables after the first one of ``System Locale`` sit on their own lines."""
+    found: dict[str, str] = {}
+    last = ""
+    for line in (output or "").splitlines():
+        if last == "System Locale" and _LOCALE_VARIABLE.match(line.strip()):
+            found[last] += " " + line.strip()
+            continue
+        key, separator, value = line.partition(":")
+        if separator:
+            last = key.strip()
+            found[last] = value.strip()
+    return found
+
+
 def _system_section(run: Runner) -> ExtraSection:
     time = _pairs(run(["timedatectl", "show"]), "=")
-    locale = _pairs(run(["localectl", "status"]), ":")
+    locale = _localectl(run(["localectl", "status"]))
     entries: list[Entry] = []
     for label, key in (
         ("Часовой пояс", "Timezone"),

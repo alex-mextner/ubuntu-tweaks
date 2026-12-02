@@ -15,11 +15,15 @@ Public API:
   ``swatch`` (a ``#rrggbb`` colour to draw next to a colour value, or ``None``).
 - ``format_duration``, ``format_duration_ms``, ``format_accel``, ``normalize_color``,
   ``format_bool``: the building blocks, covered by golden tests.
+- ``escape_controls(text)``: control characters and line breaks spelled out (backslash n, backslash x1b), so a
+  value from another machine cannot move the cursor, recolour the terminal or break a text or Markdown line.
 """
 
 from __future__ import annotations
 
+import math
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -54,8 +58,23 @@ def format_bool(value: bool) -> str:
     return BOOL_TRUE if value else BOOL_FALSE
 
 
+def escape_controls(text: str) -> str:
+    """Every control character (C0, DEL, C1) and the Unicode line separators spelled out as backslash escapes."""
+    if text.isprintable():
+        return text  # the common case: no scan per character, nothing to rebuild
+    named = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+    return "".join(
+        named.get(char) or (f"\\x{ord(char):02x}" if ord(char) < 0x100 else f"\\u{ord(char):04x}")
+        if unicodedata.category(char) == "Cc" or char in "\u2028\u2029"
+        else char
+        for char in text
+    )
+
+
 def format_duration(seconds: float) -> str:
     """``300`` -> ``5 мин``, ``90`` -> ``1 мин 30 с``, ``45`` -> ``45 с``, ``7200`` -> ``2 ч``."""
+    if not math.isfinite(seconds):
+        return f"{seconds:g} (не похоже на время)"  # a nan/inf in the dump must not abort the whole report
     total = int(round(seconds))
     if total < 60:
         return f"{total} с"
