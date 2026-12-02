@@ -1304,8 +1304,13 @@ installed means a row of `uv tool list`, `npm ls -g --depth=0 --parseable --pref
 are neither listed by coverage nor touched by `apply`. Two different specs of one NAME in the merged lists (`glances` and
 `glances[web]`, or a shared and a machine pin of `esphome`) are invalid config: keep one; so is one name under a manager and its
 fallback (`uv` and `pipx`, `npm` and `bun`), which share one installed-check. Managers are never installed
-by this file: see *Plan and actions*. They must be on the `PATH` of the `apply` process: a manager a module installed
-into a directory only a new login shell adds (Homebrew's, `~/.cargo/bin`) is reported blocked until the next run.
+by this file: see *Plan and actions*. They must be on the `PATH` of the `apply` process. At start the CLI puts the user's
+tool directories on `PATH` (`ubuntu_tweaks/tool_path.py`): `~/.local/bin`, `~/.cargo/bin`, the Homebrew prefix's `bin` and
+`sbin` and `~/.bun/bin`, in that order and in front, each only when it exists and is not on `PATH` already (one the caller
+placed keeps its position). Why: `autoheal` runs at login and as a missed timer run, within a second of the user's systemd
+manager starting after a boot, before the desktop session has given the manager its `PATH`; with systemd's default `PATH`
+`uv`, `npm` and `bun` looked not installed and the run ended with exit 7 (ticket #268). A manager a module installs
+during the run into a directory that did not exist at start is reported blocked until the next run.
 
 One `package` action per manager that has names, listing what is missing right now. apt and
 snap run as one batch through sudo (`apt-get install -y …` made by `apt_command.install_command`, non-interactive: see
