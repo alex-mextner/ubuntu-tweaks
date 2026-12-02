@@ -50,7 +50,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     parser.add_argument("--step", metavar="ID", help="only this step and the steps it requires")
     parser.add_argument("--yes", action="store_true", help="do not pause between steps; optional steps are skipped")
-    parser.set_defaults(handler=run)
+    parser.set_defaults(handler=run, mutating_unless_dry_run=True)
 
 
 def _apply_probe(ctx: Context) -> Probe:

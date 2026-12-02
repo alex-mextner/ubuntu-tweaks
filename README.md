@@ -85,6 +85,8 @@ error (exit 2).
 | `update [--commit]` | `git pull --ff-only`, update submodules, then `apply` |
 | `doctor [--yes]` | check `python3-gi`, `dconf-cli`, `git`, `glib-compile-schemas` and module deps; `--yes` installs them (asks for sudo once) |
 | `finish [--step ID] [--yes]` | one list of the human-only steps still left (sudo password, iCloud sign-in, signing keys, ...), each with why, the exact action and an automatic check; the machine part of every step runs by itself (its output is in the session log, and when it fails the reason shown is the last line it printed). `--dry-run` only lists them. Modules declare their own steps with `[[finish]]` in `module.toml` (spec: *Finish*); the profile can install it as `finish-setup` |
+| `env-check` | read-only: exit 0 when HOME, XDG_*, the session bus and the dconf database are the account's own, else 8 (the autoheal unit runs it before `apply`) |
+| `restore-keys [--last \| --run NAME] [--all] [--commit]` | list the saved previous values of list settings the engine replaced (`enabled-extensions`, ...), or put them back; preview by default, a restore is itself saved and undone with `--run` |
 | `list`, `machine` | read-only: modules (kind, enabled, source); machine overlay and where each setting comes from |
 | `capture [--commit] [--dry-run] [--summary] [--report FILE] [--only …] [-v]` | read-only inventory of the live system, printed as the exact diff the profile would get (SUMMARY block first; `--dry-run` is the explicit no-write mode, `--summary` prints only the summary); `--commit` writes it into the profile working tree (never runs git) |
 | `bundles [--show NAME]` | read-only: the settings bundles, where each applies, shadowed / duplicated / conflicting keys |
@@ -138,6 +140,22 @@ failed or was blocked, `6` root actions remain because root was unavailable, `3`
 writes `~/.local/state/ubuntu-tweaks/run-journal.json` (an interrupted run is noticed and simply continues; `status`
 lists the last run's failed/blocked/deferred items). Opt-in unattended self-heal: `[modules.autoheal] enabled = true`
 (user timer running `apply --commit --no-sudo` at login and daily; never asks for root). Spec: *Reconcile and failover*.
+
+### Wrong environment: exit 8, and list settings that can be put back
+
+A command that changes the machine (`apply --commit`, `update --commit`, `init --commit`, `doctor --yes`, ...) first
+checks that it runs in your own environment: `HOME` is the account's home from the passwd database, `XDG_*_HOME` are
+inside it and exist, `XDG_RUNTIME_DIR` is `/run/user/<uid>`, the session bus is the socket in it, and the dconf database it
+reads is the one the session's dconf service writes. If not (a shell with a temporary `HOME`, a polluted
+`systemctl --user show-environment`) it stops with **exit 8**, names every variable, and changes nothing; `status`,
+`list` and `--dry-run` still work and print a `WARNING` first. `ubuntu-tweak env-check` is that check on its own (the
+autoheal unit runs it before every run, and pins `HOME` / `XDG_*` from systemd's own specifiers).
+`UBUNTU_TWEAK_ALLOW_FOREIGN_ENV=1` overrides it for tests and scratch sessions with their own bus and their own dconf profile (`user-db:scratch`) only (never for writes that
+would reach your real dconf service), and is ignored by the unit.
+
+Before a list setting such as `enabled-extensions` is replaced, its previous value is saved under
+`~/.local/state/ubuntu-tweaks/key-backups/`. `ubuntu-tweak restore-keys` lists them, `ubuntu-tweak restore-keys --last`
+shows what the newest run replaced, `--last --commit` puts the old values back. Spec: *Safety invariants* 9 and 10.
 
 ### A step that stops answering
 

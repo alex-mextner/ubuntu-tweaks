@@ -82,6 +82,7 @@ class ExitCodeTests(unittest.TestCase):
                 ("REFUSED", 5),
                 ("NO_ROOT", 6),
                 ("PARTIAL", 7),
+                ("ENVIRONMENT", 8),
             ],
         )
         self.assertEqual(ConfigError.exit_code, ExitCode.INVALID_CONFIG)

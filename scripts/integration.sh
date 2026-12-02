@@ -27,9 +27,11 @@ if [[ "${UBUNTU_TWEAKS_SCRATCH:-}" != "1" ]]; then
     trap 'rm -rf "$tmp"' EXIT
     mkdir -p "$tmp/home" "$tmp/profile" "$tmp/runtime"
     chmod 700 "$tmp/runtime"
-    printf 'user-db:user\n' >"$tmp/dconf-profile"
+    printf 'user-db:scratch\n' >"$tmp/dconf-profile"  # never named user: see env_guard.override_covers_write
     env -u UBUNTU_TWEAK_PROFILE -u DBUS_SESSION_BUS_ADDRESS -u UBUNTU_TWEAK_LOG_DIR -u UBUNTU_TWEAK_SESSION_LOG \
         UBUNTU_TWEAKS_SCRATCH=1 \
+        UBUNTU_TWEAK_ALLOW_FOREIGN_ENV=1 \
+        UBUNTU_TWEAK_KEY_BACKUP_DIR="$tmp/key-backups" \
         UBUNTU_TWEAKS_PARENT_BUS="${DBUS_SESSION_BUS_ADDRESS:-}" \
         UBUNTU_TWEAKS_SCRATCH_ROOT="$tmp" \
         HOME="$tmp/home" \
