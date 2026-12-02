@@ -1,6 +1,7 @@
 """``ubuntu_tweaks.finish``: step states, the walk (machine part, human part, check again) and the built-in apply step."""
 
 import io
+import os
 import signal
 import sys
 import unittest
@@ -929,6 +930,7 @@ class SubprocessShellTests(TempDirCase):
         self.assertTrue(last)
         self.assertNotIn("hunter2pw", last[0])
 
+    @unittest.skipUnless(hasattr(os, "openpty"), "needs a pseudo-terminal")
     def test_a_streamed_child_on_a_terminal_sees_a_terminal_and_its_output_is_copied(self) -> None:
         last: list[str] = []
         out = io.StringIO()

@@ -474,6 +474,20 @@ class JournalTests(unittest.TestCase):
         assert later is not None
         self.assertEqual(later.only, ["a", "b"])
 
+    def test_a_filtered_run_that_finds_an_item_already_fixed_clears_it_in_the_full_run(self) -> None:
+        mine, other = Step("one", scope="m"), Step("two", scope="n")
+        full = journal.RunJournal(self.path, "apply --commit")
+        full.begin([mine, other])
+        full.record(mine, "failed", "boom")
+        full.record(other, "failed", "boom")
+        full.finish(7)
+        retry = journal.RunJournal(self.path, "apply --commit", only=frozenset({"m"}))
+        retry.begin([])  # the plan no longer lists the item: its check passes now
+        retry.finish(0)
+        kept = journal.previous_full(self.path)
+        assert kept is not None
+        self.assertEqual({entry.text: entry.status for entry in kept.entries}, {"do one": "done", "do two": "failed"})
+
     def test_a_journal_written_before_the_filter_was_recorded_reads_as_a_full_run(self) -> None:
         self.path.parent.mkdir(parents=True)
         document = {

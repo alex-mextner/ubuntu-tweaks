@@ -204,6 +204,11 @@ class RunJournal:
         if kept is None:
             return
         known = {entry.key: entry for entry in kept.entries}
+        listed = {entry.key for entry in self._run.entries}
+        for key, old in known.items():  # the plan drops an item whose check passes: the retry found it already fixed
+            scope = key.split("|", 2)[1] if key.count("|") >= 2 else ""
+            if scope in self._run.only and key not in listed and old.status in ("failed", "blocked", "deferred"):
+                old.status, old.detail = "done", ""
         for entry in self._run.entries:
             if entry.status in (PENDING, RUNNING):
                 continue

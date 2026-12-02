@@ -362,8 +362,8 @@ def apply_probe(actions: Sequence[Action], last: Run | None, full: Run | None = 
     instead; without it the filtered run is all there is."""
     from ubuntu_tweaks.journal import action_key
 
-    if last is not None and last.only and full is not None:
-        last = full
+    if last is not None and last.only and last.finished and full is not None:
+        last = full  # an interrupted filtered run is judged as itself: it stopped at a step nobody finished
     if last is not None and not last.finished:
         return Probe(False, ui.t("finish.apply.interrupted"))
     entries = last.entries if last is not None else []
