@@ -1,0 +1,36 @@
+# User unit installed by the error-intercept module into ~/.config/systemd/user/ (the installer replaces
+# @MODULE@ with the module directory) and enabled with `systemctl --user enable --now`.
+# Follows the user journal and the kernel ring and publishes matching errors to the `errors` topic.
+# See docs/specs/error-intercept-journal.md.
+# It lives as long as the user manager (default.target). PartOf=graphical-session.target is deliberately absent:
+# with a lingering user manager, a re-login would not start a unit that the previous logout stopped.
+[Unit]
+Description=error-intercept: route journal errors (JS ERROR, segfaults) to the errors agent
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+ExecStart=@MODULE@/error-intercept journal
+Restart=on-failure
+RestartSec=5
+# Exit 2 = unusable shipped rules or bad arguments: restarting cannot fix it, so stay failed and visible.
+RestartPreventExitStatus=2
+TimeoutStopSec=15
+SyslogIdentifier=error-intercept-journal
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+
+# Resource limits (cgroup only). `agent-sub publish` runs inside this service and may start an agent session
+# through `systemd-run --user --scope`: that session moves to its own scope, so these limits do not follow it.
+MemoryMax=200M
+CPUQuota=20%
+CPUWeight=50
+IOWeight=50
+TasksMax=64
+
+# Deliberately NOT set: NoNewPrivileges, PrivateTmp, ProtectSystem, ProtectHome, UMask, Nice, LockPersonality.
+# A started agent session inherits the sandbox, nice level and umask of its parent process (the scope does not
+# reset them), so a read-only filesystem or a private /tmp here would silently cripple every repair agent.
+
+[Install]
+WantedBy=default.target
