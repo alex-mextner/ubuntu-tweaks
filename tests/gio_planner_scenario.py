@@ -12,6 +12,7 @@ from pathlib import Path
 from tests.scratch_guard import scratch_problem
 from ubuntu_tweaks.actions import Plan
 from ubuntu_tweaks.context import Context
+from ubuntu_tweaks.gsettings_tools import trusted_tool
 from ubuntu_tweaks.planners import settings as planner
 from ubuntu_tweaks.profile import Profile
 from ubuntu_tweaks.settings import GioBackend
@@ -27,7 +28,10 @@ def check(condition: bool, message: str) -> None:
 
 
 def dconf_read(path: str) -> str:
-    return subprocess.run(["dconf", "read", path], capture_output=True, text=True, check=True).stdout.strip()
+    dconf = trusted_tool("dconf")
+    if dconf is None:
+        raise FileNotFoundError("/usr/bin/dconf")
+    return subprocess.run([dconf, "read", path], capture_output=True, text=True, check=True).stdout.strip()
 
 
 def write(path: Path, text: str) -> None:

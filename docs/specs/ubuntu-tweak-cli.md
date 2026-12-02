@@ -173,6 +173,20 @@ git clone --recurse-submodules https://github.com/alex-mextner/ubuntu-tweaks ~/u
    system (capture preview, status) is allowed; writing happens only when the user runs a
    command with `--commit`.
 7. Extras (on disk, not declared) are reported, never removed.
+8. **One trusted `gsettings` / `dconf`.** The engine never resolves these two tools through `PATH` (an agent shell
+   puts Homebrew's `gsettings` first; it has no dconf backend and writes `~/.config/glib-2.0/settings/keyfile`, which
+   the desktop never reads). Every child process whose `argv[0]` is `gsettings` or `dconf` runs as
+   `/usr/bin/<tool>` with `GSETTINGS_BACKEND=dconf` (`ubuntu_tweaks/gsettings_tools.py`; a tool missing from
+   `/usr/bin` is "not installed", never a `PATH` fallback, and `doctor` checks the same path). `GioBackend` refuses to
+   start (exit 5) when Gio would use the keyfile or null backend; `memory` is the scratch backend of tests. While
+   `~/.config/glib-2.0/settings/keyfile` exists, `status` and `apply` (also `--dry-run`) print a warning that names
+   the opt-in module `stray-gsettings-keyfile` (none while that module is enabled: it reports the file as drift).
+9. **Scratch dconf without a bus.** `scripts/scratch-dconf ROOT write|read|dump` (`ubuntu_tweaks/scratch_dconf.py`)
+   keeps keys as a keyfile under `ROOT`, compiles them with `dconf compile` into `ROOT/config/dconf/user` and reads them
+   back through a profile naming only that database; the session bus is removed from every child (a bus-activated
+   `dconf-service` has the bus daemon's environment and would write the live database). It exits 5 when the scratch
+   database resolves to the account's `~/.config/dconf/user`; `tests/scratch_guard.py` applies the same refusal to the
+   dbus-run-session scenarios.
 
 ### Commands
 

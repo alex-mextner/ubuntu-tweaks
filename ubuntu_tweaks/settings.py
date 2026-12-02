@@ -26,6 +26,8 @@ Public API:
   ``user_value(schema, path, key) -> Variant | None``, ``default(schema, path, key) ->
   Variant``, ``write(schema, path, key, value)``, ``reset(schema, path, key)``,
   ``list_user_keys() -> tuple[UserKey, ...]``, ``schemas() -> tuple[SchemaInfo, ...]``.
+- ``GioBackend`` raises ``gsettings_tools.UntrustedBackendError`` (exit 5) at construction when Gio runs on the keyfile
+  or null backend; ``dconf dump`` runs as ``/usr/bin/dconf`` (``gsettings_tools.prepare``).
 - ``SchemaInfo(id, path)``: an installed schema and its fixed dconf directory (``None`` when
   relocatable); ``schemas()`` is how code maps a dconf directory back to the schema that owns it.
 - ``GioBackend(extra_schema_dirs=())``: the real backend (``Gio.SettingsSchemaSource`` chained
@@ -69,6 +71,7 @@ from gi.repository import Gio, GLib  # noqa: E402
 
 from ubuntu_tweaks.dconf_path import is_dconf_dir_path  # noqa: E402
 from ubuntu_tweaks.errors import ConfigError, UbuntuTweakError  # noqa: E402
+from ubuntu_tweaks.gsettings_tools import UntrustedBackendError, backend_problem, prepare  # noqa: E402
 
 type Variant = GLib.Variant
 type KeyFileData = dict[str, dict[str, str]]
@@ -182,6 +185,9 @@ def _check_value_type(schema: str, key: str, expected: str, value: Variant) -> N
 
 class GioBackend(SettingsBackend):
     def __init__(self, extra_schema_dirs: Sequence[Path] = ()) -> None:
+        problem = backend_problem(type(Gio.SettingsBackend.get_default()).__gtype__.name)
+        if problem is not None:
+            raise UntrustedBackendError(problem)
         self._dirs = tuple(extra_schema_dirs)
         source = Gio.SettingsSchemaSource.get_default()
         for directory in self._dirs:
@@ -267,7 +273,8 @@ class GioBackend(SettingsBackend):
 
     def list_user_keys(self) -> tuple[UserKey, ...]:
         try:
-            dump = subprocess.run(["dconf", "dump", "/"], capture_output=True, text=True, check=True, timeout=60).stdout
+            argv, env = prepare(["dconf", "dump", "/"])
+            dump = subprocess.run(argv, env=env, capture_output=True, text=True, check=True, timeout=60).stdout
         except FileNotFoundError as error:
             raise SettingsError("dconf is not installed (package dconf-cli)") from error
         except subprocess.TimeoutExpired as error:

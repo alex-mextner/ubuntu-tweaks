@@ -18,6 +18,7 @@ from gi.repository import GLib  # noqa: E402
 
 from ubuntu_tweaks.context import REPO_ROOT  # noqa: E402
 from ubuntu_tweaks.errors import ConfigError  # noqa: E402
+from ubuntu_tweaks.gsettings_tools import trusted_tool  # noqa: E402
 from ubuntu_tweaks.settings import (  # noqa: E402
     FakeBackend,
     FakeKey,
@@ -246,6 +247,8 @@ class ExtensionSchemaDirTests(unittest.TestCase):
 
 def find_tool(name: str) -> str | None:
     """Prefer the distro binary: a brew dbus-daemon cannot activate the distro's dconf service."""
+    if name == "dconf":
+        return trusted_tool(name)  # never a PATH lookalike (Homebrew's glib has no dconf backend)
     return shutil.which(name, path="/usr/bin:/bin") or shutil.which(name)
 
 
