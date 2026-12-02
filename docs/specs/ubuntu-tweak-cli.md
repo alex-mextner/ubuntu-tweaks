@@ -2157,6 +2157,10 @@ usable receipt, or whose receipt names a source the adapter does not translate (
 bare name would resolve against the public index), or that records more than one requirement (`--with`), constraints,
 a python pin or a marker (a spec would lose them), or a URL that carries a password, a token as the user of an https URL or a query other than uv's own `rev` / `tag` / `branch` /
 `subdirectory` (never proposed for a git-tracked profile), is written as the comment `# "name",  # source unknown: set the spec by hand`, never a made-up URL; such an item is not claimed by the proposal, so it stays untracked until the spec is set by hand.
+A proposal also omits a `uv` or `npm` item whose name `packages.toml` already declares under that manager's fallback
+(`pipx` for `uv`, `bun` for `npm`): the profile loader rejects one name listed under both, so pasting the line would make
+the next `apply` fail with a config error. Such an item is written as the comment `# "name",  # declared under pipx, uv's
+fallback: keep it there`, is not claimed by the proposal and stays untracked until the duplicate install is removed.
 
 **Commands.** `ubuntu-tweak coverage [--json] [--class untracked|tracked|excluded|secret] [--dry-run]` scans and
 prints the table with a count per class, exit 3 while an `untracked` item **without a ticket** remains (nothing else
@@ -2209,6 +2213,10 @@ that reason, never a silent `untracked`.
   or a file it cannot read: `untracked`, the detail ends with `mixed: needs a rule`. An email address counts as a
   secret pattern, as it does for `capture --commit` (so a `.gitconfig` with an `[user]` section is `secret`; link it
   from `files/` to track it).
+- `extensions`: an `extension:<uuid>` is `tracked` (owner `module <name>`) when an engine or profile module ships its
+  code (`metadata.json` of a `submodule` / `local` source), or when an ENABLED module lists it in `[extension] enable`
+  (code from a distribution package that the module switches on, e.g. `gsconnect`). A disabled module's list claims
+  nothing, so the same extension switched on by hand stays `untracked`.
 - `etc`: installer and debconf leftovers are engine rules with reasons (`*.curtin.orig` in `sources.list.d`,
   `snap.*` and `cloud-init-*` units, `/etc/default/{alsa,console-setup,kdump-tools,kexec,kexec.d,sysstat}`).
   `/etc/default/grub` is deliberately not one: it stays a finding until the profile claims it. An area this user

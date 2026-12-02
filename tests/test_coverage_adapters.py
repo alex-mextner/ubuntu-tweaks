@@ -849,6 +849,31 @@ class PackagesCaptureSourceTests(AdapterCase):
         (proposal,) = packages.capture(self.ctx, list(packages.discover(self.ctx)))
         return proposal.text
 
+    def test_a_name_declared_under_the_fallback_manager_is_commented_not_proposed(self) -> None:
+        write(self.profile_root / "packages.toml", 'pipx = ["glances"]\nbun = ["typescript"]\n')
+        self.tool("esphome", '[tool]\nrequirements = [{ name = "esphome" }]\n')
+        self.tool("glances", '[tool]\nrequirements = [{ name = "glances", extras = ["web"] }]\n')
+        self.machine(
+            {
+                ("uv", "tool", "list"): ok("esphome v1\nglances v4\n"),
+                ("npm", "ls", "-g", "--depth=0", "--parseable", "--prefix", str(self.home / ".local")): ok(
+                    f"{self.home}/.local/lib\n{self.home}/.local/lib/node_modules/typescript\n"
+                    f"{self.home}/.local/lib/node_modules/prettier\n"
+                ),
+            }
+        )
+        proposals = list(packages.capture(self.ctx, list(packages.discover(self.ctx))))
+        (proposal,) = proposals
+        self.assertEqual(
+            proposal.text,
+            'npm = [\n  "prettier",\n  # "typescript",  # declared under bun, npm\'s fallback: keep it there\n]\n\n'
+            'uv = [\n  "esphome",\n  # "glances",  # declared under pipx, uv\'s fallback: keep it there\n]\n',
+        )
+        self.assertEqual(sorted(item.id for item in proposal.items), ["npm:prettier", "uv:esphome"])
+        # what is pasted must stay loadable: a name under both a manager and its fallback is invalid config
+        write(self.profile_root / "packages.toml", 'pipx = ["glances"]\nbun = ["typescript"]\n' + proposal.text)
+        self.ctx.profile.load_packages()
+
     def test_a_git_receipt_gives_a_pep_508_direct_reference(self) -> None:
         self.tool(
             "hyper-qa", '[tool]\nrequirements = [{ name = "hyper-qa", git = "https://git.example.com/u/qa-cli.git" }]\n'
@@ -1065,6 +1090,27 @@ class ExtensionsTests(AdapterCase):
         write(self.repo / "ext/broken/metadata.json", "{not json")
         self.machine()
         self.assertEqual(extensions.owned(self.ctx), {"extension:dock@me": "module dock"})
+
+    def test_a_builtin_module_owns_the_uuids_it_enables_only_while_the_module_is_enabled(self) -> None:
+        self.module(
+            "gsconnect", '[source]\nkind = "builtin"\n[extension]\nenable = ["gsconnect@andyholmes.github.io"]\n'
+        )
+        self.module("tray", 'enabled = false\n[source]\nkind = "builtin"\n[extension]\nenable = ["tray@example.org"]\n')
+        self.module("plain", '[source]\nkind = "builtin"\n')  # no [extension] table at all
+        self.module("dock", '[source]\nkind = "local"\npath = "ext/dock"\n')
+        write(self.repo / "ext/dock/metadata.json", '{"uuid": "dock@me"}')
+        self.machine()
+        self.assertEqual(
+            extensions.owned(self.ctx),
+            {"extension:gsconnect@andyholmes.github.io": "module gsconnect", "extension:dock@me": "module dock"},
+        )
+        write(
+            self.profile_root / "profile.toml", "[modules.gsconnect]\nenabled = false\n[modules.tray]\nenabled = true\n"
+        )
+        self.assertEqual(
+            extensions.owned(self.ctx),
+            {"extension:tray@example.org": "module tray", "extension:dock@me": "module dock"},
+        )
 
 
 def md5(text: str) -> str:
