@@ -773,6 +773,7 @@ After doing one, run `ubuntu-tweak apply --commit` again.
 | a source file the module will not settle | `apt-sources` | a hand-written file declares a declared repository together with other ones, or a file the module wrote belongs to a source dropped from the profile; the module never edits the first and never deletes the second on its own | remove the duplicate lines from the file the output names, or declare the dropped source again (`enabled = false` removes it), then run `apply` again |
 | docker, the nvidia toolkit or a valid daemon.json missing | `docker-daemon` | the module configures docker, it does not install it, and never overwrites a daemon.json that is not a JSON object | add `docker.io` (or docker-ce via the `apt-sources` docker repository) and, for `nvidia_runtime = true`, `nvidia-container-toolkit` to `packages.toml`; fix a broken `/etc/docker/daemon.json` by hand; then run `apply` again |
 | The Firefox snap while root is unavailable | `firefox-snap-absent` | `snap remove firefox` needs root; the rootless run only removes the stale launcher | `ubuntu-tweak apply --only firefox-snap-absent --commit` (as your normal user: it asks for sudo itself, so your profile is found; no `--purge`, a snapshot is kept even with automatic snapshots off; `snap saved` lists it) (*`docs/specs/firefox-snap-absent.md`*) |
+| unsaved work in a `/tmp` clone, or a `/tmp` above the cap | `tmp-scratch` | the cap and the next reboot would lose a clone's uncommitted files, unpushed commits or stash, and a tmpfs cannot shrink below its content | push or discard the clones the install lists; free `/tmp` below the cap; then `apply` again (*`docs/specs/tmp-scratch.md`*) |
 | missing `python3` | `rig`, `dotfiles` | their installers need it (it ships with Ubuntu) | `sudo apt-get install -y python3` |
 
 ### Finish (`finish`): the human-only steps in one command
@@ -952,7 +953,9 @@ and says it is not cloned yet, and the *Manual steps* block lists the gh login i
 | `privacy-crash-reporting` | `system` (root), `enabled = false` | whoopsie.path / whoopsie.service masked and stopped, optionally apport `enabled=0`; opt-in, undecided by the owner (*`docs/specs/privacy-crash-reporting.md`*) |
 | `firefox-snap-absent` | `system` (root), rootless fallback, `enabled = false` | the Firefox snap removed (snapshot kept) and its stale user launcher gone; never the deb Firefox or `mimeapps.list` (*`docs/specs/firefox-snap-absent.md`*) |
 | `stray-gsettings-keyfile` | `system`, user, `enabled = false` | `~/.config/glib-2.0/settings/keyfile` (Homebrew gsettings' GKeyfile store) backed up to the state dir, then removed (*`docs/specs/stray-gsettings-keyfile.md`*) |
-| `inotify-limits` | `system` (root) | `/etc/sysctl.d/60-inotify.conf` with `fs.inotify.max_user_instances` (2048), applied with `sysctl --system` (*`docs/specs/inotify-limits.md`*) |
+| `inotify-limits` | `system` (root) | `/etc/sysctl.d/60-inotify.conf` with `fs.inotify.max_user_instances` (2048), applied with `sysctl --pattern <the key> --system` when the kernel is below it (*`docs/specs/inotify-limits.md`*) |
+| `tmp-scratch` | `system` (root) | a size and inode cap for the tmpfs `/tmp` (drop-in plus remount) and a tmpfiles.d age-out of agent scratch; refuses while a clone under `/tmp` holds unsaved work (*`docs/specs/tmp-scratch.md`*) |
+| `tmpdir` | `system`, user (`root = false`) | `TMPDIR=${HOME}/.cache/tmp` through `~/.config/environment.d`, the directory itself and a 14-day user tmpfiles age-out (*`docs/specs/tmp-scratch.md`*) |
 
 The init-pipeline modules (`base-tools`, `zsh`, `clipboard`, `git-gh`, `brew`; *Base modules*) are enabled by
 default and switchable per machine. No other module is added until it has real content.

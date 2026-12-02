@@ -48,6 +48,12 @@ The owner's rule: «все должно быть через Ubuntu-tweaks cli! �
 system (`status`, `list`, `coverage`, `capture` preview, `show`) is always fine. Tests never touch the real HOME,
 dconf or `/etc`.
 
+**Scratch goes in `$TMPDIR`, not `/tmp`:** `/tmp` is a tmpfs (RAM and swap); a session that left clones, venvs, caches
+or browser profiles there once filled it (25 GB) and stalled the workstation. Never `git clone`, create a venv, run a
+browser profile (`--user-data-dir`) or fix a `mktemp` path under `/tmp`: use `mktemp -d` (honours `$TMPDIR`, which
+the `tmpdir` module points at `~/.cache/tmp`) and push or discard clones before you finish. `scripts/check-tmp-scratch.sh`
+(run by `scripts/ci.sh`) flags such lines in tracked files; a line that must stay ends with `tmp-scratch: ok`.
+
 **If you already changed something by hand:** stop, do not pile more on top. Say so in your report. Then
 `ubuntu-tweak capture` (preview) and `ubuntu-tweak status` show what differs from the declaration; encode the change as
 a module or profile patch as above (or revert it), confirm with `--dry-run` that the plan now matches the machine,

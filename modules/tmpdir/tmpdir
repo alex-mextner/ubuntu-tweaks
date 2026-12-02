@@ -1,0 +1,144 @@
+#!/usr/bin/python3 -B
+"""tmpdir module: TMPDIR=$HOME/.cache/tmp for everything the user's systemd manager starts.
+
+    tmpdir check|status|plan|install     as the desktop user, never root
+
+Option (`[modules.tmpdir]`): `path` (a directory below the home, default ".cache/tmp"). Writes
+~/.config/environment.d/61-tmpdir.conf (`TMPDIR=${HOME}/<path>`, read by systemd's user manager at the next login:
+every app, terminal and agent session started from it inherits it) and creates the directory (mode 0700, the
+`/tmp` sticky bit does not exist there). Tools that honour TMPDIR (mktemp, bunx, uv, Python's tempfile, review-cli,
+Chromium profiles, AppImage extraction) then put their scratch on disk instead of in the tmpfs /tmp, which lives in
+RAM and swap. The directory is aged out by the user's own systemd-tmpfiles: the module writes
+~/.config/user-tmpfiles.d/ubuntu-tweaks-tmpdir.conf (`d %h/<path> 0700 - - 14d`: it also recreates the directory at login) and enables the stock
+`systemd-tmpfiles-clean.timer` of the user manager, so what tools leave there cannot fill the home disk.
+`TMPDIR_MODULE_HOME=DIR` stages the home (tests). Spec: docs/specs/tmp-scratch.md, *TMPDIR*.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from collections.abc import Mapping
+from pathlib import Path, PurePosixPath
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ubuntu_tweaks.managed_files import MARKER, ManagedDirectory, ManagedFile, ManagedFiles  # noqa: E402
+from ubuntu_tweaks.module_script import Finding, ModuleError, invoking_account, main, module_config  # noqa: E402
+from ubuntu_tweaks.process import Process  # noqa: E402
+
+HOME_ENV = "TMPDIR_MODULE_HOME"
+ENVIRONMENT_FILE = ".config/environment.d/61-tmpdir.conf"
+TMPFILES_FILE = ".config/user-tmpfiles.d/ubuntu-tweaks-tmpdir.conf"
+CLEAN_TIMER = "systemd-tmpfiles-clean.timer"
+PATH = re.compile(r"[A-Za-z0-9._/-]+")
+DEFAULT_PATH = ".cache/tmp"
+AGE = "14d"
+
+
+def parse_path(options: Mapping[str, object]) -> str:
+    unknown = sorted(set(options) - {"path"})
+    if unknown:
+        raise ModuleError(f"[modules.tmpdir] unknown option(s): {', '.join(unknown)}")
+    path = options.get("path", DEFAULT_PATH)
+    parts = PurePosixPath(path).parts if isinstance(path, str) else ()
+    if not parts or not PATH.fullmatch(path) or PurePosixPath(path).is_absolute() or ".." in parts:
+        raise ModuleError(
+            "[modules.tmpdir] path must be a plain relative directory below the home "
+            "(letters, digits, . _ - and /; no ..)"
+        )
+    return str(PurePosixPath(*parts))
+
+
+def render(path: str) -> str:
+    return (
+        f"{MARKER} (tmpdir): change [modules.tmpdir] in the profile instead.\n"
+        "# Scratch (mktemp, bunx, uv, venvs, clones, browser profiles, AppImage extracts) goes on disk, not into the\n"
+        "# tmpfs /tmp, which lives in RAM and swap. Read by systemd's user manager at login.\n"
+        f"TMPDIR=${{HOME}}/{path}\n"
+    )
+
+
+def render_tmpfiles(path: str) -> str:
+    return (
+        f"{MARKER} (tmpdir): change [modules.tmpdir] in the profile instead.\n"
+        "# Creates TMPDIR at every login if something removed it, and ages out its contents. Aging runs from the\n"
+        "# user manager's systemd-tmpfiles-clean.timer.\n"
+        f"d %h/{path} 0700 - - {AGE}\n"
+    )
+
+
+class Tmpdir(ManagedFiles):
+    name = "tmpdir"
+    requires_root = False
+
+    def __init__(self, home: Path, path: str, process: Process, *, staged: bool) -> None:
+        super().__init__(
+            home,
+            [
+                ManagedFile(home / ENVIRONMENT_FILE, render(path)),
+                ManagedFile(home / TMPFILES_FILE, render_tmpfiles(path)),
+            ],
+            [ManagedDirectory(home / path, 0o700)],
+            is_root=False,
+        )
+        self._process = process
+        self._staged = staged  # no user manager below a staged home
+
+    def _timer_enabled(self) -> bool:
+        return (
+            self._staged
+            or self._process.query(["systemctl", "--user", "is-enabled", CLEAN_TIMER]).stdout.strip() == "enabled"
+        )
+
+    def extra_findings(self) -> list[Finding]:
+        enabled = self._timer_enabled()
+        return [Finding(enabled, f"the user's {CLEAN_TIMER} is enabled", "" if enabled else "disabled")]
+
+    def needs_converge(self) -> bool:
+        return not self._timer_enabled()
+
+    def converge(self, changed: bool) -> None:
+        if not self._timer_enabled():
+            self._process.execute(["systemctl", "--user", "enable", "--now", CLEAN_TIMER])
+            sys.stdout.write(f"enabled the user's {CLEAN_TIMER}\n")
+
+    @property
+    def backup_root(self) -> Path:
+        return self._root / ".local/state/ubuntu-tweaks/backups" / self.name
+
+    def shown(self, path: Path) -> str:
+        return "~/" + str(path.relative_to(self._root))
+
+    def extra_plan(self, changed: bool) -> list[str]:
+        lines = (
+            ["  takes effect for new logins: systemd's user manager reads environment.d at its start"]
+            if changed
+            else []
+        )
+        if not self._timer_enabled():
+            lines.append(f"  systemctl --user enable --now {CLEAN_TIMER}")
+        return lines
+
+
+def build(env: Mapping[str, str]) -> Tmpdir:
+    path = parse_path(module_config(env))
+    staged = env.get(HOME_ENV)
+    if staged is None and os.geteuid() == 0:
+        raise ModuleError("tmpdir writes the user's home: run it as the desktop user, not as root")
+    return Tmpdir(Path(staged) if staged else invoking_account(env).home, path, Process(), staged=bool(staged))
+
+
+def cli(argv: list[str]) -> int:
+    try:
+        module = build(os.environ)
+    except ModuleError as error:
+        sys.stderr.write(f"tmpdir: {error}\n")
+        return 1
+    return main(module, argv, out=sys.stdout, err=sys.stderr)
+
+
+if __name__ == "__main__":
+    sys.exit(cli(sys.argv[1:]))

@@ -34,6 +34,11 @@ MARKER = "# Managed by ubuntu-tweaks"
 BACKUP_DIR = "var/backups/ubuntu-tweaks"
 
 
+def needs_backup(old: str | None) -> bool:
+    """A file somebody wrote by hand is saved before it is replaced; an empty one has nothing worth saving."""
+    return old is not None and bool(old.strip()) and not old.startswith(MARKER)
+
+
 @dataclass(frozen=True)
 class ManagedFile:
     path: Path
@@ -89,6 +94,11 @@ class ManagedFiles(Module):
 
     # -- facts -------------------------------------------------------------------------------------------------
 
+    @property
+    def backup_root(self) -> Path:
+        """Where a hand-written file is saved before it is replaced; a user-level module picks a path under HOME."""
+        return self._root / BACKUP_DIR / self.name
+
     def shown(self, path: Path) -> str:
         try:
             return "/" + str(path.relative_to(self._root))
@@ -127,20 +137,19 @@ class ManagedFiles(Module):
         lines: list[str] = []
         stale = self._stale_files()
         for item, old in stale:
-            if old is not None and not old.startswith(MARKER):
-                lines.append(f"  back up {self.shown(item.path)} to /{BACKUP_DIR}/{self.name}/<UTC timestamp>/")
+            if needs_backup(old):
+                backups = self.shown(self.backup_root)
+                lines.append(f"  back up {self.shown(item.path)} to {backups}/<UTC timestamp>/")
             lines.append(f"  write {self.shown(item.path)}")
             lines += unified_diff_lines(self.shown(item.path), old, item.text)
         lines += [f"  create {self.shown(item.path)} ({item.mode:04o})" for item in self._missing_directories()]
         lines += self.extra_plan(bool(stale))
-        if not lines and self.needs_converge():
-            lines += self.extra_plan(False)
         return lines or ["nothing to change"]
 
     # -- install -----------------------------------------------------------------------------------------------
 
     def _backup(self, path: Path) -> None:
-        target = self._root / BACKUP_DIR / self.name / self._stamp
+        target = self.backup_root / self._stamp
         target.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target / path.name)
 
@@ -152,7 +161,7 @@ class ManagedFiles(Module):
             raise NeedsManual(problem)
         stale = self._stale_files()
         for item, old in stale:
-            if old is not None and old.strip() and not old.startswith(MARKER):
+            if needs_backup(old):
                 self._backup(item.path)
             write_file(item.path, item.text, item.mode)
             sys.stdout.write(f"wrote {self.shown(item.path)}\n")
