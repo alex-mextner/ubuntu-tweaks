@@ -56,6 +56,42 @@ actions = [
 """
 
 
+AGENTS = """
+[[class]]
+name = "agents"
+match = { cgroup = "apps/*.scope" }
+display = { resolver = "cgroup-name" }
+actions = [
+  { stage = "warn", do = "notify", exec = "warn-hook" },
+  { stage = "unheeded", do = "kill_unit", grace_s = 300 },
+  { stage = "resolved", do = "notify", exec = "resolved-hook" },
+  { stage = "killed", do = "notify", exec = "killed-hook" },
+]
+"""
+
+DESKTOP_ONLY = """
+[[class]]
+name = "plain"
+match = { cgroup = "apps/*.scope" }
+display = { resolver = "cgroup-name" }
+actions = [
+  { stage = "warn", do = "notify" },
+  { stage = "unheeded", do = "kill_unit", grace_s = 300 },
+]
+"""
+
+DESKTOP_FREEZE = """
+[[class]]
+name = "plain-freeze"
+match = { cgroup = "apps/*.scope" }
+display = { resolver = "cgroup-name" }
+actions = [
+  { stage = "warn", do = "notify" },
+  { stage = "critical", do = "freeze" },
+]
+"""
+
+
 class Collect(list):
     def __call__(self, msg, prio=None):
         self.append(msg)
@@ -70,6 +106,7 @@ class FakeRunner:
         self.rc = rc
         self.calls = []
         self.on_run = None
+        self.notice_id = None  # what a `notify-send -p` prints: the desktop notification id
 
     def _record(self, argv, stdin, uid, extra_env):
         argv = shlex.split(argv) if isinstance(argv, str) else list(argv)
@@ -77,7 +114,8 @@ class FakeRunner:
         self.calls.append((cmd, stdin))
         if self.on_run:
             self.on_run(argv)
-        return act.RunResult(self.rc, "")
+        shown = f"{self.notice_id}\n" if argv[0] == "notify-send" and self.notice_id is not None else ""
+        return act.RunResult(self.rc, shown, shown)
 
     def run(self, argv, what, stdin, uid, extra_env=None, timeout_s=None, cls=None):
         return self._record(argv, stdin, uid, extra_env)
@@ -115,6 +153,9 @@ class FakeCgroup:
     def kill(self, unit, procs, protected_pids=frozenset()):
         self.calls.append(("kill", unit.key))
         return [unit.pids[-1]]
+
+    def still_sampled(self, unit, pid, procs):
+        return True
 
     def kill_unit(self, unit, procs, protected_pids=frozenset(), starts=None):
         self.calls.append(("kill_unit", unit.key, list(starts or [])))
@@ -642,20 +683,19 @@ class TickTest(DaemonBase):
         second.close()
         self.assertTrue(os.path.exists(sock), "the refused daemon removed the live daemon's socket")
 
-    def test_kill_of_an_unfrozen_tree_is_an_error_not_an_empty_ok(self):
-        # residual: a refused tree kill (no Frozen record, so no start times) must not read
-        # as "its processes are gone"
+    def test_kill_of_an_unfrozen_tree_uses_start_times_read_now(self):
+        # no Frozen record: the start times come from /proc at the moment of the stop, as freezing a tree does
         self.box.add_proc(100, 1, "omp", anon=1 * GB, uid=UID)
         self.box.add_proc(201, 100, "bun", anon=1 * GB, uid=UID)
         real = act.Cgroup(self.box.cg, kill_min_gb=0.5, proc_root=self.box.proc, pid_start=lambda pid: 5000 + pid)
         d = self.daemon(FailureOrderTest.OMP, shipped=False, cgroup=real)
+        d.stages.pid_start = lambda pid: 5000 + pid
         d.tick(now=1000.0)
         self.assertIn("pid-100", d.last.units)
-        with mock.patch.object(act.os, "kill") as kill:
+        with mock.patch.object(act.os, "kill") as sig:
             reply = d.handle({"req": "kill", "unit": "pid-100"})
-        kill.assert_not_called()
-        self.assertFalse(reply["ok"])
-        self.assertIn("pid-100: a tree is killed from its Frozen record", reply["error"])
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(sorted(c.args[0] for c in sig.call_args_list), [100, 201])
 
     def test_frozen_tree_is_killed_from_its_record_not_the_sample(self):
         # residual: the sampled unit lists the same members in another order (the sampler's
@@ -987,6 +1027,251 @@ actions = [{ stage = "warn", do = "notify", exec = "my-hook" }]
         self.assertEqual(self.cgroup.calls, [("freeze", key)])
         self.assertEqual(self.server.kinds().count("frozen"), 1)
         self.assertEqual(d.stages.frozen[key].reason[:11], "no channel:")
+
+
+class FindingLifecycleTest(DaemonBase):
+    """Ticket #143: only the offending unit is told, once per finding; a finding nobody reacts to
+    ends in the stop of the whole unit, reported to the class's hook; a resolved one is cleared."""
+
+    def hog(self, gb=9, name="hog"):
+        return self.app(gb=gb, leader=400, child=401, child_gb=6.0, rel=f"apps/{name}.scope")
+
+    def low_memory(self):
+        self.box.set_mem(avail=0.15 * TOTAL, swap_free_pct=50.0)
+
+    def calls_of(self, hook):
+        return [json.loads(stdin) for argv, stdin in self.runner.calls if argv[-1] == hook]
+
+    def test_only_the_offending_unit_is_warned(self):
+        self.app(gb=0.3, leader=300, rel="apps/idle-a.scope")
+        self.app(gb=0.5, leader=310, rel="apps/idle-b.scope")
+        key, _ = self.hog()
+        self.low_memory()
+        d = self.daemon(AGENTS, shipped=False)
+        self.ticks(d, 25, step=10.0)  # inside the grace period of AGENTS
+        warned = [p["unit"] for p in self.calls_of("warn-hook")]
+        self.assertEqual(warned, [key])
+        self.assertEqual(len(self.runner.calls), 1, self.runner.argvs())
+
+    def test_a_finding_that_lasts_an_hour_is_told_once(self):
+        key, scope = self.hog()
+        self.low_memory()
+        d = self.daemon(HOOKED, shipped=False)
+        self.ticks(d, 360, step=10.0)  # an hour
+        self.assertEqual([p["nth"] for p in self.calls_of("--memguard")], [1])
+        self.box.set_anon(scope, 12 * GB)  # it only grows: still the same finding
+        self.ticks(d, 360, start=4600.0, step=10.0)
+        self.assertEqual(len(self.calls_of("--memguard")), 1)
+
+    def test_a_finding_nobody_reacts_to_ends_in_the_stop_of_the_whole_unit_and_a_report(self):
+        key, _ = self.hog()
+        self.low_memory()
+        d = self.daemon(AGENTS, shipped=False)
+        d.tick(now=1000.0)
+        self.assertEqual(len(self.calls_of("warn-hook")), 1)
+        for t in range(1010, 1300, 10):  # inside the grace period of 300 s
+            d.tick(now=float(t))
+        self.assertEqual(self.cgroup.calls, [])
+        d.tick(now=1301.0)
+        self.assertEqual(self.cgroup.calls, [("kill_unit", key, [])])
+        self.assertEqual(self.cgroup.killed, [[400, 401]])
+        reports = self.calls_of("killed-hook")
+        self.assertEqual(len(reports), 1)
+        report = reports[0]
+        self.assertEqual((report["schema"], report["stage"], report["unit"]), (1, "killed", key))
+        self.assertEqual((report["killed_pids"], report["grace_s"]), ([400, 401], 300))
+        self.assertTrue(report["reasons"][0].startswith("(a)"))
+        stopped = [line for line in self.log if line.startswith(f"unheeded {key} ")]
+        self.assertEqual(len(stopped), 1, self.log)
+        self.assertIn("grace=300", stopped[0])
+        for t in range(1310, 1500, 10):  # the unit is dead for good: nothing is stopped or told twice
+            d.tick(now=float(t))
+        self.assertEqual(len(self.cgroup.calls), 1)
+        self.assertEqual(len(self.calls_of("killed-hook")), 1)
+
+    def test_a_unit_that_resolves_inside_the_grace_period_is_cleared_and_left_alone(self):
+        key, scope = self.hog()
+        self.low_memory()
+        d = self.daemon(AGENTS, shipped=False)
+        d.tick(now=1000.0)
+        self.box.set_anon(scope, 1 * GB)  # it reacted
+        self.box.set_mem(avail=0.60 * TOTAL, swap_free_pct=90.0)
+        for t in range(1010, 1500, 10):
+            d.tick(now=float(t))
+        self.assertEqual(self.cgroup.calls, [])
+        resolved = self.calls_of("resolved-hook")
+        self.assertEqual([(p["stage"], p["unit"]) for p in resolved], [("resolved", key)])
+        self.assertEqual(self.calls_of("killed-hook"), [])
+        # a later finding is a new one: told again, from #1
+        self.box.set_anon(scope, 9 * GB)
+        self.low_memory()
+        d.tick(now=1600.0)
+        self.assertEqual([p["nth"] for p in self.calls_of("warn-hook")], [1, 1])
+
+    def test_the_default_desktop_notice_is_closed_when_the_finding_resolves(self):
+        key, scope = self.hog()
+        self.low_memory()
+        d = self.daemon(DESKTOP_ONLY, shipped=False)
+        self.runner.notice_id = 77
+        d.tick(now=1000.0)
+        self.assertIn("notify-send", self.runner.argvs()[0])
+        self.box.set_anon(scope, 1 * GB)
+        self.box.set_mem(avail=0.60 * TOTAL, swap_free_pct=90.0)
+        for t in range(1010, 1400, 10):
+            d.tick(now=float(t))
+        closes = [a for a in self.runner.argvs() if "gdbus" in a]
+        self.assertEqual(len(closes), 1, self.runner.argvs())
+        self.assertEqual(closes[0][-1], "77")
+
+    def test_a_unit_that_left_has_its_notice_closed_and_no_resolved_report_after_the_stop(self):
+        key, scope = self.hog()
+        self.low_memory()
+        d = self.daemon(DESKTOP_ONLY, shipped=False)
+        self.runner.notice_id = 5
+        d.tick(now=1000.0)
+        d.tick(now=1301.0)  # no reaction: stopped, the default report is a critical desktop notice
+        self.assertEqual(self.cgroup.calls, [("kill_unit", key, [])])
+        critical = [a for a in self.runner.argvs() if "notify-send" in a and "critical" in a]
+        self.assertEqual(len(critical), 1, self.runner.argvs())
+        shutil.rmtree(scope)  # the kernel removed the scope
+        d.tick(now=1310.0)
+        # the report replaced the warning under its id, then let go of it: nothing closes the report
+        self.assertEqual([a for a in self.runner.argvs() if "gdbus" in a], [])
+        self.assertEqual(len([a for a in critical if "-r" in a and a[a.index("-r") + 1] == "5"]), 1, critical)
+
+    def test_a_frozen_unit_that_exits_has_its_notice_closed(self):
+        key, scope = self.hog()
+        self.box.set_mem(avail=3 * GB, swap_free_pct=50.0)  # critical: warned and frozen on one tick
+        d = self.daemon(DESKTOP_FREEZE, shipped=False)
+        self.runner.notice_id = 41
+        d.tick(now=1000.0)
+        self.assertIn(key, d.stages.frozen)
+        self.assertEqual(len([a for a in self.runner.argvs() if "notify-send" in a]), 1)
+        self.assertEqual([a for a in self.runner.argvs() if "gdbus" in a], [])
+        shutil.rmtree(scope)  # the frozen scope's last process was killed by hand
+        d.tick(now=1010.0)
+        self.assertNotIn(key, d.stages.frozen)
+        closes = [a for a in self.runner.argvs() if "gdbus" in a]
+        self.assertEqual([c[-1] for c in closes], ["41"], self.runner.argvs())
+
+    def test_a_frozen_scope_recreated_at_its_path_has_the_old_notice_closed(self):
+        """The key never leaves the sample, so only the frozen record's `exited` thaw notices it."""
+        key, scope = self.hog()
+        self.box.set_mem(avail=3 * GB, swap_free_pct=50.0)
+        d = self.daemon(DESKTOP_FREEZE, shipped=False)
+        self.runner.notice_id = 41
+        d.tick(now=1000.0)
+        self.assertIn(key, d.stages.frozen)
+        shutil.rmtree(scope)
+        self.hog()  # a new scope, new cgroup id, same path
+        self.box.set_mem(avail=0.6 * TOTAL, swap_free_pct=90.0)
+        d.tick(now=1010.0)
+        self.assertNotIn(key, d.stages.frozen)
+        closes = [a for a in self.runner.argvs() if "gdbus" in a]
+        self.assertEqual([c[-1] for c in closes], ["41"], self.runner.argvs())
+
+    def test_a_protected_unit_is_never_stopped_and_the_refusal_is_logged_once(self):
+        class Refusing(FakeCgroup):
+            def kill_unit(self, unit, procs, protected_pids=frozenset(), starts=None):
+                self.calls.append(("kill_unit", unit.key, []))
+                raise act.ProtectedUnit(unit.key)
+
+        key, _ = self.hog()
+        self.low_memory()
+        d = self.daemon(AGENTS, shipped=False, cgroup=Refusing())
+        d.tick(now=1000.0)
+        for t in range(1301, 1700, 10):
+            d.tick(now=float(t))
+        self.assertEqual(self.cgroup.calls, [("kill_unit", key, [])])
+        self.assertEqual(self.calls_of("killed-hook"), [])
+        self.assertEqual(len([line for line in self.log if "protected, refused" in line]), 1)
+
+    def test_a_stop_that_found_a_process_gone_is_tried_again_next_tick(self):
+        class Racy(FakeCgroup):
+            def kill_unit(self, unit, procs, protected_pids=frozenset(), starts=None):
+                self.calls.append(("kill_unit", unit.key, []))
+                return [] if len(self.calls) == 1 else list(unit.pids)
+
+        key, _ = self.hog()
+        self.low_memory()
+        d = self.daemon(AGENTS, shipped=False, cgroup=Racy())
+        d.tick(now=1000.0)
+        d.tick(now=1301.0)  # a sampled child exited first: nothing stopped, nothing reported
+        self.assertEqual(self.calls_of("killed-hook"), [])
+        d.tick(now=1303.0)
+        self.assertEqual(len(self.cgroup.calls), 2)
+        self.assertEqual(len(self.calls_of("killed-hook")), 1)
+
+    def test_the_grace_period_does_not_run_while_the_unit_is_frozen(self):
+        key, _ = self.hog()
+        self.low_memory()
+        d = self.daemon(AGENTS, shipped=False)
+        d.tick(now=1000.0)
+        ev = d.stages.freeze_unit(1010.0, d.last.units[key], "test")
+        self.assertIsNotNone(ev)
+        for t in range(1020, 1900, 20):
+            d.tick(now=float(t))
+        d.stages.discard(key)  # the user resumed it at t=1900
+        d.tick(now=1902.0)
+        self.assertEqual(self.cgroup.calls, [])
+        d.tick(now=2250.0)  # grace_s (300) after the thaw
+        self.assertEqual(len(self.cgroup.calls), 1)
+
+    def test_a_finding_that_stopped_for_a_while_starts_its_grace_period_over(self):
+        key, scope = self.hog()
+        self.low_memory()
+        d = self.daemon(AGENTS, shipped=False)
+        d.tick(now=1000.0)
+        self.box.set_anon(scope, 1 * GB)  # it reacted: no reason, yet not long enough to count as resolved
+        self.box.set_mem(avail=0.60 * TOTAL, swap_free_pct=90.0)
+        for t in range(1010, 1200, 10):
+            d.tick(now=float(t))
+        self.box.set_anon(scope, 9 * GB)
+        self.low_memory()
+        d.tick(now=1200.0)
+        d.tick(now=1305.0)  # more than grace_s after the first warning, but only 105 s into this run
+        self.assertEqual(self.cgroup.calls, [])
+        self.assertEqual(self.calls_of("resolved-hook"), [])
+        d.tick(now=1501.0)
+        self.assertEqual(len(self.cgroup.calls), 1)
+
+    def test_the_grace_period_after_a_thaw_counts_from_the_thaw_though_the_reasons_stopped_while_frozen(self):
+        key, scope = self.hog()
+        self.low_memory()
+        d = self.daemon(AGENTS, shipped=False)
+        d.tick(now=1000.0)
+        self.assertIsNotNone(d.stages.freeze_unit(1010.0, d.last.units[key], "test"))
+        self.box.set_anon(scope, 1 * GB)  # its reasons stop while it sits frozen
+        self.box.set_mem(avail=0.60 * TOTAL, swap_free_pct=90.0)
+        for t in range(1020, 1100, 20):
+            d.tick(now=float(t))
+        d.stages.discard(key)  # the user resumed it
+        self.box.set_anon(scope, 9 * GB)
+        self.low_memory()
+        d.tick(now=1112.0)
+        d.tick(now=1320.0)  # more than grace_s after the first warning, 208 s after the thaw
+        self.assertEqual([c for c in self.cgroup.calls if c[0] == "kill_unit"], [])
+        d.tick(now=1415.0)
+        self.assertEqual(len([c for c in self.cgroup.calls if c[0] == "kill_unit"]), 1)
+
+    def test_a_failed_stop_is_retried_after_a_minute(self):
+        class Flaky(FakeCgroup):
+            def kill_unit(self, unit, procs, protected_pids=frozenset(), starts=None):
+                self.calls.append(("kill_unit", unit.key, []))
+                if len(self.calls) == 1:
+                    raise OSError(13, "Permission denied")
+                return list(unit.pids)
+
+        key, _ = self.hog()
+        self.low_memory()
+        d = self.daemon(AGENTS, shipped=False, cgroup=Flaky())
+        d.tick(now=1000.0)
+        d.tick(now=1301.0)
+        d.tick(now=1330.0)  # inside the retry pause
+        self.assertEqual(len(self.cgroup.calls), 1)
+        d.tick(now=1365.0)
+        self.assertEqual(len(self.cgroup.calls), 2)
+        self.assertEqual(len(self.calls_of("killed-hook")), 1)
 
 
 class CriticalNotifyTest(DaemonBase):

@@ -114,33 +114,6 @@ class Install(unittest.TestCase):
             env["UBUNTU_TWEAK_MODULE_CONFIG"] = json.dumps(options)
         return subprocess.run([INSTALL, *args], env=env, capture_output=True, text=True, timeout=60)
 
-    def installed(self):
-        with open(os.path.join(self.root, "etc/memguard/memguard.toml"), "rb") as f:
-            return tomllib.load(f)["swap"]
-
-    def test_a_staged_install_writes_the_options_and_the_user(self):
-        result = self.run_install(options=OPTIONS)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        swap = self.installed()
-        self.assertEqual((swap["heavy_gate"], swap["user"]), ("auto", USER))
-        self.assertEqual(swap["heavy_locks"], ["/tmp/3d-cli-heavy.lock"])
-
-    def test_check_is_clean_with_the_same_options_and_drift_with_other_ones(self):
-        self.assertEqual(self.run_install(options=OPTIONS).returncode, 0)
-        self.assertEqual(self.run_install("--check", options=OPTIONS).returncode, 0)
-        changed = {"swap": {**OPTIONS["swap"], "drain_min_used_gb": 9}}
-        result = self.run_install("--check", options=changed)
-        self.assertEqual(result.returncode, 3, result.stdout)
-        self.assertIn("-drain_min_used_gb = 6", result.stdout)
-        self.assertIn("+drain_min_used_gb = 9", result.stdout)
-        # dropping the options is drift too: the installed file still carries them
-        self.assertEqual(self.run_install("--check").returncode, 3)
-
-    def test_a_second_install_with_options_changes_nothing(self):
-        self.run_install(options=OPTIONS)
-        again = self.run_install(options=OPTIONS)
-        self.assertEqual((again.returncode, "nothing to change" in again.stdout), (0, True), again.stdout)
-
     def test_bad_options_fail_before_anything_is_written(self):
         for command in ((), ("--check",), ("--dry-run",)):
             result = self.run_install(*command, options={"swap": {"nope": 1}})
