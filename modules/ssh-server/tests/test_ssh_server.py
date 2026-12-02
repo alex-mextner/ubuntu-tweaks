@@ -116,6 +116,10 @@ class FakeMachine(Process):
             lines = [f"LISTEN 0 128 {host}:{port} 0.0.0.0:*" for host, port in self.listeners()]
             return CommandResult(0, "\n".join(lines), "")
         if argv == [ssh.SSHD, "-t"]:
+            # the real sshd refuses to start the check without its privilege separation directory, which
+            # only ssh.service's RuntimeDirectory= creates: absent while the service is stopped or failed
+            if not (self.root / "run/sshd").is_dir():
+                return CommandResult(255, "", "Missing privilege separation directory: /run/sshd")
             return CommandResult(0 if self.sshd_ok else 255, "", "" if self.sshd_ok else "bad configuration option")
         return CommandResult(127, "", f"{argv[0]}: not faked")
 
@@ -392,6 +396,15 @@ class Install(Base):
             self.module(machine).apply()
         self.assertEqual(machine.executed, [])
         self.assertFalse((self.root / ssh.UNIT_DROPIN).exists())  # written only after sshd accepted the config
+
+    def test_a_stopped_sshd_without_its_runtime_directory_still_validates_and_starts(self):
+        # the boot failure this module repairs leaves ssh.service failed, so systemd has removed /run/sshd
+        # (RuntimeDirectory=sshd) and a bare `sshd -t` would say "Missing privilege separation directory"
+        machine = self.tailscale_box(active=False)
+        self.assertFalse((self.root / "run/sshd").exists())
+        self.module(machine).apply()
+        self.assertIn(("systemctl", "start", "ssh.service"), machine.executed)
+        self.assertEqual((self.root / "run/sshd").stat().st_mode & 0o777, 0o755)
 
     def test_a_second_run_after_a_rejection_still_reloads_the_units(self):
         machine = self.tailscale_box(sshd_ok=False)

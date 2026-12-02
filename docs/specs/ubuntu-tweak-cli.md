@@ -723,9 +723,26 @@ passwd $USER` shows `/usr/bin/zsh` afterwards (log out and in); `ls -ld /home/li
 by the user and `/home/linuxbrew/.linuxbrew/bin/brew --version` works; a second `init --commit` reports
 `0 changed`; with a token stored by `keychain set <your token_ref>` (the item `[git] token_ref` names), `gh auth status` is logged in
 and `git config --global --get-all credential.https://github.com.helper` names `gh auth git-credential`;
-without one, `status` lists `gh-login` as Missing and `apply --commit` still exits 0. Not yet observed on a
-real fresh machine: the Homebrew installer running non-interactively against a pre-created prefix
-(derived from reading the pinned script, not executed).
+without one, `status` lists `gh-login` as Missing and `apply --commit` still exits 0.
+
+Recorded 2026-11-03 (ticket #47), in a systemd container of the stock Ubuntu 26.04 image on the workstation (sudo-rs,
+a fresh user, network, no desktop session, so `--only base-tools,zsh,clipboard,git-gh,shell-rc,brew`; the
+workstation itself was not touched), after `scripts/bootstrap.sh` cloned the repository:
+
+- `init --commit` was `11 changed` in 1m19s: the apt batch, `chsh` (`getent passwd` then shows `/usr/bin/zsh`),
+  `~/.zprofile` and `~/.zshrc`, the prefix (`drwxr-xr-x alice alice /home/linuxbrew/.linuxbrew`), **the Homebrew
+  installer, non-interactively against the pre-created prefix: `Installation successful!`, `brew --version` is
+  `Homebrew 7.0.12`**, the `~/.bashrc` hook, and `brew install uv oven-sh/bun/bun`; `zsh -lc 'command -v brew uv
+  bun'` finds all three. A second `init --commit` was `0 changed` and `status` listed only `gh-login` (no token).
+- `gh-login` from the keychain was run against a stand-in GitHub Enterprise host (`[git] host`, a local HTTPS
+  endpoint with its own CA, `keychain` on a gnome-keyring unlocked in a private D-Bus session; no real GitHub token
+  was used): a token the host rejects is `needs manual: gh auth login (the keychain token was not accepted ...)`
+  and `init` exits 0; a token it accepts gives `gh auth status`: `Logged in to <host> account ... (keyring)`,
+  `credential.https://<host>.helper` names `gh auth git-credential`, the token is not in `hosts.yml` (gh keeps it
+  in the keyring), and the next `init --commit` is `Nothing to do` and `status` exits 0.
+- Only a real GitHub token and a real desktop session are missing from this record: `gh auth status` against
+  `github.com` from the owner's own keychain item, and the full `init --commit` with the settings phase (a
+  container has no `org.gnome.shell` schema, so the settings planner cannot run there).
 
 **rc files and the profile's `files/`.** The BASE phase runs before the FILES phase, so a file the profile links
 would be created or appended to by BASE and then replaced (with a backup) by the link. The rule, one for all:
@@ -2496,7 +2513,8 @@ the installer cannot tell which user to protect (a root shell without `sudo`), w
 existing file is left as it is (disabling a module never uninstalls).
 
 *Install order and validation.* As root: `apt-get install -y openssh-server` when missing; write the
-password-policy drop-in (rolled back when `sshd -t` rejects it); `sshd -t` **before** anything is
+password-policy drop-in (rolled back when `sshd -t` rejects it); `sshd -t` (after creating `/run/sshd`, mode 0755:
+sshd refuses to check without it and only a running `ssh.service` has it) **before** anything is
 restarted or the unit drop-in is written, so a rejected run leaves no file behind and the next run still
 reloads systemd; the unit drop-in, then `systemctl daemon-reload` when systemd says it is needed;
 `disable --now ssh.socket` when socket activation is on; `enable ssh.service`; `reset-failed` + `start`
@@ -2533,6 +2551,31 @@ marked):
   its name.
 - As the desktop user, `systemctl start --no-ask-password ssh.service` is still refused
   (memguard's rule is intact).
+
+Recorded 2026-11-03 (ticket #45), Ubuntu 26.04 container with systemd as PID 1, sudo-rs, a fresh user and a stand-in
+`tailscaled.service` that assigns `100.74.26.95` to `lo` four seconds after it starts (the real race), with this
+machine's drop-in (`Port 2223`, `ListenAddress 100.74.26.95`):
+
+- *Control, before the module*: `openssh-server` installed, `ssh.socket` off, `ssh.service` enabled; after a restart
+  of the container (the reboot) `ssh.service` was `failed` with `error: Bind to port 2223 on 100.74.26.95 failed:
+  Cannot assign requested address`, the boot failure of the previous section.
+- *The module*: `apply --only ssh-server` with `password_auth = false` and no key stopped with `needs manual:
+  ... no usable public key` and wrote nothing. With a key, the first real run exposed a bug: `sshd -t` said
+  `Missing privilege separation directory: /run/sshd` because `ssh.service` was failed, so systemd had removed the
+  `RuntimeDirectory=sshd`, and the module could not repair the very state it exists for. It now creates `/run/sshd`
+  (0755) before `sshd -t`, like Debian's init script (`modules/ssh-server/tests`, the fake `sshd -t` demands the
+  directory). After the fix `apply --commit --only ssh-server` was `1 changed`, `status` exited 0, a second
+  `apply` was `0 changed`, `ssh.socket` was `disabled` and `inactive`, `ssh.service` `enabled` and `active`
+  and `ss -ltn` showed sshd on `100.74.26.95:2223`.
+- *Reboot*: after the next restart `ssh.service` was `active`. With the four-second race the first start still
+  logged `Cannot assign requested address` once (the address did not exist yet), and the drop-in's
+  `Restart=on-failure` / `RestartSec=5` started it five seconds later; with an address that exists when `tailscaled`
+  is up (the normal case, `After=tailscaled.service`) the message is not expected at all, which the owner's machine
+  has to confirm with `journalctl -b -u ssh.service`.
+- *Logins*: `ssh -p 2223 bob@100.74.26.95` with the key worked; with `PreferredAuthentications=password` it ended
+  `Permission denied (publickey)`.
+- *memguard's rule*: with `modules/memguard/install.sh` installed, `systemctl start --no-ask-password ssh.service`
+  as the desktop user ended `Access denied as the requested operation requires interactive authentication`.
 
 #### Disks (`disks`, root)
 
@@ -2703,6 +2746,14 @@ Real-root verification: `sudo ubuntu-tweak apply --only passwords-app-polkit --c
 as the user, `ubuntu-tweak apply --only passwords-app --commit` converges and `status --only passwords-app`
 is 0 after `passwords-app signin`.
 
+Recorded 2026-11-03 (ticket #45), Ubuntu 26.04 container with systemd and polkitd, `passwords-app` cloned by hand
+from the public repository into `~/dev/passwords-app`: before, `pkaction --action-id
+io.github.alex_mextner.Passwords.unlock` said `No action with action id`; `apply --commit --only
+passwords-app-polkit` copied the policy (`root:root`, 644), `pkaction` then lists the action with
+`implicit active = auth_self`, `status` exited 0 and a second `apply` reported `0 changed`. In a headless container
+`pkcheck ... --process $$ -u` ends `Authorization requires authentication but no agent is available` (exit 2),
+which is the registered action asking for the login password; the password prompt itself needs a desktop session.
+
 #### Firefox (`firefox`, `firefox-policy`, `firefox-autologin`, `firefox-passkey-qr`)
 
 Request 9: *passwords are filled in Firefox, and Firefox signs in by itself at init.*
@@ -2848,6 +2899,26 @@ organization, a login page is filled, `ubuntu-tweak status --only firefox,firefo
 exits 0; the first start shows the WebExtension-backend prompt (answer *Allow*). For the passkey module: on a
 machine without Bluetooth and with Home Assistant, `bluetoothctl list` shows a virtual `hciN` and
 `webauthn.io` offers the phone/QR option.
+
+Recorded 2026-11-03 (ticket #45), Ubuntu 26.04 containers with sudo-rs, the workstation untouched:
+
+- *Policy on the Mozilla deb*: with a stand-in `.xpi` (a zip with a `META-INF/*.rsa` entry, which is all the
+  module checks) staged for a fresh user, `apply --commit --only firefox-policy` wrote `/etc/firefox/extensions/<id>.xpi`
+  and merged `policies.json`, `status` exited 0 and a second `apply` reported `0 changed`; Mozilla's Firefox 159 deb
+  (apt repository key fingerprint `35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3`) started headless with a fresh profile
+  listed the `ExtensionSettings` entry under *Active* on `about:policies`.
+- *Not covered*: the Firefox **snap** (no snapd in a container: the `etc-firefox` plug and `snap connect` branch
+  stay fake-process tests), `about:addons` showing the add-on as installed by the organization (needs the real
+  Mozilla signature from the owner's AMO key), autofill on a login page and the WebExtension-backend prompt (need
+  a desktop session).
+- *Phone-QR step 3*, through the module's preview (`apply --only firefox-passkey-qr`, the installer's `--dry-run
+  --yes install`): with `PASSKEY_QR_BLUETOOTH_DIR` holding a real `hci0` it prints `local adapter(s) present: hci0
+  - nothing to do` and lists no bridge action; with an empty adapter directory and `HA_URL` set it lists the ten
+  bridge actions (`ha-ble-vhci` venv and pip install, token and URL files, udev rule, `modprobe hci_vhci`,
+  `bluetooth.service`, the user service, `bluetoothctl power on`); with neither it ends `needs you: No Bluetooth
+  adapter and no Home Assistant found`. The bridge itself was **not installed**: `modprobe hci_vhci` and `/dev/vhci`
+  belong to the host's kernel, which a container must not touch. That install, and the QR option on `webauthn.io`,
+  stay for a PC without Bluetooth.
 
 ### Install
 

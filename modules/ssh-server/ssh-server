@@ -372,6 +372,12 @@ class SshServer(Module):
         self._process.execute(list(argv))
 
     def _validate(self) -> None:
+        # `sshd -t` needs /run/sshd, which only ssh.service's RuntimeDirectory= creates and removes again when
+        # the service stops: exactly the state of the boot failure this module repairs. Debian's own init
+        # script makes the same directory (mode 0755) before it checks the configuration.
+        runtime = self._path("run/sshd")
+        runtime.mkdir(parents=True, exist_ok=True)
+        runtime.chmod(0o755)
         result = self._process.query([SSHD, "-t"], timeout=20)
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()
