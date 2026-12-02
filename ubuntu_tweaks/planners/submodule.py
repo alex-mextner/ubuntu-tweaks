@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
+from ubuntu_tweaks import ui
 from ubuntu_tweaks.actions import Action, ManualStepRequired, Phase
 from ubuntu_tweaks.context import Context
 from ubuntu_tweaks.extension import extension_modules
@@ -78,8 +79,6 @@ def extras(ctx: Context, backend: SettingsBackend) -> Sequence[str]:
     for line in listing.splitlines():
         if line.startswith("+"):  # `git submodule status`: '+' = checked out at another commit
             sha, path = line[1:].split()[:2]
-            lines.append(
-                f"submodule {path} is at {sha[:12]}, not the commit the umbrella records "
-                "(dev work: apply never resets it, only `ubuntu-tweak update` moves it)"
-            )
+            # data for `status --json`: never translated
+            lines.append(ui.english("submodule.extra", path=path, sha=sha[:12]))
     return lines

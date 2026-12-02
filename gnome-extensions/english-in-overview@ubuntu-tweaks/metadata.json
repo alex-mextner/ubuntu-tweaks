@@ -1,5 +1,5 @@
 {
-  "uuid": "english-in-overview@ultra",
+  "uuid": "english-in-overview@ubuntu-tweaks",
   "name": "English in Overview",
   "description": "Switches the keyboard layout to English (us) whenever the Activities overview / app launcher opens.",
   "shell-version": ["50"]

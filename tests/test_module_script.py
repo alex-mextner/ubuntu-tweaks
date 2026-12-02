@@ -53,21 +53,21 @@ class ModuleConfig(unittest.TestCase):
 
 class InvokingAccount(unittest.TestCase):
     def lookups(self):
-        users = {"alex": passwd("alex", 1000, "/home/alex"), "root": passwd("root", 0, "/root")}
+        users = {"alice": passwd("alice", 1000, "/home/alice"), "root": passwd("root", 0, "/root")}
         by_uid = {entry.pw_uid: entry for entry in users.values()}
         return {"lookup_name": users.__getitem__, "lookup_uid": by_uid.__getitem__}
 
     def test_sudo_user_wins_for_root(self):
-        account = kit.invoking_account({"SUDO_USER": "alex"}, euid=0, **self.lookups())
-        self.assertEqual((account.name, account.home, account.uid), ("alex", Path("/home/alex"), 1000))
+        account = kit.invoking_account({"SUDO_USER": "alice"}, euid=0, **self.lookups())
+        self.assertEqual((account.name, account.home, account.uid), ("alice", Path("/home/alice"), 1000))
 
     def test_pkexec_uid(self):
         account = kit.invoking_account({"PKEXEC_UID": "1000"}, euid=0, **self.lookups())
-        self.assertEqual(account.name, "alex")
+        self.assertEqual(account.name, "alice")
 
     def test_unprivileged_caller_is_itself_whatever_the_environment_says(self):
         account = kit.invoking_account({"SUDO_USER": "root"}, euid=1000, **self.lookups())
-        self.assertEqual(account.name, "alex")
+        self.assertEqual(account.name, "alice")
 
     def test_plain_root_stays_root(self):
         self.assertEqual(kit.invoking_account({}, euid=0, **self.lookups()).name, "root")
@@ -135,6 +135,22 @@ class Plan(unittest.TestCase):
     def test_default_plan_is_empty(self):
         out = io.StringIO()
         self.assertEqual(kit.main(FixedModule([]), ["plan"], out=out, err=io.StringIO()), kit.EXIT_OK)
+        self.assertEqual(out.getvalue(), "")
+
+
+class Outlook(unittest.TestCase):
+    def test_outlook_prints_the_modules_one_line_and_exits_zero(self):
+        class Looking(FixedModule):
+            def outlook(self):
+                return "next switch at 19:05"
+
+        out = io.StringIO()
+        self.assertEqual(kit.main(Looking([]), ["outlook"], out=out, err=io.StringIO()), kit.EXIT_OK)
+        self.assertEqual(out.getvalue(), "next switch at 19:05\n")
+
+    def test_a_module_without_an_outlook_prints_nothing(self):
+        out = io.StringIO()
+        self.assertEqual(kit.main(FixedModule([]), ["outlook"], out=out, err=io.StringIO()), kit.EXIT_OK)
         self.assertEqual(out.getvalue(), "")
 
 

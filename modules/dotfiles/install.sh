@@ -73,6 +73,8 @@ is_repo() {
 # the stored remote.origin.url (get-url would expand url.<base>.insteadOf rewrites)
 origin_url() { git -C "$dir" config --get remote.origin.url 2>/dev/null || echo none; }
 origin_ok() { [ -z "$repo" ] || ident same-repo "$(origin_url)" "$repo"; }
+# one wording for the plan and the install, so the preview says what the run will do
+origin_mismatch() { echo "$dir has origin $(origin_url), not $repo; run git -C $dir remote set-url origin $repo, or fix the repo option"; }
 clean() { [ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ]; }
 # "ahead behind" against the last-fetched upstream; empty when there is none
 counts() { git -C "$dir" rev-list --left-right --count 'HEAD...@{u}' 2>/dev/null || true; }
@@ -116,6 +118,8 @@ if [ "$mode" = plan ]; then
   [ -z "$repo" ] || echo "dotfiles repository: $repo (${source:-given}${login:+, gh login $login})"
   if [ ! -e "$dir" ]; then
     clone_command
+  elif is_repo && ! origin_ok; then
+    echo "needs manual: $(origin_mismatch)"
   elif is_repo; then
     echo "git -C $dir fetch, then fast-forward when the working tree is clean (no file of the repository is written otherwise)"
   else
@@ -144,7 +148,7 @@ if [ ! -e "$dir" ]; then
 fi
 
 is_repo || manual "$dir exists and is not a git checkout; move it away or set [modules.dotfiles] dir"
-origin_ok || manual "$dir has origin $(origin_url), not $repo; run git -C $dir remote set-url origin $repo, or fix the repo option"
+origin_ok || manual "$(origin_mismatch)"
 git -C "$dir" fetch --quiet origin 2>/dev/null || { echo "$dir: could not fetch (offline?), left as it is"; remember; exit 0; }
 read -r ahead behind <<<"$(counts)"
 if [ -z "${behind:-}" ] || [ "$behind" = 0 ]; then

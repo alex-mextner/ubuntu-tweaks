@@ -75,5 +75,6 @@ def _run(ctx: Context, args: argparse.Namespace, root: RootSession) -> int:
         extra_actions=[cli_link],
         title="",
         preview_footer="init.preview_footer",
+        command="init",
         root=root,
     )

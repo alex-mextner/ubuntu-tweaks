@@ -31,7 +31,7 @@ Public API: ``build(ctx, backend, *, process=None, home=None)``, ``installed_apt
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -43,6 +43,16 @@ from ubuntu_tweaks.process import CommandError, Process
 from ubuntu_tweaks.settings import SettingsBackend
 
 type Lister = Callable[[Process, Sequence[str]], set[str]]
+
+
+def _reason_text(notes: Sequence[tuple[str, str]], listed: int) -> str:
+    """The reasons of the entries an action still installs, as one line: a lone entry is described by its reason
+    alone, several as ``name: reason`` pairs (entries without a reason are left out)."""
+    if not notes:
+        return ""
+    if listed == 1:
+        return notes[0][1]
+    return "; ".join(f"{name}: {reason}" for name, reason in notes)
 
 
 def installed_apt(process: Process, names: Sequence[str]) -> set[str]:
@@ -83,9 +93,12 @@ class PackageAction(Action):
         *,
         needs_root: bool,
         before: Sequence[str] | None = None,
+        reasons: Mapping[str, str] | None = None,
     ) -> None:
         self._manager = manager
         self._names = tuple(names)
+        self._reasons = reasons or {}
+        self._last_missing: list[str] | None = None
         self._process = process
         self._lister = lister
         self._install_argv = install_argv
@@ -94,7 +107,14 @@ class PackageAction(Action):
 
     def _missing(self) -> list[str]:
         present = self._lister(self._process, self._names)
-        return [name for name in self._names if name not in present]
+        self._last_missing = [name for name in self._names if name not in present]
+        return self._last_missing
+
+    def reason(self) -> str:
+        """The reasons of the packages the last ``describe()`` listed (``line()`` asks for it right after, so the
+        installed-check is not run a second time)."""
+        missing = self._last_missing if self._last_missing is not None else self._missing()
+        return _reason_text([(name, self._reasons[name]) for name in missing if name in self._reasons], len(missing))
 
     def check(self) -> bool:
         return not self._missing()
@@ -198,8 +218,17 @@ class ToolPackageAction(Action):
     kind = "package"
     scope = None
 
-    def __init__(self, manager: str, entries: Sequence[Entry], process: Process, home: Path) -> None:
+    def __init__(
+        self,
+        manager: str,
+        entries: Sequence[Entry],
+        process: Process,
+        home: Path,
+        reasons: Mapping[str, str] | None = None,
+    ) -> None:
         self._manager = manager
+        self._reasons = reasons or {}  # spec -> the reason next to it in packages.toml
+        self._last_specs: list[str] | None = None  # what describe() last listed; None until it ran
         self.key = f"tool-package:{manager}"  # describe() changes while the action runs
         self._fallback = tool_packages.FALLBACK.get(manager)
         self._entries = tuple(entries)
@@ -225,9 +254,20 @@ class ToolPackageAction(Action):
             return None
         return ManagerMissing(self._manager)
 
+    def _shown_specs(self) -> list[str]:
+        """What the action's line names: the first attempt's list once ``run()`` went for it, else what is missing."""
+        return self.missing_specs() if self._ran is None else self._ran
+
     def describe(self) -> str:
-        specs = self.missing_specs() if self._ran is None else self._ran
+        specs = self._shown_specs()
+        self._last_specs = list(specs)
         return f"{self._manager}: install {', '.join(specs)}"
+
+    def reason(self) -> str:
+        """The reasons of the specs the last ``describe()`` listed (``line()`` asks right after, so the installed
+        check is not run twice); without a ``describe()`` first, of the specs it would list now."""
+        specs = self._last_specs if self._last_specs is not None else self._shown_specs()
+        return _reason_text([(spec, self._reasons[spec]) for spec in specs if spec in self._reasons], len(specs))
 
     def run(self) -> None:
         specs = self.missing_specs()
@@ -284,6 +324,11 @@ def build(
 ) -> Sequence[Action]:
     runner = process or Process()
     packages = ctx.profile.load_packages()
+    reasons = ctx.profile.package_reasons()
+
+    def noted(manager: str) -> dict[str, str]:
+        return {entry: reason for (kind, entry), reason in reasons.items() if kind == manager}
+
     for manager, names in (
         ("apt", packages.apt),
         ("snap", packages.snap),
@@ -305,6 +350,7 @@ def build(
                 lambda names: ["apt-get", "install", "-y", *names],
                 needs_root=True,
                 before=["apt-get", "update"] if packages.apt_update else None,
+                reasons=noted("apt"),
             )
         )
     for label, names, flags in (("snap", packages.snap, ()), ("snap --classic", packages.snap_classic, ("--classic",))):
@@ -317,6 +363,7 @@ def build(
                     installed_snap,
                     lambda missing, flags=flags: ["snap", "install", *flags, *missing],
                     needs_root=True,
+                    reasons=noted("snap" if not flags else "snap_classic"),
                 )
             )
     if packages.flatpak:
@@ -328,11 +375,12 @@ def build(
                 installed_flatpak,
                 lambda names: ["flatpak", "install", "-y", "--noninteractive", packages.flatpak_remote, *names],
                 needs_root=False,
+                reasons=noted("flatpak"),
             )
         )
     for manager in tool_packages.TOOL_MANAGERS:
         specs = getattr(packages, manager)
         if specs:
             entries = [(tool_packages.parse_spec(manager, spec), spec) for spec in specs]
-            actions.append(ToolPackageAction(manager, entries, runner, home or Path.home()))
+            actions.append(ToolPackageAction(manager, entries, runner, home or Path.home(), noted(manager)))
     return actions

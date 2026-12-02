@@ -1,0 +1,83 @@
+#!/usr/bin/python3 -B
+"""auto-dark module: light and dark mode follow sunrise and sunset, on by default.
+
+    auto-dark check            exit 0 satisfied, 3 unsatisfied (read-only)
+    auto-dark status           the same facts, one line each, with the schedule and the next switch
+    auto-dark plan             what install would change
+    auto-dark install          as the desktop user: the user timer, then the style for this moment
+    auto-dark tick [--at TIME] [--force]
+                               what the timer runs every five minutes: switch when the phase changed.
+                               --at takes an ISO local time (a forced clock for evidence and tests),
+                               --force sets the phase even when it did not change.
+
+Options come from `[modules.auto-dark]` in profile.toml (UBUNTU_TWEAK_MODULE_CONFIG). Spec: docs/specs/auto-dark.md.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from auto_dark_lib import GSETTINGS, AutoDark  # noqa: E402
+
+from ubuntu_tweaks.checkout import stable_checkout  # noqa: E402
+from ubuntu_tweaks.errors import UbuntuTweakError  # noqa: E402
+from ubuntu_tweaks.module_script import ModuleError, invoking_account, main, module_config  # noqa: E402
+from ubuntu_tweaks.process import CommandError, Process  # noqa: E402
+
+
+ROOT_ENV = "UBUNTU_TWEAK_AUTO_DARK_ROOT"
+GSETTINGS_ENV = "UBUNTU_TWEAK_AUTO_DARK_GSETTINGS"
+
+
+def build() -> AutoDark:
+    if os.geteuid() == 0:
+        raise ModuleError("auto-dark acts for the desktop user: run it as that user, not as root")
+    checkout = stable_checkout(Path(__file__).resolve().parents[2], os.environ).root
+    return AutoDark(
+        invoking_account(os.environ).home,
+        Process(),
+        module_config(os.environ),
+        checkout=checkout,
+        env=os.environ,
+        system_root=Path(os.environ.get(ROOT_ENV, "/")),  # a test seam: the tree whose usr/share/themes is read
+        gsettings=os.environ.get(GSETTINGS_ENV, GSETTINGS),  # a test seam: the program that stands for /usr/bin/gsettings
+    )
+
+
+def tick(module: AutoDark, argv: list[str]) -> int:
+    force = "--force" in argv
+    rest = [word for word in argv if word != "--force"]
+    now: datetime | None = None
+    if rest[:1] == ["--at"] and len(rest) == 2:
+        try:
+            now = datetime.fromisoformat(rest[1]).astimezone()
+        except ValueError:
+            sys.stderr.write(f"auto-dark: --at takes an ISO local time like 2026-11-03T21:00, got {rest[1]!r}\n")
+            return 2
+    elif rest:
+        sys.stderr.write("usage: auto-dark tick [--at ISO-TIME] [--force]\n")
+        return 2
+    try:
+        print(module.tick(now, force=force))
+    except (CommandError, UbuntuTweakError, OSError) as error:
+        sys.stderr.write(f"auto-dark: {error}\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        module = build()
+    except ModuleError as error:
+        sys.stderr.write(f"auto-dark: {error}\n")
+        sys.exit(1)
+    if sys.argv[1:2] == ["tick"]:
+        sys.exit(tick(module, sys.argv[2:]))
+    sys.exit(main(module, sys.argv[1:], out=sys.stdout, err=sys.stderr))

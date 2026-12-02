@@ -132,6 +132,54 @@ class DiscoveryTests(TempDirCase):
         identity.discover_via_gh(process)
         self.assertEqual(process.queries, [USER, LIST])
 
+    def test_the_gh_calls_of_one_discovery_share_a_budget_inside_the_module_check_limit(self) -> None:
+        now = [0.0]
+        timeouts: list[float] = []
+
+        class Slow(FakeProcess):
+            def query(self, argv, *, timeout=60.0, cwd=None):
+                timeouts.append(timeout)
+                now[0] += timeout  # every call takes as long as it may
+                return super().query(argv, timeout=timeout, cwd=cwd)
+
+        many = json.loads(listing(*(f"repo{i}" for i in range(identity.LIST_LIMIT))).stdout)
+        found = identity.discover_via_gh(Slow({USER: ok("alice"), LIST: ok(json.dumps(many))}), clock=lambda: now[0])
+        self.assertLessEqual(sum(timeouts), identity.DISCOVERY_BUDGET_SECONDS + len(timeouts))
+        self.assertLess(identity.DISCOVERY_BUDGET_SECONDS + 1, 60)
+        self.assertEqual(timeouts[:2], [identity.GH_TIMEOUT_SECONDS, identity.GH_LIST_TIMEOUT_SECONDS])
+        self.assertEqual(len(timeouts), 3)  # login, listing, one view; the budget is spent before the next view
+        self.assertIn("too slowly", found.manual)
+        self.assertTrue(found.transient)
+
+    def test_a_match_found_after_a_name_that_ran_out_of_time_is_not_taken_for_the_answer(self) -> None:
+        """``dotfiles`` outranks ``.dotfiles`` but was never asked for: picking ``.dotfiles`` (and caching it for an
+        hour) could be the wrong repository."""
+        now = [0.0]
+
+        class Slow(FakeProcess):
+            def query(self, argv, *, timeout=60.0, cwd=None):
+                now[0] += timeout
+                return super().query(argv, timeout=timeout, cwd=cwd)
+
+        many = json.loads(listing(*(f"repo{i}" for i in range(identity.LIST_LIMIT - 1))).stdout)
+        many.append({"name": ".dotfiles", "nameWithOwner": "alice/.dotfiles"})
+        found = identity.discover_via_gh(Slow({USER: ok("alice"), LIST: ok(json.dumps(many))}), clock=lambda: now[0])
+        self.assertIsNone(found.repo)
+        self.assertIn("too slowly", found.manual)
+        self.assertTrue(found.transient)
+
+    def test_a_budget_spent_on_the_login_still_answers(self) -> None:
+        now = [0.0]
+
+        class Hung(FakeProcess):
+            def query(self, argv, *, timeout=60.0, cwd=None):
+                now[0] += 100
+                return CommandResult(124, "", "timed out")
+
+        found = identity.discover_via_gh(Hung(), clock=lambda: now[0])
+        self.assertTrue(found.transient)
+        self.assertIn("timed out", found.manual)
+
 
 class NamesTests(TempDirCase):
     def test_the_clone_target_is_dot_files_for_that_name_else_the_repo_name_in_home(self) -> None:
@@ -295,10 +343,68 @@ class LocateTests(TempDirCase):
         self.assertEqual(location.root, self.home / ".files/ubuntu")
         self.assertEqual((location.login, location.manual), ("alice", None))
 
-    def test_a_manual_step_is_not_cached(self) -> None:
-        location = self.locate(FakeProcess({USER: CommandResult(4, "", "gh auth login")}))
-        self.assertIn("gh auth login", location.manual)
-        self.assertFalse(self.cache.exists())
+    def test_a_logged_out_verdict_is_cached_and_costs_no_second_gh_call(self) -> None:
+        gh_config = self.tmp / "gh-config"
+        self.env["GH_CONFIG_DIR"] = str(gh_config)
+        first = FakeProcess({USER: CommandResult(4, "", "gh auth login")})
+        self.assertIn("gh auth login", self.locate(first).manual)
+        self.assertEqual(len(first.queries), 1)
+        second = FakeProcess()
+        again = self.locate(second)
+        self.assertIn("gh auth login", again.manual)
+        self.assertEqual(second.queries, [])  # answered from the cache: gh was not spawned
+
+    def test_a_logged_out_verdict_ends_when_gh_files_change(self) -> None:
+        gh_config = self.tmp / "gh-config"
+        self.env["GH_CONFIG_DIR"] = str(gh_config)
+        self.locate(FakeProcess({USER: CommandResult(4, "", "gh auth login")}))
+        write(gh_config / "hosts.yml", "github.com:\n  user: alice\n")  # `gh auth login` wrote it
+        process = gh(".files")
+        self.assertEqual(self.locate(process).repo.spec, "alice/.files")
+        self.assertTrue(process.queries)
+
+    def test_a_logged_out_verdict_is_asked_again_after_a_minute(self) -> None:
+        """A locked keyring (timer, ssh session) fails the login without touching gh's files: logging in later
+        must not wait an hour for the answer to change."""
+        self.locate(FakeProcess({USER: CommandResult(4, "", "gh auth login")}))
+        process = gh(".files")
+        before = identity.locate(
+            home=self.home, env=self.env, process=FakeProcess(), now=1000.0 + identity.FAILURE_TTL_SECONDS - 1
+        )
+        self.assertIn("gh auth login", before.manual)
+        late = identity.locate(
+            home=self.home, env=self.env, process=process, now=1000.0 + identity.FAILURE_TTL_SECONDS + 1
+        )
+        self.assertEqual(late.repo.spec, "alice/.files")
+        self.assertTrue(process.queries)
+
+    def test_a_missing_gh_stays_remembered_for_the_whole_cache_time(self) -> None:
+        first = self.locate(FakeProcess())  # FakeProcess answers 127 to everything: gh is not installed
+        self.assertIn("gh is not installed", first.manual)
+        mid = identity.locate(
+            home=self.home, env=self.env, process=FakeProcess(), now=1000.0 + identity.FAILURE_TTL_SECONDS + 1
+        )
+        self.assertEqual(mid.source, Source.CACHE)
+        process = gh(".files")
+        late = identity.locate(home=self.home, env=self.env, process=process, now=1000.0 + CACHE_TTL_SECONDS + 1)
+        self.assertEqual(late.repo.spec, "alice/.files")
+        self.assertTrue(process.queries)
+
+    def test_a_cache_entry_from_before_the_missing_gh_field_is_short_lived(self) -> None:
+        old = {
+            "discovery": {
+                "checked_at": 1000.0,
+                "failure": "not logged in to GitHub: run `gh auth login`",
+                "transient": False,
+                "account": identity._gh_account(self.home, self.env),
+            }
+        }
+        write(self.cache, json.dumps(old))
+        process = gh(".files")
+        late = identity.locate(
+            home=self.home, env=self.env, process=process, now=1000.0 + identity.FAILURE_TTL_SECONDS + 1
+        )
+        self.assertEqual(late.repo.spec, "alice/.files")
 
     def test_an_unreachable_github_is_remembered_for_a_minute_only(self) -> None:
         offline = FakeProcess({USER: CommandResult(1, "", "error connecting to api.github.com")})

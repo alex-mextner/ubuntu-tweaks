@@ -1,6 +1,7 @@
 # ubuntu-tweaks
 
-My personal Ubuntu (GNOME, Wayland) tweaks.
+Declarative Ubuntu (GNOME, Wayland) setup: modules for tweaks and extensions, plus your own settings profile,
+applied by one CLI that previews first and repairs drift.
 
 ## Install
 
@@ -10,35 +11,62 @@ repo with its submodules to `~/ubuntu-tweaks` (override with `UBUNTU_TWEAKS_DIR`
 The CLI keeps its links (extensions, `~/.local/bin/ubuntu-tweak`) in one stable checkout: `$UBUNTU_TWEAKS_DIR`, else the main
 working tree of the repo it runs from, so running from a temporary git worktree never leaves dangling links (spec: *Checkout*).
 
-First, your settings profile lives in a repo of your own GitHub account:
+### Getting started
 
-```sh
-gh auth login                          # once; the dotfiles repo is found through gh
-gh repo create dotfiles --private --clone   # or name it .files; put your profile in ubuntu/profile.toml
-```
+1. **Log in to GitHub.** The CLI finds your dotfiles repository through `gh`, so `git` and `gh` come first:
 
-Then run the bootstrap:
+   ```sh
+   sudo apt-get install -y git gh
+   gh auth login                          # once
+   ```
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/alex-mextner/ubuntu-tweaks/main/scripts/bootstrap.sh | sh -s -- --yes
-```
+2. **Create your profile** (skip this and only the bundled modules apply). It lives in a repository of your own
+   account, in the directory `ubuntu/`; the CLI looks for the names `.files`, `dotfiles`, `.dotfiles`, `dot-files`:
 
-Without `--yes` it only previews (`init` without `--commit`); `--yes` is the explicit consent that turns it into
-`init --commit`. No `curl` yet: `wget -qO- <same url> | sh -s -- --yes` or `sudo apt-get install -y curl`
-first. `init` ends with a **Manual steps** block (gh token, AMO key, iCloud sign-in, ...): what only you can
-finish, each with how, all in the spec's *Manual steps* table. The same by hand:
+   ```sh
+   cd ~
+   gh repo create dotfiles --private --clone    # clones into ~/dotfiles (name it .files and it is ~/.files)
+   mkdir -p dotfiles/ubuntu
+   printf '[profile]\ndescription = "my Ubuntu settings"\n' > dotfiles/ubuntu/profile.toml
+   git -C dotfiles add ubuntu && git -C dotfiles commit -m "ubuntu profile" && git -C dotfiles push -u origin HEAD
+   ```
 
-```sh
-git clone --recurse-submodules https://github.com/alex-mextner/ubuntu-tweaks ~/ubuntu-tweaks
-~/ubuntu-tweaks/bin/ubuntu-tweak init           # preview: doctor, submodules, CLI link, plan
-~/ubuntu-tweaks/bin/ubuntu-tweak init --commit  # do it
-```
+   (`git commit` asks for `git config --global user.name` and `user.email` on a machine that has none.)
 
-The dotfiles repo is found through `gh` in your account under the names `.files`, `dotfiles`, `.dotfiles`,
-`dot-files`. Pick another with `--dotfiles-repo OWNER/NAME` or `UBUNTU_TWEAK_DOTFILES_REPO`, re-resolve with
-`--refresh`, or pin it in the profile with `[modules.dotfiles] repo`, `dir`, `path`. The profile is
-`<your dotfiles repo>/ubuntu`; it may carry its own modules in `<profile>/modules/<name>/module.toml`.
+3. **Install.** One command on a stock Ubuntu. Without `--yes` it only previews (`init` without `--commit`); `--yes`
+   is the explicit consent that turns it into `init --commit`:
 
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/alex-mextner/ubuntu-tweaks/main/scripts/bootstrap.sh | sh -s -- --yes
+   ```
+
+   No `curl` yet: `wget -qO- <same url> | sh -s -- --yes` or `sudo apt-get install -y curl` first. `init` ends with a
+   **Manual steps** block: what only you can finish (a sign-in, a key), each with how, all in the spec's *Manual
+   steps* table. The same by hand:
+
+   ```sh
+   git clone --recurse-submodules https://github.com/alex-mextner/ubuntu-tweaks ~/ubuntu-tweaks
+   ~/ubuntu-tweaks/bin/ubuntu-tweak init           # preview: doctor, submodules, CLI link, plan
+   ~/ubuntu-tweaks/bin/ubuntu-tweak init --commit  # do it
+   ```
+
+4. **Apply, any day after.** `init --commit` already applied everything once and linked the CLI into
+   `~/.local/bin`; from then on:
+
+   ```sh
+   ubuntu-tweak apply            # the plan: what would change, nothing is touched
+   ubuntu-tweak apply --commit   # repair the machine; a second run says `0 changed`
+   ```
+
+The dotfiles repo is found through `gh` in your account under those four names. Pick another with
+`--dotfiles-repo OWNER/NAME` or `UBUNTU_TWEAK_DOTFILES_REPO`, re-resolve with `--refresh`, or pin it in the profile
+with `[modules.dotfiles] repo`, `dir`, `path`. The profile is `<your dotfiles repo>/ubuntu`; it may carry its own
+modules in `<profile>/modules/<name>/module.toml`.
+
+Some modules integrate tools their author publishes (`passwords-app`, `passwords-app-polkit`, `firefox`,
+`firefox-policy`, `firefox-autologin`; `firefox-passkey-qr` and `rig` are off until you opt in). They are ordinary
+modules: switch one off in `profile.toml` with `[modules.passwords-app] enabled = false`, or point it at your own
+fork with `[modules.passwords-app] repo = "https://example.org/me/passwords-app.git"`.
 
 Then log out and back in (the Shell on Wayland loads extension code only at login). Repo
 extensions, including the dock submodule, are symlinked into
@@ -97,7 +125,7 @@ Modules live in `modules/<name>/module.toml`: `hyperdock` (submodule), `english-
 module per step, in this `order`: `base-tools` 10, `zsh` 11, `clipboard` 20, `git-gh` 30, `dotfiles` 35, `shell-rc` 36,
 `brew` 40, `ssh-server` 50,
 `passwords-app` 60 / `passwords-app-polkit` 61, `firefox` 70 / `firefox-policy` 71 / `firefox-autologin` 72 /
-`firefox-passkey-qr` 73 (off by default), `hyperdock` 80, `quicklook` 85 (Space previews a file in Files), `thumbnailers` 86 (pictures for 3D and web-dev files in Files, the file chooser and the dock), `gsconnect` 90 and `allowlockedremotedesktop` 91 (both opt-in), then your settings and `files/`, then the opt-in `rig`
+`firefox-passkey-qr` 73 (off by default), `hyperdock` 80, `quicklook` 85 (Space previews a file in Files), `thumbnailers` 86 (pictures for 3D and web-dev files in Files, the file chooser and the dock), `auto-dark` 87 (light/dark mode follow sunset and sunrise), `gsconnect` 90 and `allowlockedremotedesktop` 91 (both opt-in), `autoupdate` 96 (releases update the umbrella by themselves), then your settings and `files/`, then the opt-in `rig`
 100 (+ tmux, omp, ctmux) (spec: *Init pipeline*; switch one off with
 `[modules.<name>] enabled = false` in `machine.toml`).
 
@@ -117,6 +145,20 @@ fetches its tool from one `[source] repo` URL in its `module.toml`, which a prof
 Tests: `scripts/ci.sh`; the end-to-end check on a scratch dconf and HOME is `scripts/integration.sh`
 (module preset, two settings bundles with reasons, machine overlay, linked files, `capture` preview; it never
 touches your dconf).
+
+### Checks (CI and git hooks)
+
+- **CI** (`.github/workflows/ci.yml`) runs `scripts/ci.sh` (ShellCheck, ruff, the unittest suites) and
+  `scripts/integration.sh` (`apply --commit`, then `status`, then `apply --commit` again against a scratch dconf).
+  It runs on a push to any branch and on a PR from a fork; a PR from a branch of this repository is covered by that
+  branch's push run, so each update runs once.
+- **Rig gates** (SAST, secret scan, dependency review, PR-title lint) are declared under `ci:` in `rig.yaml`
+  and written to `.github/workflows/` by `rig apply commit --only ci`. SAST, secret scan and dependency review run on pull requests and on pushes to `main`;
+  PR-title lint runs on pull requests only. None runs on every branch push.
+- **Git hooks** are not kept in this repository: the machine-wide rig dispatcher (`git_hooks.dispatcher` in the global
+  rig config, `core.hooksPath` = `~/.config/git/hooks`, fragments in `~/.config/git/global-hooks.d/`) runs them in
+  every repo. `rig status` shows whether it is in sync; `rig apply` previews the repair. The commit-time lint gate is
+  tuned by `lint_checks` in `rig.yaml`. No commit-message lint fragment is installed; PR titles are linted in CI.
 
 ### Session log
 
@@ -138,6 +180,18 @@ failed or was blocked, `6` root actions remain because root was unavailable, `3`
 writes `~/.local/state/ubuntu-tweaks/run-journal.json` (an interrupted run is noticed and simply continues; `status`
 lists the last run's failed/blocked/deferred items). Opt-in unattended self-heal: `[modules.autoheal] enabled = true`
 (user timer running `apply --commit --no-sudo` at login and daily; never asks for root). Spec: *Reconcile and failover*.
+
+**Updates by themselves.** The `autoupdate` module (on by default, user level, never asks for root) installs a user timer
+that checks `origin` for the newest release tag `vX.Y.Z` and, in `auto-apply` mode, fast-forwards the checkout, updates
+the submodules and runs `apply --commit --no-sudo` in a fresh interpreter; a release whose apply fails is rolled back and
+not retried. `[modules.autoupdate]` in `profile.toml`: `channel` (`release`, `main`, `off`), `mode` (`auto-apply`,
+`notify`), `interval`. Changed GNOME Shell extension code takes effect after the next login (Wayland loads it only at
+login) and the notification says so. Spec: [docs/specs/autoupdate.md](docs/specs/autoupdate.md).
+
+**Light and dark by the sun.** The `auto-dark` module (on by default, user level) switches `color-scheme` and the matching
+Yaru `gtk-theme` at sunset and sunrise with a user timer; GNOME has no such schedule of its own. `[modules.auto-dark]`:
+`schedule` (`auto`, `manual`, `off`), `latitude` / `longitude`, `dark_from` / `light_from`; with no position known it uses
+Night Light's hours. Spec: [docs/specs/auto-dark.md](docs/specs/auto-dark.md).
 
 ### A step that stops answering
 
@@ -223,7 +277,7 @@ listed in their own `auto` section instead; `[capture] include = ["org/gnome/...
 
 | Tweak | Path | What it does |
 |---|---|---|
-| English in Overview | `gnome-extensions/english-in-overview@ultra` | Switches the keyboard layout to `us` whenever the launcher (Super / Activities) opens. GNOME Shell 50. |
+| English in Overview | `gnome-extensions/english-in-overview@ubuntu-tweaks` | Switches the keyboard layout to `us` whenever the launcher (Super / Activities) opens. GNOME Shell 50. |
 | Quiet Notifications | `gnome-extensions/quiet-notifications@ubuntu-tweaks`, `modules/quiet-notifications/` | An app's notification pops up as a banner and is gone afterwards: none is kept, so the calendar menu lists none and opens instantly however many arrive (stock GNOME stalls for seconds with a few hundred). A notification that gets no banner (do-not-disturb, low urgency, the app's banners off, once three are on screen or waiting) is dropped, and the dock's per-app notification badges count only a notification on screen or waiting (plus the Shell's own "window is ready" ones). A banner the lock screen closes shows again after unlock. The Shell's own notifications (Wi-Fi password requests and the like) keep their stock list entry, because some stand for a request that destroying them would cancel. On by default: `apply` links and enables it, and it loads (and clears the existing backlog in one go) at the next login. To turn it off set `enabled = false` for the module in a profile **and** disable the extension, otherwise `apply` or autoheal enables it again. GNOME Shell 50; on a Shell that renamed a private member it patches it logs one error naming it and does nothing (`scripts/smoke-quiet-notifications.sh`). |
 | macOS dock (`hyperdock`) | `gnome-extensions/hyperdock` (submodule), `modules/hyperdock/` | macOS 26-style dock replacing Ubuntu Dock: Liquid Glass with adaptive contrast, glass Trash showing its contents, stacks, badges, genie minimize, drag and drop. Spec: [`docs/specs/mac-dock.md`](docs/specs/mac-dock.md). Presets in `modules/hyperdock/dock.ini` (enforced by `apply`); the Screenshots stack is seeded once. |
 | memguard swap drain | `modules/memguard/` (root: `sudo modules/memguard/install.sh`, `--dry-run` shows the diff) | Folds stale swap back into RAM when RAM can take it: one device at a time, aborted if memory turns tight. A 10-min timer decides (most runs skip with a logged reason); on demand: `memguard swap-drain` (no password). Publishes `/run/memguard/swap-drain.json` so gates can ignore a drain's 0 % SwapFree. Spec: [`docs/specs/memguard.md`](docs/specs/memguard.md) § Swap hygiene. |

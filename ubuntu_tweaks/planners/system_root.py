@@ -63,13 +63,17 @@ class _RootAction(Action):
     needs_root = True
     scope = None
 
-    def __init__(self, process: Process) -> None:
+    def __init__(self, process: Process, reason: str = "") -> None:
         self._process = process
+        self._reason = reason  # the comment next to the key in system.toml
+
+    def reason(self) -> str:
+        return self._reason
 
 
 class TimezoneAction(_RootAction):
-    def __init__(self, process: Process, wanted: str) -> None:
-        super().__init__(process)
+    def __init__(self, process: Process, wanted: str, reason: str = "") -> None:
+        super().__init__(process, reason)
         self._wanted = wanted
 
     def _current(self) -> str | None:
@@ -87,8 +91,8 @@ class TimezoneAction(_RootAction):
 
 
 class LocaleAction(_RootAction):
-    def __init__(self, process: Process, wanted: str) -> None:
-        super().__init__(process)
+    def __init__(self, process: Process, wanted: str, reason: str = "") -> None:
+        super().__init__(process, reason)
         self._wanted = wanted
 
     def _assignments(self) -> dict[str, str] | None:
@@ -143,8 +147,8 @@ class LocaleAction(_RootAction):
 
 
 class KeyboardAction(_RootAction):
-    def __init__(self, process: Process, wanted: Keyboard, path: Path) -> None:
-        super().__init__(process)
+    def __init__(self, process: Process, wanted: Keyboard, path: Path, reason: str = "") -> None:
+        super().__init__(process, reason)
         self._path = path
         self._wanted = {
             variable: value for field, variable in _KEYBOARD_VARIABLES if (value := getattr(wanted, field)) is not None
@@ -206,13 +210,15 @@ def build(
 ) -> Sequence[Action]:
     runner = process or Process()
     system = ctx.profile.load_system()
+    reasons = ctx.profile.system_reasons()
     actions: list[Action] = []
     if system.timezone:
-        actions.append(TimezoneAction(runner, system.timezone))
+        actions.append(TimezoneAction(runner, system.timezone, reasons.get("timezone", "")))
     if system.locale:
-        actions.append(LocaleAction(runner, system.locale))
+        actions.append(LocaleAction(runner, system.locale, reasons.get("locale", "")))
     if any(getattr(system.keyboard, field) is not None for field, _ in _KEYBOARD_VARIABLES):
-        actions.append(KeyboardAction(runner, system.keyboard, keyboard_file))
+        keyboard_reason = " ".join(dict.fromkeys(r for k, r in reasons.items() if k.startswith("keyboard.")))
+        actions.append(KeyboardAction(runner, system.keyboard, keyboard_file, keyboard_reason))
     for field, _ in _KEYBOARD_VARIABLES:
         value = getattr(system.keyboard, field)
         if value is not None and re.search(r'[\x00-\x1f"$`\\]', value):

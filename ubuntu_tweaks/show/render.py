@@ -6,7 +6,54 @@ Accessed via: ``commands/show.py``. Public API: ``render_text(report)``, ``rende
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
+from dataclasses import replace
+
 from ubuntu_tweaks.show.model import STATUS_LABELS, Entry, ExtraSection, PanelSection, Report, Row
+from ubuntu_tweaks.show.values import visible
+
+
+def _safe_lines(lines: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(visible(line) for line in lines)
+
+
+def _safe_row(row: Row) -> Row:
+    return replace(
+        row,
+        path=visible(row.path),
+        key=visible(row.key),
+        explanation=visible(row.explanation),
+        value=_safe_lines(row.value),
+        default=_safe_lines(row.default),
+    )
+
+
+def _safe_extra(section: ExtraSection) -> ExtraSection:
+    entries = tuple(
+        replace(entry, label=visible(entry.label), lines=_safe_lines(entry.lines)) for entry in section.entries
+    )
+    return replace(section, title=visible(section.title), about=visible(section.about), entries=entries)
+
+
+def printable(report: Report) -> Report:
+    """The report with control characters in every text escaped. Values come from a dump that may belong to
+    another machine, so every renderer goes through this before it prints a character of it. Markup is the
+    renderer's business: ``render_markdown`` escapes it (``_md``) and ``render_html`` escapes it with ``escape``."""
+    panels = tuple(
+        replace(
+            panel, title=visible(panel.title), about=visible(panel.about), rows=tuple(_safe_row(r) for r in panel.rows)
+        )
+        for panel in report.panels
+    )
+    return replace(
+        report,
+        label=visible(report.label),
+        source=visible(report.source),
+        panels=panels,
+        extras=tuple(_safe_extra(extra) for extra in report.extras),
+        untouched=_safe_lines(report.untouched),
+    )
 
 
 def summary_line(report: Report) -> str:
@@ -18,9 +65,9 @@ def summary_line(report: Report) -> str:
     )
 
 
-def _title(report: Report) -> str:
+def _title(report: Report, text: Callable[[str], str] = str) -> str:
     mode = "все параметры" if report.mode == "all" else "только изменённое"
-    return f"Настройки Ubuntu — {report.label} ({report.source}), режим: {mode}"
+    return f"Настройки Ubuntu — {text(report.label)} ({text(report.source)}), режим: {mode}"
 
 
 def _text_value(lines: tuple[str, ...], indent: str, label: str) -> list[str]:
@@ -53,6 +100,7 @@ def _text_extra(section: ExtraSection) -> list[str]:
 
 
 def render_text(report: Report) -> str:
+    report = printable(report)
     out = [_title(report), summary_line(report), ""]
     out += ["Содержание: " + "; ".join([*(p.title for p in report.panels), *(e.title for e in report.extras)]), ""]
     for panel in report.panels:
@@ -64,14 +112,22 @@ def render_text(report: Report) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
+_MD_SPECIAL = re.compile(r"([\\`*_\[\]<>()&~|!#])")
+
+
+def _md(text: str) -> str:
+    """``text`` as literal Markdown: a label from another machine must not become a link, an image or HTML."""
+    return _MD_SPECIAL.sub(r"\\\1", text)
+
+
 def _code(text: str) -> str:
     return "`" + text.replace("`", "'") + "`"
 
 
 def _md_value(label: str, lines: tuple[str, ...]) -> list[str]:
     if len(lines) == 1:
-        return [f"- **{label}:** {_code(lines[0])}"]
-    return [f"- **{label}:**", *(f"  - {_code(line)}" for line in lines)]
+        return [f"- **{_md(label)}:** {_code(lines[0])}"]
+    return [f"- **{_md(label)}:**", *(f"  - {_code(line)}" for line in lines)]
 
 
 def _md_entry(entry: Entry) -> list[str]:
@@ -79,22 +135,23 @@ def _md_entry(entry: Entry) -> list[str]:
 
 
 def render_markdown(report: Report) -> str:
-    out = [f"# {_title(report)}", "", summary_line(report), "", "## Содержание", ""]
-    out += [f"- {panel.title} ({len(panel.rows)})" for panel in report.panels]
-    out += [f"- {extra.title}" for extra in report.extras]
+    report = printable(report)
+    out = [f"# {_title(report, _md)}", "", summary_line(report), "", "## Содержание", ""]
+    out += [f"- {_md(panel.title)} ({len(panel.rows)})" for panel in report.panels]
+    out += [f"- {_md(extra.title)}" for extra in report.extras]
     out.append("")
     for panel in report.panels:
-        out += [f"## {panel.title} (`{panel.id}`)", ""]
-        out += [f"_{panel.about}_", ""] if panel.about else []
+        out += [f"## {_md(panel.title)} ({_code(panel.id)})", ""]
+        out += [f"_{_md(panel.about)}_", ""] if panel.about else []
         for row in panel.rows:
-            out += [f"### `{row.title}` — {STATUS_LABELS[row.status]}", "", f"`{row.path}`", ""]
-            out += [f"- **Что это:** {row.explanation}"]
+            out += [f"### {_code(row.title)} — {STATUS_LABELS[row.status]}", "", _code(row.path), ""]
+            out += [f"- **Что это:** {_md(row.explanation)}"]
             out += _md_value("Сейчас", row.value) + _md_value("По умолчанию", row.default)
             out.append("")
     if report.untouched:
-        out += ["Панели без изменённых параметров: " + ", ".join(report.untouched), ""]
+        out += ["Панели без изменённых параметров: " + ", ".join(_md(title) for title in report.untouched), ""]
     for extra in report.extras:
-        out += [f"## {extra.title}", "", f"_{extra.about}_", ""]
+        out += [f"## {_md(extra.title)}", "", f"_{_md(extra.about)}_", ""]
         for entry in extra.entries:
             out += _md_entry(entry)
         out.append("")

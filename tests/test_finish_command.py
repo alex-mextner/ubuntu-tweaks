@@ -554,6 +554,27 @@ class CommandLineTests(FinishCommandCase):
         self.assertIn("--commit", argv)
         self.assertIn("All done", out.getvalue())
 
+    def test_the_steps_of_a_profile_that_apply_cloned_in_this_run_are_walked(self) -> None:
+        context = self.context()
+        self.assertEqual(context.manifests(), ())  # read once before apply: a fresh machine has no profile yet
+        directory: list[Path] = []
+
+        def streamed(argv: list[str]) -> int:
+            directory.append(self.module("mine", "mine-step", profile=True))  # what the cloned profile brings
+            return 0
+
+        ui.configure(color="never", plain=True, lang="en")
+        with (
+            mock.patch.object(finish_command, "_apply_probe", Plans(False, True)),
+            mock.patch.object(finish_command, "run_streamed", side_effect=streamed),
+            mock.patch.object(sys.stdin, "isatty", return_value=True),
+            mock.patch("builtins.input", return_value=""),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            code = finish_command.run(context, argparse.Namespace(dry_run=False, step=None, yes=False))
+        self.assertEqual(code, 0)
+        self.assertTrue((directory[0] / "mine-step.done").exists())
+
     def test_a_partial_apply_is_explained_and_the_steps_behind_it_still_run(self) -> None:
         directory = self.module("a", "a-step", extra='requires = ["apply"]')
         document = {

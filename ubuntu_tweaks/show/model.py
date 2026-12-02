@@ -30,8 +30,10 @@ class Row:
     translated: bool  # False: the text is the schema's own English summary, not a hand-written one
     value: tuple[str, ...]  # the current effective value, one line per bullet
     default: tuple[str, ...]
-    hidden: bool
+    hidden: bool  # the row holds a secret: counted in the summary
     swatch: str | None = None  # a #rrggbb colour to draw next to the value
+    masked: tuple[bool, ...] = ()  # per value line: it is the placeholder, not a value (empty: none is)
+    default_masked: bool = False
 
     @property
     def title(self) -> str:

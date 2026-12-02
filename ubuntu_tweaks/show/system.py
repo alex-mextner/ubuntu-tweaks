@@ -15,6 +15,8 @@ Public API: ``collect_extras(run, modules) -> tuple[ExtraSection, ...]``, ``pars
 
 from __future__ import annotations
 
+import math
+import re
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -24,6 +26,8 @@ from ubuntu_tweaks.show.model import Entry, ExtraSection
 from ubuntu_tweaks.show.values import BOOL_FALSE, BOOL_TRUE
 
 NO_DATA = "нет данных"
+_DESKTOP_ENTRY = "[Desktop Entry]"
+_LOCALE_LINE = re.compile(r"^\s+(?:LANG|LANGUAGE|LC_[A-Z_]+)=")  # localectl continues "System Locale:" on later lines
 _MAX_MIME_LINES = 60
 
 
@@ -74,10 +78,15 @@ def _mimeapps_entries(text: str | None) -> list[Entry]:
 def _resolution(mode: ElementTree.Element | None) -> str:
     if mode is None:
         return "режим не задан"
-    try:
-        rate = f" @ {float(mode.findtext('rate') or 0):.2f} Гц"
-    except ValueError:
-        rate = ""
+    rate = ""
+    raw = mode.findtext("rate")
+    if raw:
+        try:
+            hertz = float(raw)
+        except ValueError:
+            hertz = math.nan
+        if math.isfinite(hertz):  # an absent, malformed, nan or inf rate is left out rather than shown as 0 or "nan"
+            rate = f" @ {hertz:.2f} Гц"
     width, height = (text if (text := mode.findtext(name) or "").isdigit() else "?" for name in ("width", "height"))
     return f"{width}×{height}{rate}"
 
@@ -122,16 +131,25 @@ def _autostart_entries(run: Runner) -> list[Entry]:
             "sh",
             "-c",
             'cd "$HOME/.config/autostart" 2>/dev/null && for f in ./*.desktop; do [ -e "$f" ] || continue; '
-            'echo "$f:Seen=1"; grep -H -E "^(Name|Hidden|X-GNOME-Autostart-enabled)=" "$f"; done; true',
+            'echo "$f:Seen=1"; '
+            'grep -H -E "^(\\[|Name=|Hidden=|X-GNOME-Autostart-enabled=)" "$f"; done; true',
         ]
     )
     if not output:
         return [Entry("Автозапуск", ("нет записей в ~/.config/autostart",))]
     apps: dict[str, dict[str, str]] = {}
+    group: dict[str, str] = {}
     for line in output.splitlines():
         name, _, rest = line.partition(":")
+        name = name.removeprefix("./")
+        fields = apps.setdefault(name, {})
+        if rest.startswith("["):
+            group[name] = rest.strip()
+            continue
         key, _, value = rest.partition("=")
-        apps.setdefault(name.removeprefix("./"), {})[key] = value
+        # [Desktop Action ...] groups carry their own Name=; only the entry's own group describes the autostart
+        if key == "Seen" or group.get(name) == _DESKTOP_ENTRY:
+            fields[key] = value
     entries = []
     for file, fields in sorted(apps.items()):
         enabled = fields.get("Hidden") != "true" and fields.get("X-GNOME-Autostart-enabled") != "false"
@@ -166,7 +184,10 @@ def _pairs(output: str | None, separator: str) -> dict[str, str]:
 
 def _system_section(run: Runner) -> ExtraSection:
     time = _pairs(run(["timedatectl", "show"]), "=")
-    locale = _pairs(run(["localectl", "status"]), ":")
+    locale_output = run(["localectl", "status"])
+    locale = _pairs(locale_output, ":")
+    # LANG sits on the "System Locale:" line, every LC_* override on its own indented line below it
+    locale_overrides = tuple(line.strip() for line in (locale_output or "").splitlines() if _LOCALE_LINE.match(line))
     entries: list[Entry] = []
     for label, key in (
         ("Часовой пояс", "Timezone"),
@@ -185,7 +206,8 @@ def _system_section(run: Runner) -> ExtraSection:
         ("Опции клавиатуры", "X11 Options"),
     ):
         if locale.get(key):
-            entries.append(Entry(label, tuple(locale[key].split()) if key == "System Locale" else (locale[key],)))
+            lines = (*locale[key].split(), *locale_overrides) if key == "System Locale" else (locale[key],)
+            entries.append(Entry(label, lines))
     return ExtraSection(
         "system",
         "Время, язык и клавиатура",

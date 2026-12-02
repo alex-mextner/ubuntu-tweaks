@@ -13,7 +13,9 @@ Assumptions:
 - For an enabled module: ``enable`` (the module's uuid, from ``metadata.json``, resolved lazily)
   is in the user ``enabled-extensions`` and not in ``disabled-extensions``; every ``conflicts`` uuid
   is not in ``enabled-extensions`` and is in ``disabled-extensions`` (the Shell lets
-  ``disabled-extensions`` win over a system default); every ``retire`` uuid is dropped from
+  ``disabled-extensions`` win over a system default) -- but only once the replacement's uuid resolves: while its
+  sources are missing the conflict is left alone (nothing to do, not a failure) and the enable action is the
+  module's one manual step, so the Ubuntu dock is never disabled without its replacement and the run still exits 0; every ``retire`` uuid is dropped from
   ``enabled-extensions`` only. ``enable`` has kind ``enable``, the other two ``disable``.
 - ``extras()`` lists the user-enabled extensions that no module declares (as its uuid, a
   conflict or a retire).
@@ -66,6 +68,9 @@ class _ExtensionListAction(Action):
         self._uuid = uuid
         self._subject = subject
 
+    def resolved_uuid(self) -> str | None:
+        return self._uuid()
+
     def resolved(self) -> str:
         uuid = self._uuid()
         if uuid is None:
@@ -109,9 +114,11 @@ class DisableConflict(_ExtensionListAction):
         uuid: Callable[[], str | None],
         subject: str,
         replacement_loaded: Callable[[], bool] = lambda: True,
+        replacement: EnableExtension | None = None,
     ) -> None:
         super().__init__(backend, module, uuid, subject)
         self._replacement_loaded = replacement_loaded
+        self._replacement = replacement
 
     def describe(self) -> str:
         waiting = (
@@ -119,7 +126,16 @@ class DisableConflict(_ExtensionListAction):
         )
         return f"disable {self._label()} (conflicts with module {self.scope}{waiting})"
 
+    def _replacement_unknown(self) -> bool:
+        """The replacement's uuid is unknown while its sources are missing (an archive install without the
+        submodule). Nothing is asked of the conflict then: it stays enabled, so the machine keeps a dock, and the
+        enable action reports the module's one manual step. Not a block: a block is a failure and ends the run
+        with exit 7, while a manual step the user can do is not one."""
+        return self._replacement is not None and self._replacement.resolved_uuid() is None
+
     def check(self) -> bool:
+        if self._replacement_unknown():
+            return True
         uuid = self._uuid()
         if uuid is None:
             return False
@@ -192,12 +208,15 @@ def build(ctx: Context, backend: SettingsBackend, *, process: Process | None = N
     runner = process or Process()
     for module in extension_modules(ctx):
         replacement = _lazy_uuid(module)
-        actions.append(EnableExtension(backend, module.name, replacement, module.name))
+        enable = EnableExtension(backend, module.name, replacement, module.name)
+        actions.append(enable)
         spec = module.manifest.extension
         if spec is None:
             continue
         loaded = _loaded_check(runner, replacement)
-        actions += [DisableConflict(backend, module.name, _fixed(uuid), uuid, loaded) for uuid in spec.conflicts]
+        actions += [
+            DisableConflict(backend, module.name, _fixed(uuid), uuid, loaded, enable) for uuid in spec.conflicts
+        ]
         actions += [RetireExtension(backend, module.name, _fixed(uuid), uuid) for uuid in spec.retire]
     actions += _system_extension_actions(ctx, backend)
     return actions

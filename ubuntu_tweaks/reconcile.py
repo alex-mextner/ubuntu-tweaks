@@ -24,12 +24,15 @@ Public API:
 - ``header_lines(ctx, title) -> list[str]``, ``engine_version(ctx)``, ``print_warnings(lines)``: the
   explained (``ui.rich()``) header and warnings block of ``apply`` / ``status``.
 - ``apply(ctx, *, commit, no_sudo, extra_actions=(), backend_factory=open_backend,
-  relogin_hint=False, relocate=None, title="apply", preview_footer="apply.footer", root=None) -> int``: prints the
+  relogin_hint=False, relocate=None, title="apply", preview_footer="apply.footer", command="apply", root=None)
+  -> int``: prints the
   preview, or executes and prints ``N changed`` (interactive: numbered progress and a summary, see the
-  spec's *Output*). ``title`` / ``preview_footer`` let ``init`` and ``update`` frame the same preview.
+  spec's *Output*). ``title`` / ``preview_footer`` / ``command`` let ``init`` and ``update`` frame the same preview.
   ``root`` is the ``elevation.RootSession`` that asks for root once, before the first root action (also again
   after a rebuild that adds root actions); without one ``apply`` makes its own for the call. A preview and
   ``--no-sudo`` never ask.
+  A ``--commit`` takes ``runlock`` (exclusive, not waiting): a second ``apply --commit`` while one runs, or while the
+  ``autoupdate`` updater moves the checkout, ends with ``runlock.Busy`` (exit 1) before any action runs.
 - ``RELOGIN_HINT``.
 """
 
@@ -41,9 +44,8 @@ import subprocess
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from ubuntu_tweaks import journal, ui
+from ubuntu_tweaks import journal, runlock, ui
 from ubuntu_tweaks.actions import Action, Blocked, ExecutionResult, Failure, Phase, Plan
-from ubuntu_tweaks.checkout import warning_line
 from ubuntu_tweaks.context import Context
 from ubuntu_tweaks.elevation import NOTHING_CHANGED, RootSession, RootUnavailable
 from ubuntu_tweaks.errors import ExitCode
@@ -102,10 +104,11 @@ def _before_settings(plan: Plan) -> Plan:
 
 
 def engine_version(ctx: Context) -> str:
-    """``git describe`` of the checkout the engine runs from; ``unknown`` for a tree that is not a git checkout."""
+    """``git describe`` of the checkout the engine runs from; ``unknown`` for a tree that is not a git checkout.
+    Without ``--dirty``: that flag makes git scan the whole worktree, a cost every interactive command would pay."""
     try:
         done = subprocess.run(
-            ["git", "-C", str(ctx.repo_root), "describe", "--tags", "--always", "--dirty"],
+            ["git", "-C", str(ctx.repo_root), "describe", "--tags", "--always"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -132,8 +135,6 @@ def header_lines(ctx: Context, title: str) -> list[str]:
     lines = [ui.heading(f"ubuntu-tweak {title}")] if title else []
     lines += ui.kv(rows)
     lines += [ui.style(line, "yellow") for line in profile_lines(ctx)[2:]]
-    if ctx.running_root is not None and ctx.running_root != ctx.repo_root:
-        lines.append(ui.style(warning_line(ctx.repo_root, ctx.running_root), "yellow"))
     return lines
 
 
@@ -198,6 +199,16 @@ def _profile_acquisition(ctx: Context, plan: Plan) -> tuple[Action, ...]:
     return (*before, *clone)
 
 
+def _dotfiles_ran(acquire: tuple[Action, ...], outcome: ExecutionResult) -> bool:
+    """The dotfiles module itself ran to the end: a clone it started but did not finish (failed, blocked, waiting
+    on a manual step, skipped without root) may leave a profile directory that is not the user's profile yet."""
+    unfinished = {_manual_key(action) for action in outcome.skipped}
+    unfinished.update(_manual_key(action) for action, _message in outcome.manual)
+    unfinished.update(_manual_key(item.action) for item in (*outcome.failed, *outcome.blocked))
+    clone = [a for a in acquire if a.kind == "system-module" and a.scope == DOTFILES_MODULE]
+    return bool(clone) and all(_manual_key(a) not in unfinished for a in clone)
+
+
 def _arrived_profile(ctx: Context, relocate: Callable[[], Location] | None) -> Profile | None:
     """The profile once the dotfiles module ran: ``None`` while it is still not there."""
     where = relocate() if relocate is not None else locate(home=Path.home(), env=os.environ)
@@ -220,6 +231,7 @@ def apply(
     relocate: Callable[[], Location] | None = None,
     title: str = "apply",
     preview_footer: str = "apply.footer",
+    command: str = "apply",
     root: RootSession | None = None,
 ) -> int:
     extras = tuple(extra_actions)
@@ -232,21 +244,24 @@ def apply(
             if ui.rich():
                 print()
                 print("\n".join(ui.wrap(ui.t(preview_footer), first=f"{ui.symbol('info')} ", names=("cyan",))))
-            else:
+            elif command == "apply":
                 print("Preview only, nothing was changed. Run with --commit to apply.")
+            else:  # init / update: a bare `--commit` would not say which command it belongs to
+                print(f"Preview only, nothing was changed. Run `ubuntu-tweak {command} --commit` to apply.")
         return 0
     session = root or RootSession(command="ubuntu-tweak apply --commit", skip="ubuntu-tweak apply --commit --no-sudo")
     try:
-        return _commit(
-            ctx,
-            plan,
-            extras=extras,
-            no_sudo=no_sudo,
-            backend_factory=backend_factory,
-            relogin_hint=relogin_hint,
-            relocate=relocate,
-            root=session,
-        )
+        with runlock.held(journal.journal_path().with_name(runlock.LOCK_NAME)):
+            return _commit(
+                ctx,
+                plan,
+                extras=extras,
+                no_sudo=no_sudo,
+                backend_factory=backend_factory,
+                relogin_hint=relogin_hint,
+                relocate=relocate,
+                root=session,
+            )
     finally:
         if root is None:
             session.close()
@@ -357,6 +372,10 @@ def _commit(
     def done(_action: Action) -> None:
         print(ui.progress(progress["number"], progress["total"], "ok", ui.style("done", "green")), flush=True)
 
+    def skipped(_action: Action) -> None:
+        # an earlier action satisfied it, or it is blocked: it never starts, so it leaves the total
+        progress["total"] -= 1
+
     def retrying(action: Action, attempt: int, delay: float, message: str) -> None:
         cause = message.strip().splitlines()[0] if message.strip() else "failed"
         print(f"  ~ [{action.kind}] attempt {attempt} failed ({cause}); retrying in {delay:.1f}s", flush=True)
@@ -370,6 +389,7 @@ def _commit(
             no_sudo=state.no_sudo,
             on_start=announce,
             on_done=done if ui.rich() else None,
+            on_skip=skipped,
             requires=_requires(ctx),
             observer=run_journal.record,
             on_retry=retrying,
@@ -407,7 +427,7 @@ def _commit(
         first = run_stage(Plan(acquire, 0))
         changed += first.changed
         settle(first)
-        arrived = _arrived_profile(ctx, relocate)
+        arrived = _arrived_profile(ctx, relocate) if _dotfiles_ran(acquire, first) else None
         if arrived is not None:
             ctx = dataclasses.replace(ctx, profile=arrived)
             arrived_line = f"profile: {tilde(arrived.root)} (cloned by this run)"
@@ -432,6 +452,7 @@ def _commit(
             break
         number += 1
         # a manual step reported in an earlier pass is not run again (its installer may have done work)
+        ctx.reload()  # the pass may have installed an extension or module whose manifest was not there before
         plan = unsettled(build_plan(ctx, backend_factory(ctx), extras))
     final = ExecutionResult(
         changed, result.skipped, tuple(manual.values()), tuple(failed), tuple(blocked), tuple(fallbacks)
@@ -486,5 +507,7 @@ def _commit(
         print(final.render_manual())
     pending = final.skipped or final.manual or final.failed or final.blocked
     hint = "commit.rerun_pending" if pending else "commit.rerun"
-    print("\n".join(ui.wrap(ui.t(hint), first=f"{ui.symbol('info')} ", names=("cyan",))))
+    # status is not scoped by --only on its own: the suggested check must be the same scope as this run
+    check = "ubuntu-tweak status" + (f" --only {','.join(sorted(ctx.only))}" if ctx.only else "")
+    print("\n".join(ui.wrap(ui.t(hint, command=check), first=f"{ui.symbol('info')} ", names=("cyan",))))
     return code

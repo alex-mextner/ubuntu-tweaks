@@ -96,6 +96,18 @@ class SystemRootTests(ProfileCase):
     def test_without_system_toml_nothing_is_planned(self) -> None:
         self.assertEqual(self.build(), [])
 
+    def test_the_comment_above_a_system_key_is_the_reason_shown_after_the_preview_line(self) -> None:
+        write(
+            self.root / "system.toml",
+            '# the laptop and the desktop share a time zone\ntimezone = "Europe/Belgrade"\nlocale = "en_US.UTF-8"\n',
+        )
+        timezone, locale = Plan.build(self.build()).actions
+        self.assertEqual(
+            timezone.line(),
+            "timezone UTC -> Europe/Belgrade (timedatectl set-timezone)  # the laptop and the desktop share a time zone",
+        )
+        self.assertNotIn("#", locale.line())  # no comment, no reason
+
     def test_timezone_and_locale_are_root_actions_that_converge(self) -> None:
         write(self.root / "system.toml", 'timezone = "Europe/Belgrade"\nlocale = "en_US.UTF-8"\n')
         plan = Plan.build(self.build())
@@ -269,6 +281,17 @@ class PackagesTests(ProfileCase):
             ],
         )
         self.assertEqual(len(Plan.build(self.build())), 0)
+
+    def test_a_package_reason_is_shown_for_the_names_still_to_install_only(self) -> None:
+        write(
+            self.root / "packages.toml",
+            'apt = [\n  "tmux", # terminal multiplexer\n  "ripgrep", # fast grep\n  "curl", # downloads\n]\n'
+            'flatpak = [\n  "org.gnome.Extensions", # manage extensions\n]\n',
+        )
+        self.machine.apt = {"curl"}
+        apt, flatpak = Plan.build(self.build()).actions
+        self.assertEqual(apt.line(), "apt: install tmux, ripgrep  # tmux: terminal multiplexer; ripgrep: fast grep")
+        self.assertEqual(flatpak.line(), "flatpak: install org.gnome.Extensions  # manage extensions")
 
     def test_classic_snaps_install_with_the_classic_flag_in_their_own_batch(self) -> None:
         write(self.root / "packages.toml", 'snap = ["firefox"]\nsnap_classic = ["code"]\n')

@@ -34,7 +34,9 @@ Public API:
   ``load_packages() -> Packages``; ``load_system() -> SystemConfig`` (each layer validated on its
   own, then unioned; duplicates collapse); ``load_units() -> Units`` (``units.toml``: lists union, an overlay
   ``disable`` removes a shared ``enable``, scalars of the overlay replace) and ``unit_reasons()`` (the trailing
-  comment of each name); paths ``units_toml`` / ``overlay_units_toml``.
+  comment of each name), ``package_reasons()`` (the same for ``packages.toml`` entries, keyed ``(manager, entry)``)
+  and ``system_reasons()`` (the comment above ``timezone`` / ``locale`` / ``keyboard.*``); paths ``units_toml`` /
+  ``overlay_units_toml``.
   ``unit_template(name)`` (``foo@.service`` of the instance ``foo@x.service``) and ``USER_UNIT_DIR``
   (``.config/systemd/user``).
 - ``Config`` (frozen): ``data`` (the merged tree; treat as read-only), ``origins`` (leaf path ->
@@ -63,7 +65,7 @@ import os
 import re
 import socket
 import tomllib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from pathlib import Path, PurePosixPath
@@ -283,10 +285,20 @@ def _tool_specs(table: Mapping[str, TomlValue], manager: str, where: str) -> tup
     return specs
 
 
+_PACKAGE_MANAGERS = ("apt", "snap", "snap_classic", "flatpak", "brew", *TOOL_MANAGERS)
+
+
+def _layer_documents(*paths: Path) -> Iterator[TomlDoc]:
+    """The parsed comment-preserving documents of the layers that exist, shared first so the overlay's wins."""
+    for path in paths:
+        if path.is_file():
+            yield TomlDoc.parse(path.read_text(encoding="utf-8"), str(path))
+
+
 def _parse_packages(table: TomlTable, where: str) -> Packages:
     _reject_unknown(
         table,
-        ("apt", "snap", "snap_classic", "flatpak", "brew", *TOOL_MANAGERS, "flatpak_remote", "apt_update"),
+        (*_PACKAGE_MANAGERS, "flatpak_remote", "apt_update"),
         where,
     )
     remote = _optional_str(table, "flatpak_remote", where)
@@ -307,13 +319,16 @@ def _parse_packages(table: TomlTable, where: str) -> Packages:
     )
 
 
+KEYBOARD_KEYS = ("model", "layout", "variant", "options")
+
+
 def _parse_system(table: TomlTable, where: str) -> SystemConfig:
     _reject_unknown(table, ("timezone", "locale", "keyboard"), where)
     keyboard_table = table.get("keyboard", {})
     if not isinstance(keyboard_table, dict):
         raise ConfigError(f"{where}: keyboard must be a table, got {keyboard_table!r}")
     keyboard_where = f"{where} [keyboard]"
-    _reject_unknown(keyboard_table, ("model", "layout", "variant", "options"), keyboard_where)
+    _reject_unknown(keyboard_table, KEYBOARD_KEYS, keyboard_where)
     keyboard = Keyboard(
         model=_optional_str(keyboard_table, "model", keyboard_where),
         layout=_optional_str(keyboard_table, "layout", keyboard_where),
@@ -630,14 +645,33 @@ class Profile:
         overlay's wins); entries without one are absent. Keyed by the list too: a reason written for enabling a unit
         is no reason for the overlay's disabling it."""
         reasons: dict[tuple[str, str], str] = {}
-        for path in (self.units_toml, self.overlay_units_toml):
-            if not path.is_file():
-                continue
-            document = TomlDoc.parse(path.read_text(encoding="utf-8"), str(path))
+        for document in _layer_documents(self.units_toml, self.overlay_units_toml):
             for key in ("enable", "disable"):
                 for name in document.array((), key) or ():
                     if reason := document.item_reason((), key, name):
                         reasons[key, name] = reason
+        return reasons
+
+    def package_reasons(self) -> dict[tuple[str, str], str]:
+        """``(manager, entry)`` -> the reason comment next to that entry in ``packages.toml`` (the overlay's wins);
+        ``entry`` is the text as written (``name`` or a tool package's spec). Entries without a reason are absent."""
+        reasons: dict[tuple[str, str], str] = {}
+        for document in _layer_documents(self.packages_toml, self.overlay_packages_toml):
+            for manager in _PACKAGE_MANAGERS:
+                for entry in document.array((), manager) or ():
+                    if reason := document.item_reason((), manager, entry):
+                        reasons[manager, entry] = reason
+        return reasons
+
+    def system_reasons(self) -> dict[str, str]:
+        """``timezone`` / ``locale`` / ``keyboard.<field>`` -> the comment above that key in ``system.toml`` (the
+        overlay's wins)."""
+        reasons: dict[str, str] = {}
+        for document in _layer_documents(self.system_toml, self.overlay_system_toml):
+            keys = [((), "timezone"), ((), "locale")] + [(("keyboard",), name) for name in KEYBOARD_KEYS]
+            for table, key in keys:
+                if reason := document.key_reason(table, key):
+                    reasons[".".join((*table, key))] = reason
         return reasons
 
 

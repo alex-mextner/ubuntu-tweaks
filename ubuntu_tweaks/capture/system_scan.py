@@ -28,7 +28,7 @@ import re
 import subprocess
 import tempfile
 import zlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -49,6 +49,7 @@ class PackageItem:
     manager: Literal["apt", "snap", "flatpak"]
     name: str
     mark: Mark
+    reason: str = ""  # the profile's comment on an entry already there; "" otherwise
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,7 @@ class SystemItem:
     machine: bool
     mark: Mark
     previous: str | None
+    reason: str = ""
 
 
 def default_runner(argv: Sequence[str]) -> str | None:
@@ -185,16 +187,20 @@ def scan_packages(
     installer_baseline: Path = INSTALLER_BASELINE,
     snap_seed: Path = SNAP_SEED,
     flatpak_user_dir: Path | None = None,
+    reasons: Mapping[tuple[str, str], str] | None = None,
 ) -> tuple[list[PackageItem], str]:
     """Package proposals plus a one-line note on which apt baseline was used."""
+    reasons = reasons or {}
     apt = scan_apt(run, rules, installer_baseline=installer_baseline)
-    items = [PackageItem("apt", name, "=" if name in existing.apt else "+") for name in apt.kept]
-    items += [
-        PackageItem("snap", name, "=" if name in existing.snap else "+")
-        for name in scan_snaps(run, rules, snap_seed=snap_seed).kept
-    ]
-    for name in sorted(_flatpak_apps(run, flatpak_user_dir)):
-        items.append(PackageItem("flatpak", name, "=" if name in existing.flatpak else "+"))
+
+    def item(manager: Literal["apt", "snap", "flatpak"], name: str, known: Collection[str]) -> PackageItem:
+        if name not in known:
+            return PackageItem(manager, name, "+")
+        return PackageItem(manager, name, "=", reasons.get((manager, name), ""))
+
+    items = [item("apt", name, existing.apt) for name in apt.kept]
+    items += [item("snap", name, existing.snap) for name in scan_snaps(run, rules, snap_seed=snap_seed).kept]
+    items += [item("flatpak", name, existing.flatpak) for name in sorted(_flatpak_apps(run, flatpak_user_dir))]
     return items, apt.note
 
 
@@ -229,10 +235,12 @@ def scan_system(
     shared: Mapping[str, object],
     overlay: Mapping[str, object],
     keyboard_file: Path = KEYBOARD_FILE,
+    reasons: Mapping[str, str] | None = None,
 ) -> list[SystemItem]:
     """``shared`` and ``overlay`` are the raw ``system.toml`` tables of the two layers. An item goes
     to the overlay when it is the timezone or the overlay already sets it (a shared write would
     never take effect: the overlay wins); it is compared with the layer it will be written to."""
+    reasons = reasons or {}
     wanted: list[tuple[str, str]] = []
     timezone = (run(["timedatectl", "show", "-p", "Timezone", "--value"]) or "").strip()
     if timezone:
@@ -244,5 +252,6 @@ def scan_system(
     items: list[SystemItem] = []
     for key, value in wanted:
         machine = key == "timezone" or _layer_value(overlay, key) is not None
-        items.append(SystemItem(key, value, machine, *_mark(value, _layer_value(overlay if machine else shared, key))))
+        mark, previous = _mark(value, _layer_value(overlay if machine else shared, key))
+        items.append(SystemItem(key, value, machine, mark, previous, reasons.get(key, "") if mark == "=" else ""))
     return items
