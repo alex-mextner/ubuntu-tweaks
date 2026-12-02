@@ -1,0 +1,14 @@
+description = "AppArmor profile that lets the rootless Chrome copy create user namespaces (its sandbox), without switching the global sysctl off (root)"
+# Off until a machine says it runs a Chrome unpacked outside the package manager (the SolidCraft PWA's copy).
+enabled = false
+manual = "install apparmor and boot with it enabled; set `binary` to the real chrome path, not under a world-writable dir; a user-writable binary needs accept_user_writable_binary = true (or a root-owned copy); then run apply again"
+
+[source]
+kind = "system"
+install = "chrome-userns-apparmor install"
+check = "chrome-userns-apparmor check"
+preview = "chrome-userns-apparmor plan"
+
+[[coverage]]
+match = ["etc:/etc/apparmor.d/ubuntu-tweaks-chrome-userns", "etc:/etc/ubuntu-tweaks/chrome-userns-apparmor.sha256"]
+class = "tracked"

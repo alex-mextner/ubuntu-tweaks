@@ -1,0 +1,28 @@
+description = "service-diet: disable and mask stock services this machine does not use (ModemManager by default; avahi, cups-browsed on request), never a kept or still-needed one (root)"
+# Off until a machine opts in: which services are dead weight is a per-machine fact (a laptop with a modem needs ModemManager).
+enabled = false
+# After the packages phase so a freshly installed service is stopped in the same run; reads the live systemd state.
+order = 57
+manual = "a unit left as it is (another enabled or running service needs it, a network print queue, .local lookups through avahi, or a real unit file): see the spec, adjust `disable` or `allow_mdns_loss`, then run apply again"
+
+# Options ([modules.service-diet]): disable (default ModemManager.service only: avahi and cups-browsed are explicit
+# opt-in, guarded), keep (default bluetooth.service, cups.service, snapd.service, NetworkManager.service),
+# allow_mdns_loss (default false), docs/specs/service-diet.md.
+[source]
+kind = "system"
+root = true
+install = "service-diet install"
+check = "service-diet check"
+preview = "service-diet plan"
+
+# The module only masks units (symlinks to /dev/null); the names are an option, so these are the ones an owner profile
+# that opts into avahi and cups-browsed uses (the default list masks ModemManager only).
+[[coverage]]
+match = [
+    "etc:/etc/systemd/system/ModemManager.service",
+    "etc:/etc/systemd/system/avahi-daemon.service",
+    "etc:/etc/systemd/system/avahi-daemon.socket",
+    "etc:/etc/systemd/system/cups-browsed.service",
+]
+class = "tracked"
+reason = "masked by modules/service-diet"

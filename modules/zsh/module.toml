@@ -1,4 +1,4 @@
-description = "Init step 1: zsh installed and set as the login shell"
+description = "Init step 1: zsh installed and set as the login shell, with zsh-autosuggestions (history suggestions, accepted with Right/End)"
 enabled = true
 order = 11      # right after base-tools (init step 1)
 phase = "base"
@@ -7,8 +7,11 @@ phase = "base"
 kind = "builtin"
 
 # No `provides`: chsh needs the apt build (listed in /etc/shells), even if a brew zsh is already on PATH.
+# zsh-autosuggestions is the owner's 2026-09-04 wish ("нужен zsh автосаджест"): the package only installs
+# /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh; the line that sources it is in the profile's .zshrc
+# (machines/<host>/files/.zshrc), because zsh loads plugins only from rc files.
 [install]
-apt = ["zsh"]
+apt = ["zsh", "zsh-autosuggestions"]
 
 [[step]]
 name = "login-shell"

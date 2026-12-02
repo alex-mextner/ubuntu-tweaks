@@ -1,0 +1,956 @@
+#!/usr/bin/python3 -B
+"""user-local-apps module: apps installed under $HOME (no root) from a pinned, checksummed download.
+
+    user-local-apps check     exit 0 satisfied, 3 drift (read-only, offline: the lock file + file existence)
+    user-local-apps status    the same facts, one line each
+    user-local-apps plan      what `install` is going to download and write (no network call)
+    user-local-apps install   download, verify, extract and link whatever is missing or pinned to another version
+
+Options (`[modules.user-local-apps.apps.<name>]`, one table per app; unknown options are an error):
+  kind          "deb" (dpkg-deb -x, Chrome) | "tarball" (.tar.xz/.gz/.bz2, Blender, Node) | "appimage" (Orca)
+  url           https:// (or file://, for a local mirror) address of the pinned artifact: never a floating "latest"
+  sha256        REQUIRED. Compared before anything is extracted; a mismatch installs nothing
+  version       REQUIRED label (recorded in the lock; a different pin is drift); not "latest"/"current"/"stable"
+  dir           install dir (deb/tarball, default ~/.local/opt/<name>) or the directory holding the AppImage
+                (appimage, default ~/Applications); must be below $HOME
+  marker        deb/tarball: file inside the install that proves the layout (REQUIRED, e.g. "bin/node")
+  marker_sha256 deb/tarball, optional: sha256 of that marker file, so an existing hand-made install of the same
+                build is recognised (adopted, no download) instead of replaced
+  strip         tarball: leading path components dropped (default 1)
+  file          appimage: file name inside `dir` (default "<name>.AppImage")
+  size          optional byte count, only shown by `plan`
+  bin           {link name = path inside the install ("." = the AppImage itself)}: symlinks in ~/.local/bin
+  desktop       table: file, name, comment, exec, icon, categories, mime, wm_class, extra, source, replace
+  icons         {path below ~/.local/share/icons/hicolor = path inside the install (inside the AppImage for kind
+                appimage, extracted with --appimage-extract)}
+
+`{path}` in exec/icon/replace values is the install dir (the AppImage file for kind appimage), `{home}` $HOME and
+`{bin}` ~/.local/bin. The lock lives in ~/.local/state/ubuntu-tweaks/user-local-apps/<name>.json. `USER_LOCAL_APPS_HOME`
+stages everything below a directory (tests). The downloader is the injectable `fetch` of `UserLocalApps`. Spec:
+docs/specs/user-local-apps.md.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ubuntu_tweaks.module_script import (  # noqa: E402
+    Finding,
+    Module,
+    ModuleError,
+    NeedsManual,
+    TempFail,
+    main,
+    module_config,
+    read_text_or_none,
+    state_dir,
+    unified_diff_lines,
+    write_file,
+)
+from ubuntu_tweaks.process import Process  # noqa: E402
+
+HOME_ENV = "USER_LOCAL_APPS_HOME"
+LOCK_DIR = "user-local-apps"
+BACKUP_DIR = "backup"
+KINDS = ("deb", "tarball", "appimage")
+FLOATING = frozenset({"latest", "current", "stable", "nightly", "lts", "master", "main"})
+APP_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
+BIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+SHA256 = re.compile(r"[0-9a-fA-F]{64}")
+DESKTOP_KEY = re.compile(r"[A-Za-z][A-Za-z0-9-]*(\[[A-Za-z_@]+\])?")
+DESKTOP_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\.desktop")
+ICON_SUFFIXES = (".png", ".svg", ".xpm")
+APP_OPTIONS = {
+    "kind", "url", "sha256", "version", "dir", "marker", "marker_sha256", "strip", "file", "size", "bin", "desktop", "icons",
+}  # fmt: skip
+DESKTOP_OPTIONS = {
+    "file", "name", "comment", "exec", "icon", "categories", "mime", "wm_class", "extra", "source", "replace",
+}  # fmt: skip
+NETWORK_TIMEOUT = 60
+CHUNK = 1 << 20
+EXTRACT_TIMEOUT = 900
+SCHEMES = ("https://", "file://")
+APPLICATIONS = ".local/share/applications"
+ICON_THEME = ".local/share/icons/hicolor"
+# Names other software looks for: a generic ~/.local/bin/google-chrome is picked up by xdg-open and every launcher, and
+# chatgpt-guardian owns its own wrapper (modules/chatgpt-guardian: `chrome = "user"`).
+RESERVED_BIN = {
+    "google-chrome": "xdg-open and launchers would pick it up as the system browser; the hand-made wrapper stays yours",
+    "chatgpt-guardian-chrome": "the wrapper of the chatgpt-guardian module",
+}
+DIFF_LINES = 40  # a vendor .desktop carries every translation; the plan shows the head of the diff
+
+
+def sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(CHUNK), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def fetch_url(url: str, destination: Path) -> None:
+    """The real downloader. A network or server-side failure is ``TempFail`` (the engine retries it); anything that
+    retrying cannot fix (404, a missing local file) is ``ModuleError``."""
+    try:
+        with urllib.request.urlopen(url, timeout=NETWORK_TIMEOUT) as response, destination.open("wb") as out:  # noqa: S310
+            expected = response.headers.get("Content-Length")
+            written = 0
+            for chunk in iter(lambda: response.read(CHUNK), b""):
+                out.write(chunk)
+                written += len(chunk)
+    except urllib.error.HTTPError as error:
+        if error.code >= 500 or error.code in (408, 429):
+            raise TempFail(f"{url}: HTTP {error.code} {error.reason}") from error
+        raise ModuleError(f"{url}: HTTP {error.code} {error.reason}: the pinned url is wrong or gone") from error
+    except urllib.error.URLError as error:
+        if url.startswith("file://"):
+            raise ModuleError(f"{url}: {error.reason}") from error
+        raise TempFail(f"{url}: {error.reason}") from error
+    except (TimeoutError, ConnectionError, http.client.HTTPException) as error:
+        raise TempFail(f"{url}: {error}") from error
+    if expected is not None and expected.isdigit() and int(expected) != written:
+        raise TempFail(f"{url}: connection ended after {written} of {expected} bytes")
+
+
+Fetch = Callable[[str, Path], None]
+
+
+@dataclass(frozen=True)
+class Desktop:
+    file: str
+    name: str | None
+    comment: str | None
+    exec: str | None
+    icon: str | None
+    categories: tuple[str, ...]
+    mime: tuple[str, ...]
+    wm_class: str | None
+    extra: Mapping[str, str]
+    source: str | None
+    replace: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class App:
+    name: str
+    kind: str
+    url: str
+    sha256: str
+    version: str
+    directory: Path
+    marker: str  # tree kinds: file inside ``directory``
+    marker_sha256: str | None
+    strip: int
+    file: str  # appimage: file name inside ``directory``
+    size: int | None
+    bins: Mapping[str, str]
+    desktop: Desktop | None
+    icons: Mapping[str, str]
+
+    @property
+    def path(self) -> Path:
+        return self.directory / self.file if self.kind == "appimage" else self.directory
+
+    @property
+    def marker_path(self) -> Path:
+        return self.path if self.kind == "appimage" else self.directory / self.marker
+
+    @property
+    def known_marker_sha256(self) -> str | None:
+        """The AppImage is its own marker, and its sha256 is the pin."""
+        return self.sha256 if self.kind == "appimage" else self.marker_sha256
+
+
+# -- options ---------------------------------------------------------------------------------------------------
+
+
+def _fail(app: str, message: str) -> ModuleError:
+    return ModuleError(f"[modules.user-local-apps.apps.{app}] {message}")
+
+
+def _string(app: str, table: Mapping[str, object], key: str, *, required: bool = False) -> str | None:
+    value = table.get(key)
+    if value is None:
+        if required:
+            raise _fail(app, f"{key} is required")
+        return None
+    if not isinstance(value, str) or not value.strip() or "\n" in value:
+        raise _fail(app, f"{key} must be a non-empty one-line string")
+    return value
+
+
+def _strings(app: str, table: Mapping[str, object], key: str) -> tuple[str, ...]:
+    value = table.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(item, str) and item and ";" not in item for item in value):
+        raise _fail(app, f"desktop.{key} must be a list of strings without ';'")
+    return tuple(value)
+
+
+def _relative(app: str, label: str, value: object) -> str:
+    if not isinstance(value, str) or not value:
+        raise _fail(app, f"{label} must be a non-empty relative path")
+    path = PurePosixPath(value)
+    if path.is_absolute() or ".." in path.parts:
+        raise _fail(app, f"{label} must be a relative path without '..': {value!r}")
+    return str(path)
+
+
+def _under_home(app: str, label: str, value: str, home: Path) -> Path:
+    raw = home / value[2:] if value.startswith("~/") else Path(value)
+    if not raw.is_absolute():
+        raise _fail(app, f"{label} must start with ~/ or be absolute: {value!r}")
+    path = Path(os.path.normpath(raw))
+    if path == home or not path.is_relative_to(home):
+        raise _fail(app, f"{label} must be a path below {home}: {value!r}")
+    return path
+
+
+def _table(app: str, label: str, value: object) -> Mapping[str, object]:
+    if not isinstance(value, dict):
+        raise _fail(app, f"{label} must be a table")
+    return value
+
+
+def parse_desktop(app: str, kind: str, value: object) -> Desktop:
+    table = _table(app, "desktop", value)
+    unknown = sorted(set(table) - DESKTOP_OPTIONS)
+    if unknown:
+        raise _fail(app, f"unknown desktop option(s): {', '.join(unknown)}")
+    file = _string(app, table, "file") or f"{app}.desktop"
+    if not DESKTOP_FILE.fullmatch(file):
+        raise _fail(app, f"desktop.file must be a file name ending in .desktop, got {file!r}")
+    source = _string(app, table, "source")
+    if source is not None:
+        if kind == "appimage":
+            raise _fail(app, "desktop.source needs a deb or tarball install (an AppImage is not unpacked)")
+        source = _relative(app, "desktop.source", source)
+    name = _string(app, table, "name")
+    command = _string(app, table, "exec")
+    if source is None and (name is None or command is None):
+        raise _fail(app, "desktop needs name and exec (or a source to copy from the install)")
+    extra = _table(app, "desktop.extra", table.get("extra", {}))
+    replace = _table(app, "desktop.replace", table.get("replace", {}))
+    for key, text in extra.items():
+        if not DESKTOP_KEY.fullmatch(key) or not isinstance(text, str) or "\n" in text:
+            raise _fail(app, f"desktop.extra.{key} must be a one-line string under a valid key")
+    if replace and source is None:
+        raise _fail(app, "desktop.replace rewrites the text of desktop.source: give a source")
+    for old, new in replace.items():
+        if not old or not isinstance(new, str):
+            raise _fail(app, "desktop.replace maps non-empty text to a string")
+    return Desktop(
+        file, name, _string(app, table, "comment"), command, _string(app, table, "icon"),
+        _strings(app, table, "categories"), _strings(app, table, "mime"), _string(app, table, "wm_class"),
+        dict(extra), source, dict(replace),
+    )  # fmt: skip
+
+
+def parse_app(name: str, value: object, home: Path) -> App:
+    if not APP_NAME.fullmatch(name):
+        raise ModuleError(f"[modules.user-local-apps.apps] app name {name!r} must match {APP_NAME.pattern}")
+    table = _table(name, "table", value)
+    unknown = sorted(set(table) - APP_OPTIONS)
+    if unknown:
+        raise _fail(name, f"unknown option(s): {', '.join(unknown)}")
+    kind = _string(name, table, "kind", required=True)
+    if kind not in KINDS:
+        raise _fail(name, f"kind must be one of {', '.join(KINDS)}, got {kind!r}")
+    url = _string(name, table, "url", required=True)
+    if not url.startswith(SCHEMES):
+        raise _fail(name, f"url must start with {' or '.join(SCHEMES)}: {url!r}")
+    pin = table.get("sha256")
+    if pin is None:
+        raise _fail(
+            name,
+            "has no sha256: refusing an unpinned download (docs/specs/user-local-apps.md, 'Pinning', says how to get one)",
+        )
+    if not isinstance(pin, str) or not SHA256.fullmatch(pin):
+        raise _fail(name, "sha256 must be 64 hex digits")
+    version = _string(name, table, "version", required=True)
+    if version.lower() in FLOATING:
+        raise _fail(name, f"version {version!r} is a floating label: pin a concrete release")
+    tree = kind != "appimage"
+    if not tree and any(key in table for key in ("marker", "marker_sha256", "strip")):
+        raise _fail(name, "marker, marker_sha256 and strip belong to deb/tarball apps (an AppImage is its own marker)")
+    if kind != "appimage" and "file" in table:
+        raise _fail(name, "file belongs to appimage apps")
+    if kind != "tarball" and "strip" in table:
+        raise _fail(name, "strip belongs to tarball apps")
+    default_dir = f"~/.local/opt/{name}" if tree else "~/Applications"
+    directory = _under_home(name, "dir", _string(name, table, "dir") or default_dir, home)
+    marker = ""
+    marker_pin = None
+    if tree:
+        marker = _relative(name, "marker", _string(name, table, "marker", required=True))
+        marker_pin = _string(name, table, "marker_sha256")
+        if marker_pin is not None and not SHA256.fullmatch(marker_pin):
+            raise _fail(name, "marker_sha256 must be 64 hex digits")
+    strip = table.get("strip", 1)
+    if isinstance(strip, bool) or not isinstance(strip, int) or strip < 0:
+        raise _fail(name, "strip must be a whole number >= 0")
+    file = _string(name, table, "file") or f"{name}.AppImage"
+    if "/" in file or file in (".", ".."):
+        raise _fail(name, f"file must be a plain file name, got {file!r}")
+    size = table.get("size")
+    if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size <= 0):
+        raise _fail(name, "size must be a positive number of bytes")
+    bins: dict[str, str] = {}
+    for link, target in _table(name, "bin", table.get("bin", {})).items():
+        if not BIN_NAME.fullmatch(link):
+            raise _fail(name, f"bin link name {link!r} is not a plain file name")
+        bins[link] = _relative(name, f"bin.{link}", target)
+        if not tree and bins[link] != ".":
+            raise _fail(name, f'bin.{link} of an AppImage must be "." (the file itself)')
+    icons: dict[str, str] = {}
+    for dest, source in _table(name, "icons", table.get("icons", {})).items():
+        if not dest.endswith(ICON_SUFFIXES):
+            raise _fail(name, f"icons.{dest}: the target must end in {', '.join(ICON_SUFFIXES)}")
+        icons[_relative(name, "icons target", dest)] = _relative(name, f"icons.{dest}", source)
+    desktop = parse_desktop(name, kind, table["desktop"]) if "desktop" in table else None
+    return App(
+        name, kind, url, pin.lower(), version, directory, marker, marker_pin.lower() if marker_pin else None,
+        strip, file, size, bins, desktop, icons,
+    )  # fmt: skip
+
+
+def parse_options(options: Mapping[str, object], home: Path) -> list[App]:
+    unknown = sorted(set(options) - {"apps"})
+    if unknown:
+        raise ModuleError(f"[modules.user-local-apps] unknown option(s): {', '.join(unknown)}")
+    tables = options.get("apps", {})
+    if not isinstance(tables, dict):
+        raise ModuleError("[modules.user-local-apps] apps must be a table of [modules.user-local-apps.apps.<name>]")
+    apps = [parse_app(name, value, home) for name, value in sorted(tables.items())]
+    check_collisions(apps, home)
+    return apps
+
+
+def related(one: Path, other: Path) -> bool:
+    """The same path, or one inside the other."""
+    return one == other or one.is_relative_to(other) or other.is_relative_to(one)
+
+
+def claims(app: App, home: Path) -> list[tuple[str, Path]]:
+    """Every path the module will create or replace for ``app``, with the words the error message uses."""
+    found = [("install path", app.path)]
+    found += [(f"bin link {name}", home / ".local/bin" / name) for name in app.bins]
+    found += [(f"icon {dest}", home / ICON_THEME / dest) for dest in app.icons]
+    if app.desktop is not None:
+        found.append((f"desktop entry {app.desktop.file}", home / APPLICATIONS / app.desktop.file))
+    return found
+
+
+def check_collisions(apps: list[App], home: Path) -> None:
+    """Refuse options under which one install would swallow or overwrite another path of the module.
+
+    A deb/tarball ``dir`` is renamed to ``<dir>.bak-<stamp>`` when it has to be replaced, so a ``dir`` that is an
+    ancestor of ``~/.local/bin`` or of the state directory would move the whole of it away; two apps that share a
+    link, an icon or a desktop file would silently fight over it on every run."""
+    # (label, path, contained): a directory the module's own files live in is off limits whole (`contained`: even a
+    # path inside it); a mere parent of them (~/.local) only forbids installing *over* it.
+    shared = [
+        ("the home directory", home, False),
+        ("~/.local", home / ".local", False),
+        ("~/.local/bin", home / ".local/bin", True),
+        ("~/.local/share", home / ".local/share", False),
+        ("the desktop entries directory", home / APPLICATIONS, True),
+        ("the hicolor icon theme", home / ICON_THEME, True),
+        ("~/.local/state", home / ".local/state", False),
+        ("the module's state directory", state_dir(home, {}), True),
+    ]
+    for app in apps:
+        for label, path, contained in shared:
+            over = app.path == path or path.is_relative_to(app.path) or (contained and app.path.is_relative_to(path))
+            if over:
+                raise _fail(
+                    app.name, f"installs into {app.path}, which overlaps {label} ({path}): pick a directory of its own"
+                )
+        for label, path in (("~/.local/opt", home / ".local/opt"), ("~/Applications", home / "Applications")):
+            if app.kind != "appimage" and app.path == path:
+                raise _fail(
+                    app.name,
+                    f"dir {path} is the shared parent of other installs and would be renamed to {path.name}.bak-<stamp> "
+                    f"on the first install: use a new subdirectory of {label}",
+                )
+        for name in app.bins:
+            if name in RESERVED_BIN:
+                raise _fail(app.name, f"bin link {name} is reserved: {RESERVED_BIN[name]}")
+    owners = [(app, what, path) for app in apps for what, path in claims(app, home)]
+    for index, (app, what, path) in enumerate(owners):
+        for other, other_what, other_path in owners[index + 1 :]:
+            if app is other and what != "install path" and other_what != "install path":
+                continue
+            if related(path, other_path):
+                raise ModuleError(
+                    f"[modules.user-local-apps.apps] {app.name}: {what} ({path}) collides with {other_what} of "
+                    f"{other.name} ({other_path})"
+                )
+
+
+# -- desktop entry text ----------------------------------------------------------------------------------------
+
+
+def set_keys(text: str, values: list[tuple[str, str]]) -> str:
+    """``text`` with each key set in its [Desktop Entry] group: the first ``Key=`` line is replaced, a missing key is
+    appended at the end of the group. Other groups (Desktop Actions) and translated keys are left alone."""
+    lines = text.splitlines()
+    for key, value in values:
+        start = next((i for i, line in enumerate(lines) if line.strip() == "[Desktop Entry]"), None)
+        if start is None:
+            raise ModuleError("desktop source has no [Desktop Entry] group")
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("[")), len(lines))
+        hit = next((i for i in range(start + 1, end) if lines[i].startswith(f"{key}=")), None)
+        if hit is not None:
+            lines[hit] = f"{key}={value}"
+            continue
+        last = end
+        while last > start + 1 and not lines[last - 1].strip():
+            last -= 1
+        lines.insert(last, f"{key}={value}")
+    return "\n".join(lines) + "\n"
+
+
+def semicolons(items: tuple[str, ...]) -> str:
+    return ";".join(items) + ";"
+
+
+def render_desktop(desktop: Desktop, expand: Callable[[str], str], source_text: str | None) -> str:
+    if source_text is not None:
+        for old, new in desktop.replace.items():
+            if old not in source_text:
+                raise ModuleError(f"desktop.replace: {old!r} does not occur in {desktop.source}")
+            source_text = source_text.replace(old, expand(new))
+    skeleton = source_text is None
+    fields: list[tuple[str, str | None]] = [
+        ("Name", desktop.name),
+        ("Comment", desktop.comment),
+        ("Exec", expand(desktop.exec) if desktop.exec else None),
+        ("Icon", expand(desktop.icon) if desktop.icon else None),
+        ("Terminal", "false" if skeleton else None),
+        ("Type", "Application" if skeleton else None),
+        ("Categories", semicolons(desktop.categories) if desktop.categories else None),
+        ("MimeType", semicolons(desktop.mime) if desktop.mime else None),
+        ("StartupWMClass", desktop.wm_class),
+        *((key, expand(text)) for key, text in desktop.extra.items()),
+    ]
+    return set_keys(
+        "[Desktop Entry]" if source_text is None else source_text,
+        [(key, value) for key, value in fields if value is not None],
+    )
+
+
+# -- inspection ------------------------------------------------------------------------------------------------
+
+
+@dataclass
+class LinkFix:
+    link: Path
+    target: str
+    current: str | None  # what the link points to now; None when nothing is there
+
+
+@dataclass
+class DesktopFix:
+    path: Path
+    old: str | None
+    new: str | None  # None: the text comes from the install, which does not exist yet
+
+
+@dataclass
+class IconFix:
+    dest: Path
+    source: str
+    from_appimage: bool
+
+
+@dataclass
+class Inspection:
+    app: App
+    facts: list[Finding] = field(default_factory=list)
+    action: str | None = None  # "install" | "adopt"
+    reason: str = ""
+    links: list[LinkFix] = field(default_factory=list)
+    conflicts: list[str] = field(default_factory=list)
+    desktop: DesktopFix | None = None
+    icons: list[IconFix] = field(default_factory=list)
+
+    @property
+    def clean(self) -> bool:
+        return not (self.action or self.links or self.conflicts or self.desktop or self.icons)
+
+
+class UserLocalApps(Module):
+    name = "user-local-apps"
+
+    def __init__(
+        self,
+        home: Path,
+        apps: list[App],
+        process: Process,
+        fetch: Fetch = fetch_url,
+        *,
+        is_root: bool = False,
+        clock: datetime | None = None,
+    ) -> None:
+        self._home = home
+        self._apps = apps
+        self._process = process
+        self._fetch = fetch
+        self._is_root = is_root
+        self._stamp = (clock or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
+        self._state = state_dir(home, {}) / LOCK_DIR
+        self._hashes: dict[Path, str] = {}
+
+    # -- small helpers ---------------------------------------------------------------------------------------
+
+    def _shown(self, path: Path | str) -> str:
+        text = str(path)
+        prefix = str(self._home) + "/"
+        return "~/" + text[len(prefix) :] if text.startswith(prefix) else text
+
+    def _expand(self, app: App) -> Callable[[str], str]:
+        def expand(text: str) -> str:
+            return (
+                text.replace("{path}", str(app.path))
+                .replace("{home}", str(self._home))
+                .replace("{bin}", str(self._home / ".local/bin"))
+            )
+
+        return expand
+
+    def _hash(self, path: Path) -> str:
+        if path not in self._hashes:
+            self._hashes[path] = sha256_of(path)
+        return self._hashes[path]
+
+    def _lock_path(self, app: App) -> Path:
+        return self._state / f"{app.name}.json"
+
+    def _read_lock(self, app: App) -> dict[str, object] | None:
+        text = read_text_or_none(self._lock_path(app))
+        if text is None:
+            return None
+        try:
+            value = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        return value if isinstance(value, dict) else None
+
+    def _marker_stat(self, app: App) -> os.stat_result | None:
+        try:
+            result = app.marker_path.stat()
+        except OSError:
+            return None
+        return result if stat.S_ISREG(result.st_mode) else None
+
+    # -- the install fact ------------------------------------------------------------------------------------
+
+    def _installed_state(self, app: App) -> tuple[str, str]:
+        """``(state, detail)``; state is ``ok``, ``adoptable``, ``missing`` or ``stale``. Offline: the lock, then the
+        marker file's size and mtime; the file is hashed only when those moved (or there is no lock yet)."""
+        lock = self._read_lock(app)
+        marker = self._marker_stat(app)
+        if lock is not None:
+            wanted = {
+                "kind": app.kind, "version": app.version, "sha256": app.sha256, "dir": str(app.directory),
+                "file": app.file if app.kind == "appimage" else "",
+            }  # fmt: skip
+            for key, want in wanted.items():
+                if lock.get(key, "") != want:
+                    return "stale", f"recorded {key} {str(lock.get(key))[:19]!r}, pinned {want[:19]!r}"
+            if marker is None:
+                return "missing", f"{self._shown(app.marker_path)} is gone"
+            if (marker.st_size, marker.st_mtime_ns) == (lock.get("marker_size"), lock.get("marker_mtime_ns")):
+                return "ok", ""
+            if self._hash(app.marker_path) == lock.get("marker_sha256"):
+                return "ok", ""
+            return "stale", f"{self._shown(app.marker_path)} changed since the install"
+        if marker is None:
+            return "missing", "not installed"
+        known = app.known_marker_sha256
+        if known is None:
+            return "stale", f"{self._shown(app.path)} exists but has no lock and no marker_sha256 to recognise it"
+        if self._hash(app.marker_path) == known:
+            return "adoptable", "matches the pinned build, lock not recorded yet"
+        return "stale", f"{self._shown(app.marker_path)} is not the pinned build"
+
+    def inspect(self, app: App, *, fresh: bool = False) -> Inspection:
+        """Everything about one app, read-only. ``fresh``: the app was just installed, so icons taken out of an
+        AppImage are refreshed even though a file is already there."""
+        result = Inspection(app)
+        state, detail = self._installed_state(app)
+        result.action = {"ok": None, "adoptable": "adopt"}.get(state, "install")
+        result.reason = detail
+        result.facts.append(
+            Finding(state == "ok", f"{app.name} {app.version} ({app.kind}) in {self._shown(app.path)}", detail)
+        )
+        present = self._marker_stat(app) is not None
+        self._inspect_links(result)
+        self._inspect_icons(result, fresh)
+        self._inspect_desktop(result, present)
+        return result
+
+    def _inspect_links(self, result: Inspection) -> None:
+        app = result.app
+        for name, relative in sorted(app.bins.items()):
+            link = self._home / ".local/bin" / name
+            target = str(app.path if relative == "." else app.path / relative)
+            current = os.readlink(link) if link.is_symlink() else None
+            if current == target:
+                result.facts.append(Finding(True, f"{self._shown(link)} -> {self._shown(target)}"))
+            elif current is None and os.path.lexists(link):
+                result.conflicts.append(
+                    f"{self._shown(link)} is a regular file or directory, not this module's link: move it away"
+                )
+                result.facts.append(
+                    Finding(False, f"{self._shown(link)} -> {self._shown(target)}", "a file of yours is in the way", manual=True)
+                )  # fmt: skip
+            else:
+                result.links.append(LinkFix(link, target, current))
+                result.facts.append(
+                    Finding(False, f"{self._shown(link)} -> {self._shown(target)}", "missing" if current is None else f"points to {current}")
+                )  # fmt: skip
+
+    def _inspect_icons(self, result: Inspection, fresh: bool) -> None:
+        app = result.app
+        theme = self._home / ".local/share/icons/hicolor"
+        for dest, source in sorted(app.icons.items()):
+            path = theme / dest
+            if app.kind == "appimage":
+                ok = path.is_file() and not fresh
+                detail = "" if ok else ("missing" if not path.is_file() else "refreshed with the new AppImage")
+            else:
+                src = app.path / source
+                ok = path.is_file() and src.is_file() and path.read_bytes() == src.read_bytes()
+                detail = "" if ok else self._icon_detail(path, src)
+            result.facts.append(Finding(ok, f"icon {self._shown(path)}", detail))
+            if not ok:
+                result.icons.append(IconFix(path, source, app.kind == "appimage"))
+
+    @staticmethod
+    def _icon_detail(path: Path, src: Path) -> str:
+        if not path.is_file():
+            return "missing"
+        return "differs from the install" if src.is_file() else f"{src.name} is not in the install"
+
+    def _inspect_desktop(self, result: Inspection, present: bool) -> None:
+        app = result.app
+        if app.desktop is None:
+            return
+        path = self._home / ".local/share/applications" / app.desktop.file
+        old = read_text_or_none(path)
+        source_text: str | None = None
+        if app.desktop.source is not None:
+            source = app.path / app.desktop.source
+            if present and source.is_file():
+                source_text = source.read_text(encoding="utf-8")
+            else:
+                result.desktop = DesktopFix(path, old, None)
+                result.facts.append(
+                    Finding(False, f"desktop entry {self._shown(path)}", "its source is in the install")
+                )
+                return
+        new = render_desktop(app.desktop, self._expand(app), source_text)
+        ok = old == new
+        result.facts.append(
+            Finding(ok, f"desktop entry {self._shown(path)}", "" if ok or old is not None else "missing")
+        )
+        if not ok:
+            result.desktop = DesktopFix(path, old, new)
+
+    def findings(self) -> list[Finding]:
+        return [fact for app in self._apps for fact in self.inspect(app).facts]
+
+    # -- plan ------------------------------------------------------------------------------------------------
+
+    def plan(self) -> list[str]:
+        lines: list[str] = []
+        for app in self._apps:
+            result = self.inspect(app)
+            if result.clean:
+                continue
+            lines.append(f"{app.name} {app.version} ({app.kind}): {result.reason or 'files to fix'}")
+            lines += self._plan_artifact(result)
+            lines += self._plan_extras(result)
+        return lines or ["nothing to change"]
+
+    def _plan_artifact(self, result: Inspection) -> list[str]:
+        app = result.app
+        if result.action == "adopt":
+            return [f"  record the lock for the existing {self._shown(app.path)} (no download)"]
+        if result.action != "install":
+            return []
+        size = f" ({app.size} bytes)" if app.size else ""
+        lines = [
+            f"  download {app.url}{size}",
+            f"  expect sha256 {app.sha256} (compared before anything is extracted)",
+        ]
+        unpack = {
+            "deb": f"extract with dpkg-deb -x into {self._shown(app.directory)}",
+            "tarball": f"extract (strip {app.strip}) into {self._shown(app.directory)}",
+            "appimage": f"install as {self._shown(app.path)} (mode 755)",
+        }[app.kind]
+        marker = f"; the marker file is {self._shown(app.marker_path)}" if app.kind != "appimage" else ""
+        lines.append(f"  {unpack}{marker}")
+        if app.path.exists() or app.path.is_symlink():
+            lines.append(
+                f"  an existing {self._shown(app.path)} is kept as {self._shown(app.path)}.bak-<UTC timestamp>"
+            )
+        return lines
+
+    def _plan_extras(self, result: Inspection) -> list[str]:
+        lines: list[str] = []
+        for fix in result.links:
+            lines.append(f"  link {self._shown(fix.link)} -> {self._shown(fix.target)}")
+        for conflict in result.conflicts:
+            lines.append(f"  needs manual: {conflict}")
+        for icon in result.icons:
+            origin = "from the AppImage" if icon.from_appimage else "from the install"
+            lines.append(f"  copy icon {self._shown(icon.dest)} ({icon.source} {origin})")
+        if result.desktop:
+            shown = self._shown(result.desktop.path)
+            if result.desktop.new is None:
+                lines.append(f"  write {shown} (rewritten from {result.app.desktop.source} of the new install)")
+            else:
+                if result.desktop.old is not None:
+                    lines.append(f"  back up {shown} to {self._shown(self._backup_dir())}/{result.desktop.path.name}")
+                lines.append(f"  write {shown}")
+                diff = unified_diff_lines(shown, result.desktop.old, result.desktop.new)
+                lines += diff[:DIFF_LINES]
+                if len(diff) > DIFF_LINES:
+                    lines.append(f"    ... {len(diff) - DIFF_LINES} more diff lines (a copied vendor .desktop is long)")
+        return lines
+
+    # -- install ---------------------------------------------------------------------------------------------
+
+    def _backup_dir(self) -> Path:
+        return self._state / BACKUP_DIR / self._stamp
+
+    def _backup_file(self, path: Path) -> None:
+        target = self._backup_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target / path.name)
+
+    def apply(self) -> None:
+        if self._is_root:
+            raise ModuleError("run as the desktop user, not root: everything lands in that user's home")
+        temporary: list[str] = []
+        hard: list[str] = []
+        manual: list[str] = []
+        for app in self._apps:
+            try:
+                manual += self._apply_app(app)
+            except TempFail as error:
+                temporary.append(f"{app.name}: {error}")
+            except (ModuleError, OSError, tarfile.TarError) as error:
+                hard.append(f"{app.name}: {error}")
+        if hard:
+            raise ModuleError("; ".join(hard + temporary))
+        if temporary:
+            raise TempFail("; ".join(temporary))
+        if manual:
+            raise NeedsManual("; ".join(manual))
+
+    def _apply_app(self, app: App) -> list[str]:
+        result = self.inspect(app)
+        if result.clean:
+            return []
+        fresh = False
+        if result.action == "adopt":
+            self._write_lock(app, adopted=True)
+            sys.stdout.write(f"{app.name}: recorded the existing {self._shown(app.path)} (no download)\n")
+        elif result.action == "install":
+            self._install(app)
+            fresh = True
+        result = self.inspect(app, fresh=fresh)
+        for fix in result.links:
+            self._link(fix)
+        for icon in result.icons:
+            self._copy_icon(app, icon)
+        if result.desktop is not None:
+            self._write_desktop(app, result.desktop)
+        return result.conflicts
+
+    def _install(self, app: App) -> None:
+        parent = app.directory
+        if app.kind != "appimage":
+            parent = app.directory.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix=f".user-local-apps-{app.name}-", dir=parent))
+        try:
+            sys.stdout.write(f"{app.name}: downloading {app.url}\n")
+            download = work / "download"
+            self._fetch(app.url, download)
+            digest = sha256_of(download)
+            if digest != app.sha256:
+                raise ModuleError(
+                    f"sha256 mismatch for {app.url}: pinned {app.sha256}, downloaded {digest}; nothing installed "
+                    "(re-pin only after you have checked the vendor's own checksum)"
+                )
+            if app.kind == "appimage":
+                self._place_file(app, download)
+            else:
+                tree = work / "tree"
+                tree.mkdir(mode=0o755)
+                self._extract(app, download, tree)
+                if not (tree / app.marker).is_file():
+                    raise ModuleError(
+                        f"the archive has no {app.marker}: wrong kind, strip or marker; nothing installed"
+                    )
+                self._place_tree(app, tree)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        self._hashes.pop(app.marker_path, None)
+        self._write_lock(app, adopted=False)
+        sys.stdout.write(f"{app.name}: installed {app.version} in {self._shown(app.path)}\n")
+
+    def _extract(self, app: App, archive: Path, tree: Path) -> None:
+        if app.kind == "deb":
+            done = self._process.query(["dpkg-deb", "-x", str(archive), str(tree)], timeout=EXTRACT_TIMEOUT)
+            if done.returncode != 0:
+                detail = (done.stderr or done.stdout).strip().splitlines()
+                raise ModuleError(f"dpkg-deb -x failed ({done.returncode}): {detail[-1] if detail else 'no output'}")
+            return
+        strip = app.strip
+        with tarfile.open(archive, "r:*") as tar:
+
+            def members():
+                for member in tar:
+                    parts = [part for part in PurePosixPath(member.name).parts if part not in ("", ".", "/")]
+                    if len(parts) <= strip:
+                        continue
+                    changed = member.replace(name="/".join(parts[strip:]), deep=False)
+                    if member.islnk():
+                        link = [part for part in PurePosixPath(member.linkname).parts if part not in ("", ".", "/")]
+                        changed = changed.replace(linkname="/".join(link[strip:]), deep=False)
+                    yield changed
+
+            tar.extractall(tree, members=members(), filter="data")
+
+    def _place_tree(self, app: App, tree: Path) -> None:
+        target = app.directory
+        backup: Path | None = None
+        if target.exists() or target.is_symlink():
+            backup = target.with_name(f"{target.name}.bak-{self._stamp}")
+            os.rename(target, backup)
+            sys.stdout.write(f"{app.name}: kept the previous {self._shown(target)} as {self._shown(backup)}\n")
+        try:
+            os.rename(tree, target)
+        except OSError:
+            if backup is not None:
+                os.rename(backup, target)
+            raise
+
+    def _place_file(self, app: App, download: Path) -> None:
+        target = app.path
+        download.chmod(0o755)
+        if target.exists() or target.is_symlink():
+            backup = target.with_name(f"{target.name}.bak-{self._stamp}")
+            try:
+                os.link(target, backup)  # same inode: instant, and the replace below stays atomic
+            except OSError:
+                shutil.copy2(target, backup)
+            sys.stdout.write(f"{app.name}: kept the previous {self._shown(target)} as {self._shown(backup)}\n")
+        os.replace(download, target)
+
+    def _write_lock(self, app: App, *, adopted: bool) -> None:
+        marker = app.marker_path.stat()
+        record = {
+            "kind": app.kind,
+            "version": app.version,
+            "sha256": app.sha256,
+            "url": app.url,
+            "dir": str(app.directory),
+            "file": app.file if app.kind == "appimage" else "",
+            "marker": app.marker,
+            "marker_sha256": self._hash(app.marker_path),
+            "marker_size": marker.st_size,
+            "marker_mtime_ns": marker.st_mtime_ns,
+            "adopted": adopted,
+            "recorded_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        self._state.mkdir(parents=True, exist_ok=True)
+        write_file(self._lock_path(app), json.dumps(record, indent=2) + "\n", 0o644)
+
+    def _link(self, fix: LinkFix) -> None:
+        fix.link.parent.mkdir(parents=True, exist_ok=True)
+        temporary = fix.link.with_name(f".{fix.link.name}.user-local-apps")
+        temporary.unlink(missing_ok=True)
+        temporary.symlink_to(fix.target)
+        os.replace(temporary, fix.link)
+        sys.stdout.write(f"linked {self._shown(fix.link)} -> {self._shown(fix.target)}\n")
+
+    def _copy_icon(self, app: App, icon: IconFix) -> None:
+        icon.dest.parent.mkdir(parents=True, exist_ok=True)
+        if not icon.from_appimage:
+            source = app.path / icon.source
+            if not source.is_file():
+                raise ModuleError(f"icon source {icon.source} is not in {self._shown(app.path)}")
+            data = source.read_bytes()
+        else:
+            with tempfile.TemporaryDirectory(prefix="user-local-apps-icon-") as scratch:
+                done = self._process.query(
+                    [str(app.path), "--appimage-extract", icon.source], timeout=EXTRACT_TIMEOUT, cwd=Path(scratch)
+                )
+                extracted = Path(scratch) / "squashfs-root" / icon.source
+                if done.returncode != 0 or not extracted.is_file():
+                    raise ModuleError(f"{icon.source} could not be extracted from {self._shown(app.path)}")
+                data = extracted.read_bytes()
+        write_file(icon.dest, data, 0o644)
+        sys.stdout.write(f"wrote {self._shown(icon.dest)}\n")
+
+    def _write_desktop(self, app: App, fix: DesktopFix) -> None:
+        text = fix.new
+        if text is None:
+            raise ModuleError(f"desktop source {app.desktop.source} is missing from the install")
+        if fix.old is not None:
+            self._backup_file(fix.path)
+        write_file(fix.path, text, 0o644)
+        sys.stdout.write(f"wrote {self._shown(fix.path)}\n")
+        # Best effort: a missing tool only means the mime cache is refreshed by the session later.
+        self._process.query(["update-desktop-database", str(fix.path.parent)], timeout=60)
+
+
+def build(
+    env: Mapping[str, str],
+    *,
+    fetch: Fetch = fetch_url,
+    process: Process | None = None,
+    clock: datetime | None = None,
+) -> UserLocalApps:
+    staged = env.get(HOME_ENV)
+    home = Path(staged) if staged else Path.home()
+    apps = parse_options(module_config(env), home)
+    return UserLocalApps(home, apps, process or Process(), fetch, is_root=not staged and os.geteuid() == 0, clock=clock)
+
+
+def cli(argv: list[str]) -> int:
+    try:
+        module = build(os.environ)
+    except ModuleError as error:
+        sys.stderr.write(f"user-local-apps: {error}\n")
+        return 1
+    return main(module, argv, out=sys.stdout, err=sys.stderr)
+
+
+if __name__ == "__main__":
+    sys.exit(cli(sys.argv[1:]))

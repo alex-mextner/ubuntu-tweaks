@@ -1,0 +1,19 @@
+description = "apps hand-installed under $HOME (rootless Chrome .deb, Blender/Node tarballs, Snapmaker Orca AppImage): pinned URL + sha256, verified before anything is extracted, .desktop entries, icons and ~/.local/bin links"
+# Off until a profile pins at least one app: without [modules.user-local-apps.apps.<name>] tables there is nothing to do,
+# and every app needs its own sha256 (docs/specs/user-local-apps.md, "Pinning").
+enabled = false
+# `order` only breaks ties inside a phase: the install phases run BASE (5), PACKAGES (40), SYSTEM (50). The rootless Node
+# should exist before the npm entries of packages.toml (PACKAGES) run, so the module moves to `base`, after brew (40).
+# No guarantee for the npm entries on a fresh machine: nothing in the engine puts ~/.local/bin on the PATH of its children
+# (`npm --version` decides, and ~/.local/bin/npm is `#!/usr/bin/env node`), so they are blocked or go to bun on the first
+# apply and are installed by the second, unless ~/.local/bin is already on PATH (docs/specs/user-local-apps.md).
+phase = "base"
+order = 45
+manual = "an existing ~/.local/bin entry is a regular file the module will not overwrite (remove or rename it by hand), then run apply again"
+
+[source]
+kind = "system"
+root = false
+install = "user-local-apps install"
+check = "user-local-apps check"
+preview = "user-local-apps plan"

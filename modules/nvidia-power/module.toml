@@ -1,0 +1,16 @@
+description = "NVIDIA driver power options as its own modprobe drop-in (runtime D3, video-memory preservation) plus an optional udev runtime-PM rule (root)"
+# Hardware specific: only a machine that has the NVIDIA driver and knows what it wants enables it (machine overlay).
+enabled = false
+# After the packages phase: nvidia-driver-* ships the nvidia-suspend/-hibernate/-resume units the module enables.
+order = 56
+manual = "install the NVIDIA driver (nvidia-driver-NNN-open in packages.toml), or run `systemctl unmask <unit>` for a masked nvidia sleep unit, or remove/reconcile the later-sorting modprobe file named in the output; then run apply again"
+
+[source]
+kind = "system"
+install = "nvidia-power install"
+check = "nvidia-power check"
+preview = "nvidia-power plan"
+
+[[coverage]]
+match = ["etc:/etc/modprobe.d/nvidia-zz-ubuntu-tweaks.conf", "etc:/etc/udev/rules.d/80-ubuntu-tweaks-nvidia-pm.rules"]
+class = "tracked"

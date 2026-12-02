@@ -1,0 +1,457 @@
+#!/usr/bin/python3 -B
+"""chrome-userns-apparmor module: an AppArmor profile that lets the rootless Chrome copy create user namespaces.
+
+    chrome-userns-apparmor check     exit 0 satisfied, 3 drift (read-only, no root)
+    chrome-userns-apparmor status    the same facts, one line each
+    chrome-userns-apparmor plan      what `install` is going to do, with a diff (`--dry-run`)
+    chrome-userns-apparmor install   as root (sudo): make them true
+
+Why: Ubuntu sets kernel.apparmor_restrict_unprivileged_userns=1, which denies the Chrome sandbox (a user namespace)
+to every binary that has no profile granting `userns`. Ubuntu ships such profiles for the packaged browsers
+(/etc/apparmor.d/chrome, brave, opera); a Chrome unpacked into the user's home has none. This module writes the
+same kind of profile, attached to that one binary, and leaves the global sysctl alone.
+
+The grant follows the PATH, not the file: whatever executable sits at `binary` gets `userns`. A binary the desktop
+user owns therefore lets any process of that user obtain user namespaces (a bounded, per-user risk, reported as a
+warning). A `binary` under /tmp, /var/tmp, /dev/shm or any world-writable directory is refused, and so is a path
+whose symlinks resolve elsewhere (AppArmor attaches to the resolved path).
+
+Options (`[modules.chrome-userns-apparmor]`): `accept_user_writable_binary` (default false: a binary a non-root user can
+replace is needs-manual until this is true) and `binary`, the Chrome executable the profile attaches to (default
+`~/.local/opt/google-chrome/opt/google/chrome/chrome`; `~/` is the invoking desktop user's home, found through
+SUDO_USER / PKEXEC_UID, never root's $HOME). A path with characters special to AppArmor is refused (exit 1).
+
+`/sys/kernel/security/apparmor/profiles` is readable by root only, so a read-only `check` cannot ask the kernel
+whether the profile is loaded: `install` writes a stamp (/etc/ubuntu-tweaks/chrome-userns-apparmor.sha256,
+`sha256sum -c` format) after a successful `apparmor_parser -r`, and `check` accepts "loaded" when the stamp holds
+the hash of the profile text on disk. A root run (`status` under sudo) additionally requires the kernel's profile
+list to name the profile. `CHROME_USERNS_ROOT=DIR` stages every path below DIR (tests; needs no root). `check`,
+`plan` and `install` all read one `inspect()`. Spec: docs/specs/chrome-userns-apparmor.md.
+"""
+
+from __future__ import annotations
+
+import grp
+import hashlib
+import os
+import posixpath
+import pwd
+import shutil
+import sys
+import tempfile
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ubuntu_tweaks.module_script import (  # noqa: E402
+    Finding,
+    Module,
+    ModuleError,
+    NeedsManual,
+    invoking_account,
+    main,
+    module_config,
+    read_text_or_none,
+    unified_diff_lines,
+    write_file,
+)
+from ubuntu_tweaks.process import Process  # noqa: E402
+
+ROOT_ENV = "CHROME_USERNS_ROOT"
+PROFILE = "ubuntu-tweaks-chrome-userns"
+PROFILE_PATH = f"etc/apparmor.d/{PROFILE}"
+STAMP_PATH = "etc/ubuntu-tweaks/chrome-userns-apparmor.sha256"
+BACKUP_DIR = "var/backups/ubuntu-tweaks/chrome-userns-apparmor"
+KERNEL_PROFILES = "sys/kernel/security/apparmor/profiles"
+APPARMOR_ENABLED = "sys/module/apparmor/parameters/enabled"
+SYSCTL = "proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+SBIN_DIRS = ("usr/sbin", "sbin", "usr/bin", "bin")
+MARKER = "# Managed by ubuntu-tweaks (chrome-userns-apparmor)"
+DEFAULT_BINARY = ".local/opt/google-chrome/opt/google/chrome/chrome"
+OPTIONS = {"binary", "accept_user_writable_binary"}
+# AppArmor globs and quoting (`*?[]{}^"`), the escape character; control characters are refused separately.
+FORBIDDEN = frozenset('*?[]{}^"\\')
+# Everyone can write there: a binary under one of these is refused, nobody's executable is trusted by path.
+WORLD_WRITABLE_ROOTS = ("/tmp", "/var/tmp", "/dev/shm")
+PARSER_MISSING = "apparmor_parser is not installed: install the apparmor package, then run apply again"
+NOT_ENABLED = (
+    "AppArmor is not enabled in the running kernel: boot with apparmor=1 security=apparmor, then run apply again"
+)
+
+
+@dataclass(frozen=True)
+class Options:
+    binary: str
+    accept_user_writable_binary: bool
+
+
+def refuse_unsafe(binary: str) -> None:
+    bad = sorted({char for char in binary if char in FORBIDDEN or ord(char) < 32 or ord(char) == 127})
+    if bad:
+        shown = " ".join(repr(char)[1:-1] for char in bad)
+        raise ModuleError(
+            f"[modules.chrome-userns-apparmor] binary {binary!r} contains characters special to AppArmor ({shown}): "
+            "use a plain path"
+        )
+
+
+def group_members(gid: int, owner_uid: int) -> str:
+    """``name (member, member)`` of the group when someone besides the file's owner belongs to it (as a
+    supplementary member or through their primary group), else ``""``: a private per-user group says nothing."""
+    try:
+        group = grp.getgrgid(gid)
+    except KeyError:
+        return ""
+    people = set(group.gr_mem) | {entry.pw_name for entry in pwd.getpwall() if entry.pw_gid == gid}
+    try:
+        people.discard(pwd.getpwuid(owner_uid).pw_name)
+    except KeyError:
+        pass
+    return f"{group.gr_name} ({', '.join(sorted(people))})" if people else ""
+
+
+def parse_options(options: Mapping[str, object], home: Path) -> Options:
+    unknown = sorted(set(options) - OPTIONS)
+    if unknown:
+        raise ModuleError(f"[modules.chrome-userns-apparmor] unknown option(s): {', '.join(unknown)}")
+    raw = options.get("binary", f"~/{DEFAULT_BINARY}")
+    if not isinstance(raw, str) or not raw:
+        raise ModuleError("[modules.chrome-userns-apparmor] binary must be a path string")
+    accept = options.get("accept_user_writable_binary", False)
+    if not isinstance(accept, bool):
+        raise ModuleError("[modules.chrome-userns-apparmor] accept_user_writable_binary must be true or false")
+    binary = str(home / raw[2:]) if raw.startswith("~/") else raw
+    refuse_unsafe(binary)
+    if not binary.startswith("/"):
+        raise ModuleError(f"[modules.chrome-userns-apparmor] binary {raw!r} must be an absolute path (or ~/...)")
+    # Collapsed first: normpath keeps a leading `//`, which the kernel reads as `/`.
+    collapsed = "/" + binary.lstrip("/")
+    for scratch in WORLD_WRITABLE_ROOTS:
+        if collapsed == scratch or collapsed.startswith(f"{scratch}/"):
+            raise ModuleError(
+                f"[modules.chrome-userns-apparmor] binary {binary!r} is under {scratch}, which everyone can write to: "
+                "anyone could drop an executable there and get a user namespace; "
+                "use a directory only its owner can write"
+            )
+    if posixpath.normpath(binary) != binary:
+        raise ModuleError(
+            f"[modules.chrome-userns-apparmor] binary {raw!r} must be an absolute path (or ~/...) without . .. or "
+            "duplicate slashes"
+        )
+    return Options(binary, accept)
+
+
+def render_profile(options: Options) -> str:
+    """Same shape as Ubuntu's /etc/apparmor.d/chrome: an unconfined profile whose only job is to carry `userns`.
+    The attachment path is quoted so a space in the home directory cannot split it."""
+    return (
+        f"{MARKER}: change [modules.chrome-userns-apparmor] in the profile instead.\n"
+        "# Lets this binary create unprivileged user namespaces (the Chrome sandbox) while\n"
+        "# kernel.apparmor_restrict_unprivileged_userns stays 1 for everything else.\n"
+        "abi <abi/4.0>,\n"
+        "include <tunables/global>\n"
+        "\n"
+        f'profile {PROFILE} "{options.binary}" flags=(unconfined) {{\n'
+        "  userns,\n"
+        "\n"
+        "  # Site-specific additions and overrides.\n"
+        f"  include if exists <local/{PROFILE}>\n"
+        "}\n"
+    )
+
+
+def stamp_line(text: str) -> str:
+    return f"{hashlib.sha256(text.encode()).hexdigest()}  /{PROFILE_PATH}\n"
+
+
+@dataclass
+class Inspection:
+    facts: list[Finding] = field(default_factory=list)
+    blocked: str | None = None  # a human step: nothing is written while it stands
+    parser: Path | None = None
+    old: str | None = None
+    new: str = ""
+    write_profile: bool = False
+    backup: bool = False  # the file that is there is not this module's own
+    reload: bool = False  # the stamp or the kernel do not vouch for the profile text on disk
+    stamp: str = ""
+    warnings: list[str] = field(default_factory=list)  # facts that are ok but worth a human's eye
+
+    @property
+    def clean(self) -> bool:
+        return self.blocked is None and not self.write_profile and not self.reload
+
+
+class ChromeUsernsApparmor(Module):
+    name = "chrome-userns-apparmor"
+
+    def __init__(
+        self, root: Path, options: Options, process: Process, *, is_root: bool, clock: datetime | None = None
+    ) -> None:
+        self._root = root
+        self._options = options
+        self._process = process
+        self._is_root = is_root
+        self._stamp = (clock or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
+
+    def _p(self, relative: str) -> Path:
+        return self._root / relative
+
+    def _shown(self, path: Path) -> str:
+        try:
+            return "/" + str(path.relative_to(self._root))
+        except ValueError:
+            return str(path)
+
+    def _find_parser(self) -> Path | None:
+        return next((p for p in (self._p(d) / "apparmor_parser" for d in SBIN_DIRS) if p.is_file()), None)
+
+    def _kernel_profiles(self) -> str | None:
+        """The kernel's profile list, or None when this user may not read it (root only) or AppArmor is absent."""
+        try:
+            return self._p(KERNEL_PROFILES).read_text()
+        except OSError:
+            return None
+
+    def _enabled(self) -> bool:
+        text = read_text_or_none(self._p(APPARMOR_ENABLED))
+        return text is not None and text.strip().startswith("Y")
+
+    def _inspect_attach_path(self, result: Inspection) -> None:
+        """AppArmor attaches by the resolved path and grants `userns` to whatever executable is there. So: a path the
+        kernel would resolve elsewhere is a human's decision (needs manual); the binary or a directory above it that
+        anyone can write means anyone can plant an executable (needs manual); one only non-root users can write
+        means any code of that user can (needs manual until `accept_user_writable_binary` accepts it, then a
+        warning that never fails a check)."""
+        binary = self._options.binary
+        base = Path(os.path.realpath(self._root))
+        real = Path(os.path.realpath(self._p(binary.lstrip("/"))))
+        try:
+            real_shown = "/" + str(real.relative_to(base)) if real != base else "/"
+        except ValueError:
+            real_shown = str(real)
+        if real_shown != binary:
+            problem = (
+                f"{binary} resolves to {real_shown} (a symlink on the way): AppArmor attaches to the resolved path, "
+                f"so set `binary` to {real_shown}"
+            )
+            result.facts.append(Finding(False, f"{binary} is the resolved path", problem, manual=True))
+            result.blocked = result.blocked or problem
+            return
+        parts = binary.strip("/").split("/")
+        world_writable: list[str] = []
+        non_root_writable: list[str] = []
+        group_notes: list[str] = []
+        walked = base
+        for index, part in enumerate(parts):
+            walked = walked / part
+            try:
+                info = walked.lstat()
+            except OSError:
+                break
+            shown = "/" + "/".join(parts[: index + 1])
+            if info.st_mode & 0o002:  # the binary itself included: any account could rewrite it
+                world_writable.append(shown)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                non_root_writable.append(shown)
+            members = group_members(info.st_gid, info.st_uid) if info.st_mode & 0o020 else ""
+            if members:
+                group_notes.append(f"{shown} is group-writable: any member of group {members}")
+        if world_writable:
+            problem = (
+                f"{', '.join(world_writable)} is writable by everyone: anyone could place an executable at {binary} "
+                "and get a user namespace, so choose a path only its owner can write"
+            )
+            result.facts.append(Finding(False, f"{binary} is not writable by everyone", problem, manual=True))
+            result.blocked = result.blocked or problem
+            return
+        if non_root_writable:
+            risk = (
+                f"the grant follows whatever executable sits at {binary}, and {non_root_writable[0]} can be "
+                "written by a non-root user: any code running as that user can place an executable there and get "
+                "unprivileged user namespaces, the exact surface kernel.apparmor_restrict_unprivileged_userns=1 "
+                "defends"
+            )
+            if group_notes:
+                risk += f" ({'; '.join(group_notes)})"
+            if not self._options.accept_user_writable_binary:
+                problem = (
+                    f"{risk}. Set accept_user_writable_binary = true under [modules.chrome-userns-apparmor] to accept "
+                    "that, or point `binary` at a copy only root can write"
+                )
+                result.facts.append(
+                    Finding(False, f"{binary} cannot be replaced by a non-root user", problem, manual=True)
+                )
+                result.blocked = result.blocked or problem
+                return
+            warning = f"{risk} (accepted: accept_user_writable_binary = true)"
+            result.warnings.append(warning)
+            result.facts.append(Finding(True, f"{binary} is the attach path", f"WARNING: {warning}"))
+            return
+        absent = (
+            "" if base.joinpath(*parts).exists() else "not there yet: the profile attaches as soon as the file appears"
+        )
+        result.facts.append(Finding(True, f"{binary} is the attach path", absent))
+
+    # -- the one inspection ----------------------------------------------------------------------------------
+
+    def inspect(self) -> Inspection:
+        result = Inspection(new=render_profile(self._options))
+        result.stamp = stamp_line(result.new)
+
+        enabled = self._enabled()
+        result.facts.append(
+            Finding(
+                enabled,
+                "AppArmor is enabled in the running kernel",
+                "" if enabled else "boot with apparmor=1",
+                manual=not enabled,
+            )
+        )
+        if not enabled:
+            result.blocked = NOT_ENABLED
+        result.parser = self._find_parser()
+        result.facts.append(
+            Finding(
+                result.parser is not None,
+                "apparmor_parser is installed",
+                "" if result.parser else "install the apparmor package",
+                manual=result.parser is None,
+            )
+        )
+        if result.parser is None:
+            result.blocked = result.blocked or PARSER_MISSING
+
+        self._inspect_attach_path(result)
+
+        shown = self._shown(self._p(PROFILE_PATH))
+        result.old = read_text_or_none(self._p(PROFILE_PATH))
+        matches = result.old == result.new
+        result.facts.append(
+            Finding(matches, f"{shown} holds the declared profile", "" if result.old is not None else "missing")
+        )
+        if not matches:
+            result.write_profile = True
+            result.backup = result.old is not None and not result.old.startswith(MARKER)
+
+        stamped = (read_text_or_none(self._p(STAMP_PATH)) or "").splitlines()
+        vouched = matches and result.stamp.strip() in stamped
+        kernel = self._kernel_profiles()
+        listed = kernel is None or any(line.startswith(f"{PROFILE} (") for line in kernel.splitlines())
+        loaded = vouched and listed
+        if loaded:
+            detail = "vouched by the install stamp" + ("" if kernel is not None else " (the kernel list is root-only)")
+        elif not vouched:
+            detail = "no stamp for this profile text: install loads it with apparmor_parser -r"
+        else:
+            detail = "the kernel's profile list does not name it: install reloads it"
+        result.facts.append(Finding(loaded, f"profile {PROFILE} is loaded", detail))
+        result.reload = not loaded
+
+        level = (read_text_or_none(self._p(SYSCTL)) or "").strip() or "unreadable"
+        result.facts.append(
+            Finding(
+                True,
+                "kernel.apparmor_restrict_unprivileged_userns is left as the system has it",
+                f"currently {level}",
+            )
+        )
+        return result
+
+    def findings(self) -> list[Finding]:
+        return self.inspect().facts
+
+    # -- plan ------------------------------------------------------------------------------------------------
+
+    def plan(self) -> list[str]:
+        result = self.inspect()
+        if result.blocked:
+            return [f"needs manual: {result.blocked}"]
+        warnings = [f"  warning: {text}" for text in result.warnings]
+        if result.clean:
+            return ["nothing to change", *warnings]
+        shown = self._shown(self._p(PROFILE_PATH))
+        lines: list[str] = []
+        if result.write_profile:
+            if result.backup:
+                lines.append(f"  back up {shown} to /{BACKUP_DIR}/<UTC timestamp>/{PROFILE}")
+            lines.append(f"  write {shown}")
+            lines += unified_diff_lines(shown, result.old, result.new)
+        lines.append(f"  apparmor_parser -r {shown}")
+        lines.append(f"  write /{STAMP_PATH} (the hash of the loaded profile: how `check` knows without root)")
+        lines.append("  the sysctl kernel.apparmor_restrict_unprivileged_userns is not touched")
+        return lines + warnings
+
+    # -- install ---------------------------------------------------------------------------------------------
+
+    def _validate(self, parser: Path, text: str) -> None:
+        """Full compile without loading (`-Q`, no cache `-K`): a profile the kernel would refuse fails here. Any exit
+        other than 0 is an error, including a parser that cannot be started: skipping the check would write a file
+        nobody validated."""
+        with tempfile.TemporaryDirectory(prefix="chrome-userns-apparmor-") as directory:
+            candidate = Path(directory) / PROFILE
+            candidate.write_text(text)
+            result = self._process.query([str(parser), "-Q", "-K", str(candidate)], timeout=30)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip().splitlines()
+            raise ModuleError(
+                f"apparmor_parser rejects the profile ({result.returncode}), nothing written: "
+                f"{detail[-1] if detail else 'no output'}"
+            )
+
+    def apply(self) -> None:
+        if not self._is_root:
+            raise ModuleError("must run as root (ubuntu-tweak runs it through sudo)")
+        result = self.inspect()
+        if result.blocked:
+            raise NeedsManual(result.blocked)
+        if result.clean:
+            sys.stdout.write("nothing to change\n")
+            return
+        parser = result.parser
+        if parser is None:  # `blocked` covers it; this keeps the type honest
+            raise NeedsManual(PARSER_MISSING)
+        path = self._p(PROFILE_PATH)
+        shown = self._shown(path)
+        if result.write_profile:
+            self._validate(parser, result.new)  # before the first write: a rejection leaves the machine as it was
+            if result.backup:
+                target = self._p(f"{BACKUP_DIR}/{self._stamp}")
+                target.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target / PROFILE)
+            write_file(path, result.new, 0o644)
+            sys.stdout.write(f"wrote {shown}\n")
+        load = self._process.query([str(parser), "-r", str(path)], timeout=120)
+        if load.returncode != 0:
+            detail = (load.stderr or load.stdout).strip().splitlines()
+            raise ModuleError(
+                f"apparmor_parser -r {shown} failed ({load.returncode}): {detail[-1] if detail else 'no output'}"
+            )
+        # The stamp comes last: a failed load leaves no stamp, so `check` keeps reporting drift.
+        write_file(self._p(STAMP_PATH), result.stamp, 0o644)
+        sys.stdout.write(f"loaded profile {PROFILE}; the sysctl was not touched\n")
+
+
+def build(env: Mapping[str, str]) -> ChromeUsernsApparmor:
+    staged = env.get(ROOT_ENV)
+    options = parse_options(module_config(env), invoking_account(env).home)
+    return ChromeUsernsApparmor(
+        Path(staged) if staged else Path("/"), options, Process(), is_root=bool(staged) or os.geteuid() == 0
+    )
+
+
+def cli(argv: list[str]) -> int:
+    try:
+        module = build(os.environ)
+    except ModuleError as error:
+        sys.stderr.write(f"chrome-userns-apparmor: {error}\n")
+        return 1
+    return main(module, argv, out=sys.stdout, err=sys.stderr)
+
+
+if __name__ == "__main__":
+    sys.exit(cli(sys.argv[1:]))

@@ -1,0 +1,291 @@
+#!/usr/bin/python3 -B
+"""apt-updates module: automatic apt updates off, or security-only, as one apt.conf.d drop-in.
+
+    apt-updates check     exit 0 satisfied, 3 drift (read-only, no root)
+    apt-updates status    the same facts, one line each
+    apt-updates plan      what `install` will do, with a diff (`--dry-run`)
+    apt-updates install   as root (sudo): make them true
+
+Options (`[modules.apt-updates]`): `policy` = "off" (default) | "security"; `mask_timers` (bool, default false;
+only meaningful for "off": masks apt-daily.timer and apt-daily-upgrade.timer with `mask --now`; dropping the option unmasks only the timers this module recorded masking). The stock
+/etc/apt/apt.conf.d/20auto-upgrades is never edited: apt reads apt.conf.d in name order and a later file wins,
+so 99ubuntu-tweaks-periodic overrides it. The desktop's update-notifier nag is user-level (dconf) and is not
+touched here. `APT_UPDATES_ROOT=DIR` stages every path below DIR (tests; no root). Spec: docs/specs/apt-updates.md.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ubuntu_tweaks.module_script import (  # noqa: E402
+    Finding,
+    Module,
+    ModuleError,
+    NeedsManual,
+    main,
+    module_config,
+    read_text_or_none,
+    unified_diff_lines,
+    write_file,
+)
+from ubuntu_tweaks.process import Process  # noqa: E402
+
+ROOT_ENV = "APT_UPDATES_ROOT"
+DROP_IN = "etc/apt/apt.conf.d/99ubuntu-tweaks-periodic"
+BACKUP_DIR = "var/backups/ubuntu-tweaks/apt-updates"
+MASKED_STATE = "var/lib/ubuntu-tweaks/apt-updates/masked-by-module"
+MARKER = "// Managed by ubuntu-tweaks (apt-updates)"
+TIMERS = ("apt-daily.timer", "apt-daily-upgrade.timer")
+OPTIONS = {"policy", "mask_timers"}
+POLICIES = ("off", "security")
+
+
+def render(policy: str) -> str:
+    head = f"{MARKER}: change [modules.apt-updates] in the profile instead.\n"
+    if policy == "off":
+        return head + (
+            'APT::Periodic::Update-Package-Lists "0";\n'
+            'APT::Periodic::Unattended-Upgrade "0";\n'
+            'APT::Periodic::Download-Upgradeable-Packages "0";\n'
+            'APT::Periodic::AutocleanInterval "0";\n'
+        )
+    # Ubuntu's stock 50unattended-upgrades already allows only the release pocket, -security and the ESM security
+    # pockets (-updates and -backports stay commented out), so "security" keeps those origins untouched: it only
+    # makes sure the periodic jobs run and that nothing reboots the machine. Download-Upgradeable-Packages keeps its
+    # stock value.
+    return head + (
+        'APT::Periodic::Update-Package-Lists "1";\n'
+        'APT::Periodic::Unattended-Upgrade "1";\n'
+        'Unattended-Upgrade::Automatic-Reboot "false";\n'
+    )
+
+
+@dataclass
+class Inspection:
+    old: str | None
+    new: str
+    masked: list[str]
+    record: list[str]
+    to_mask: list[str] = field(default_factory=list)
+    release: list[str] = field(default_factory=list)
+    foreign: list[str] = field(default_factory=list)
+    to_start: list[str] = field(default_factory=list)
+    new_record: list[str] = field(default_factory=list)
+
+
+class AptUpdates(Module):
+    name = "apt-updates"
+
+    def __init__(
+        self,
+        root: Path,
+        policy: str,
+        mask_timers: bool,
+        process: Process,
+        *,
+        is_root: bool,
+        clock: datetime | None = None,
+    ) -> None:
+        self._root = root
+        self._policy = policy
+        self._mask = mask_timers and policy == "off"
+        self._process = process
+        self._is_root = is_root
+        self._stamp = (clock or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
+
+    def _path(self) -> Path:
+        return self._root / DROP_IN
+
+    def _shown(self) -> str:
+        return "/" + DROP_IN
+
+    def _systemctl(self, *argv: str, timeout: int = 20) -> tuple[int, str]:
+        result = self._process.query(["systemctl", *argv], timeout=timeout)
+        return result.returncode, result.stdout.strip()
+
+    def _masked_now(self) -> list[str]:
+        return [timer for timer in TIMERS if self._systemctl("is-enabled", timer)[1] == "masked"]
+
+    def _read_record(self) -> list[str]:
+        """Timers this module masked itself (recorded, so an owner's own mask is never undone)."""
+        text = read_text_or_none(self._root / MASKED_STATE) or ""
+        return [timer for timer in TIMERS if timer in text.split()]
+
+    def inspect(self) -> Inspection:
+        """Every fact and every action, from one read of the machine: check, plan and install all use it."""
+        old = read_text_or_none(self._path())
+        masked = self._masked_now()
+        record = self._read_record()
+        result = Inspection(old=old, new=render(self._policy), masked=masked, record=record)
+        if self._mask:
+            result.to_mask = [t for t in TIMERS if t not in masked]
+        else:
+            result.release = [t for t in record if t in masked]
+        if self._policy == "security":
+            result.foreign = [t for t in masked if t not in record]
+        released = set(result.release)
+        if self._policy == "security":
+            for timer in TIMERS:
+                if timer in result.foreign:
+                    continue
+                if timer in released or self._systemctl("is-active", timer)[1] != "active":
+                    result.to_start.append(timer)
+        else:
+            result.to_start = [t for t in TIMERS if t in released]
+        # the record keeps only what is still masked after this install (a hand unmask drops the claim)
+        result.new_record = [
+            t for t in TIMERS if (t in record or t in result.to_mask) and t not in released and (t in masked or t in result.to_mask)
+        ]
+        return result
+
+    def findings(self) -> list[Finding]:
+        state = self.inspect()
+        facts = [
+            Finding(
+                state.old == state.new,
+                f"{self._shown()} holds policy {self._policy!r}",
+                "" if state.old is not None else "missing",
+            )
+        ]
+        stock = read_text_or_none(self._root / "etc/apt/apt.conf.d/20auto-upgrades")
+        facts.append(
+            Finding(
+                True,
+                "stock 20auto-upgrades (overridden by the later 99 drop-in)",
+                (stock or "absent").strip().replace("\n", " "),
+            )
+        )
+        if self._mask:
+            facts.append(Finding(not state.to_mask, "apt-daily timers masked", ", ".join(state.to_mask)))
+        else:
+            facts.append(
+                Finding(not state.release, "timers masked by this module are released", ", ".join(state.release))
+            )
+        if state.foreign:
+            facts.append(
+                Finding(
+                    False,
+                    "apt-daily timers are masked, so security updates never run",
+                    f"systemctl unmask {' '.join(state.foreign)} && systemctl start {' '.join(state.foreign)}",
+                    manual=True,
+                )
+            )
+        if self._policy == "security":
+            facts.append(Finding(not state.to_start, "apt-daily timers are active", ", ".join(state.to_start)))
+        if state.new_record != state.record:
+            facts.append(Finding(False, "record of timers masked by this module is current", f"/{MASKED_STATE}"))
+        return facts
+
+    def plan(self) -> list[str]:
+        state = self.inspect()
+        lines: list[str] = []
+        if state.old != state.new:
+            if state.old is not None and not state.old.startswith(MARKER):
+                lines.append(f"  back up {self._shown()} to /{BACKUP_DIR}/<UTC timestamp>/{self._path().name}")
+            lines.append(f"  write {self._shown()}")
+            lines += unified_diff_lines(self._shown(), state.old, state.new)
+        if state.to_mask:
+            lines.append(f"  systemctl mask --now {' '.join(state.to_mask)}")
+        if state.release:
+            lines.append(f"  systemctl unmask {' '.join(state.release)} (masked earlier by this module)")
+        if state.to_start:
+            lines.append(f"  systemctl start {' '.join(state.to_start)}")
+        if state.new_record != state.record:
+            lines.append(f"  record masked timers in /{MASKED_STATE}: {' '.join(state.new_record) or 'none'}")
+        if state.foreign:
+            lines.append(
+                f"  needs manual: {' '.join(state.foreign)} masked by you; run: "
+                f"systemctl unmask {' '.join(state.foreign)} && systemctl start {' '.join(state.foreign)}"
+            )
+        return lines or ["nothing to change"]
+
+    def _run(self, *argv: str) -> None:
+        code, output = self._systemctl(*argv, timeout=60)
+        if code != 0:
+            raise ModuleError(f"systemctl {' '.join(argv)} failed ({code}): {output.splitlines()[-1] if output else 'no output'}")
+
+    def _record(self, state: Inspection) -> None:
+        """Rewrite the record to the timers that are really masked now, whatever the commands before returned."""
+        masked = self._masked_now()
+        wanted = [t for t in TIMERS if (t in state.record or t in state.to_mask) and t not in state.release and t in masked]
+        if wanted != state.record:
+            write_file(self._root / MASKED_STATE, "".join(f"{t}\n" for t in wanted), 0o644)
+
+    def apply(self) -> None:
+        if not self._is_root:
+            raise ModuleError("must run as root (ubuntu-tweak runs it through sudo)")
+        state = self.inspect()
+        changed = False
+        if state.old != state.new:
+            if state.old is not None and not state.old.startswith(MARKER):
+                target = self._root / BACKUP_DIR / self._stamp
+                target.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(self._path(), target / self._path().name)
+            write_file(self._path(), state.new, 0o644)
+            sys.stdout.write(f"wrote {self._shown()}\n")
+            changed = True
+        try:
+            if state.to_mask:
+                # --now: a running timer would otherwise keep firing until the next reboot.
+                self._run("mask", "--now", *state.to_mask)
+                sys.stdout.write(f"masked {' '.join(state.to_mask)}\n")
+                changed = True
+            if state.release:
+                self._run("unmask", *state.release)
+                sys.stdout.write(f"unmasked {' '.join(state.release)}\n")
+                changed = True
+        finally:
+            self._record(state)
+        if state.new_record != state.record:
+            changed = True
+        if state.to_start:
+            # unmask does not start a timer that `mask --now` stopped
+            self._run("start", *state.to_start)
+            sys.stdout.write(f"started {' '.join(state.to_start)}\n")
+            changed = True
+        if state.foreign:
+            raise NeedsManual(
+                f"{' '.join(state.foreign)} masked by you: security updates never run; "
+                f"systemctl unmask {' '.join(state.foreign)} && systemctl start {' '.join(state.foreign)}"
+            )
+        if not changed:
+            sys.stdout.write("nothing to change\n")
+
+
+def build(env: Mapping[str, str]) -> AptUpdates:
+    options = module_config(env)
+    unknown = sorted(set(options) - OPTIONS)
+    if unknown:
+        raise ModuleError(f"[modules.apt-updates] unknown option(s): {', '.join(unknown)}")
+    policy = options.get("policy", "off")
+    if policy not in POLICIES:
+        raise ModuleError('[modules.apt-updates] policy must be "off" or "security"')
+    mask = options.get("mask_timers", False)
+    if not isinstance(mask, bool):
+        raise ModuleError("[modules.apt-updates] mask_timers must be true or false")
+    staged = env.get(ROOT_ENV)
+    return AptUpdates(
+        Path(staged) if staged else Path("/"), policy, mask, Process(), is_root=bool(staged) or os.geteuid() == 0
+    )
+
+
+def cli(argv: list[str]) -> int:
+    try:
+        module = build(os.environ)
+    except ModuleError as error:
+        sys.stderr.write(f"apt-updates: {error}\n")
+        return 1
+    return main(module, argv, out=sys.stdout, err=sys.stderr)
+
+
+if __name__ == "__main__":
+    sys.exit(cli(sys.argv[1:]))
