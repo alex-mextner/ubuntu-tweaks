@@ -1310,7 +1310,10 @@ tool directories on `PATH` (`ubuntu_tweaks/tool_path.py`): `~/.local/bin`, `~/.c
 placed keeps its position). Why: `autoheal` runs at login and as a missed timer run, within a second of the user's systemd
 manager starting after a boot, before the desktop session has given the manager its `PATH`; with systemd's default `PATH`
 `uv`, `npm` and `bun` looked not installed and the run ended with exit 7 (ticket #268). A manager a module installs
-during the run into a directory that did not exist at start is reported blocked until the next run.
+during the run into a directory that did not exist at start is reported blocked until the next run. A process running as
+root is left alone (the directories belong to the user: in front of root's trusted `PATH` they would let a user-level
+process plant a `git` that root runs), and an unset `PATH` starts from the default lookup (`/bin:/usr/bin`), so system
+commands stay found.
 
 One `package` action per manager that has names, listing what is missing right now. apt and
 snap run as one batch through sudo (`apt-get install -y …` made by `apt_command.install_command`, non-interactive: see

@@ -12,7 +12,7 @@ The same holds for a cron job or a non-interactive ssh command.
 Assumptions: only a directory that exists is added (a machine without Homebrew gets no Homebrew entries), only one
 that is not on ``PATH`` already (a directory the caller placed keeps its position), and the added ones go in front in
 the order a login shell puts them (``~/.local/bin`` first), which is what ``shell-rc`` writes for a user shell.
-Nothing else of the environment is read or changed.
+Nothing else of the environment is read or changed. A process running as root is left alone (see ``add_user_tool_dirs``).
 
 Public API: ``user_tool_dirs(home) -> list[Path]``, ``add_user_tool_dirs(environ, home) -> None``.
 """
@@ -20,6 +20,7 @@ Public API: ``user_tool_dirs(home) -> list[Path]``, ``add_user_tool_dirs(environ
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import MutableMapping
 from pathlib import Path
 
@@ -32,10 +33,23 @@ def user_tool_dirs(home: Path) -> list[Path]:
     return [home / ".local/bin", home / ".cargo/bin", brew / "bin", brew / "sbin", home / ".bun/bin"]
 
 
+def _spelled(entry: str) -> str:
+    """``entry`` without repeated or trailing slashes, and nothing else: ``a/../b`` is not ``b`` when ``a`` is missing
+    or a symlink, so two spellings are the same directory only when they differ in slashes alone."""
+    return re.sub("/+", "/", entry).rstrip("/") or "/"
+
+
 def add_user_tool_dirs(environ: MutableMapping[str, str], home: Path) -> None:
-    """Put every existing directory of ``user_tool_dirs`` that ``environ['PATH']`` lacks in front of it."""
-    current = [entry for entry in environ.get("PATH", "").split(os.pathsep) if entry]
-    present = {os.path.normpath(entry) for entry in current}
-    missing = [str(path) for path in user_tool_dirs(home) if path.is_dir() and os.path.normpath(path) not in present]
+    """Put every existing directory of ``user_tool_dirs`` that ``environ['PATH']`` lacks in front of it.
+
+    Nothing is done as root: these directories belong to the user (Homebrew's prefix is chowned to them), so in front of
+    root's trusted ``PATH`` they would let any user-level process plant a ``git`` that root then runs. An absent ``PATH``
+    starts from ``os.defpath``, the lookup the process had without it; entries already there are kept as they are."""
+    if os.geteuid() == 0:
+        return
+    current = environ.get("PATH", os.defpath).split(os.pathsep)
+    present = {_spelled(entry) for entry in current if entry}
+    # os.path.isdir, not Path.is_dir: before Python 3.14 the latter raises on a parent the user cannot search
+    missing = [str(path) for path in user_tool_dirs(home) if os.path.isdir(path) and _spelled(str(path)) not in present]
     if missing:
         environ["PATH"] = os.pathsep.join([*missing, *current])
