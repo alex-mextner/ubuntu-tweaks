@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "limits": {"rate_per_min": 30, "burst": 30, "max_collapse_states": 512},
+  "ignore": [
+    {
+      "id": "own-services",
+      "enabled": true,
+      "reason": "the journal source and agent-sub log through the journal; matching their own lines would feed an error storm back into the topic",
+      "match": {"identifier": ["^(error-intercept|agent-sub)"]}
+    },
+    {
+      "id": "own-units",
+      "enabled": true,
+      "reason": "same loop guard, by unit name",
+      "match": {"unit": ["^error-intercept[\\w@-]*\\.service$"]}
+    }
+  ],
+  "rules": [
+    {
+      "id": "shell-segfault",
+      "enabled": true,
+      "kind": "segfault",
+      "severity": "critical",
+      "match": {
+        "transport": ["^kernel$"],
+        "message": [
+          "^(?P<exe>gnome-shell)\\[(?P<pid>\\d+)\\]: segfault at (?P<addr>\\S+) ip \\S+ sp \\S+ error (?P<err>\\d+)(?: in (?P<lib>[^\\[\\s]+)\\[(?P<off>[0-9a-f]+),)?",
+          "^(?P<exe>.+?)\\[(?P<pid>\\d+)\\]: segfault at (?P<addr>\\S+) ip \\S+ sp \\S+ error (?P<err>\\d+) in (?P<lib>(?:libmutter|libgjs|libmozjs|gjs)[^\\[\\s]*)\\[(?P<off>[0-9a-f]+),"
+        ]
+      },
+      "key_template": "{rule}|{exe}|SIGSEGV|{lib|none}+{off|0}",
+      "dedup_window_s": 300,
+      "source_template": "{exe}",
+      "text_template": "{exe} (pid {pid}) crashed with a segmentation fault in {lib|an unmapped or anonymous region} (offset {off|unknown}, fault address {addr}, error code {err})."
+    },
+    {
+      "id": "kernel-segfault",
+      "enabled": true,
+      "kind": "segfault",
+      "severity": "warning",
+      "match": {
+        "transport": ["^kernel$"],
+        "message": [
+          "^(?P<exe>.+?)\\[(?P<pid>\\d+)\\]: segfault at (?P<addr>\\S+) ip \\S+ sp \\S+ error (?P<err>\\d+)(?: in (?P<lib>[^\\[\\s]+)\\[(?P<off>[0-9a-f]+),)?"
+        ]
+      },
+      "key_template": "{rule}|{exe}|SIGSEGV|{lib|none}+{off|0}",
+      "dedup_window_s": 300,
+      "source_template": "{exe}",
+      "text_template": "{exe} (pid {pid}) crashed with a segmentation fault in {lib|an unmapped or anonymous region} (offset {off|unknown}, fault address {addr}, error code {err})."
+    },
+    {
+      "id": "shell-extension-error",
+      "enabled": true,
+      "kind": "js-error",
+      "severity": "warning",
+      "match": {
+        "exe": ["^/usr/(?:bin|libexec)/gnome-shell$"],
+        "message": [
+          "^(?:JS ERROR: )?Extension (?P<uuid>[\\w.-]+@[\\w.-]+)\\s*:",
+          "(?i)\\b(?:failed to (?:load|enable|initiali[sz]e)|error (?:loading|enabling)) extension (?P<uuid>[\\w.-]+@[\\w.-]+)"
+        ]
+      },
+      "key_template": "{rule}|{uuid}|{msg}",
+      "dedup_window_s": 300,
+      "source_template": "{uuid}",
+      "text_template": "GNOME Shell extension {uuid} reported an error: {message}"
+    },
+    {
+      "id": "shell-js-error",
+      "enabled": true,
+      "kind": "js-error",
+      "severity": "warning",
+      "match": {
+        "exe": ["^/usr/(?:bin|libexec)/gnome-shell$"],
+        "message": ["^JS ERROR:"]
+      },
+      "key_template": "{rule}|{msg}",
+      "dedup_window_s": 300,
+      "source_template": "gnome-shell",
+      "text_template": "gnome-shell (pid {pid}) logged a JavaScript error:\n{message}"
+    },
+    {
+      "id": "unit-failed",
+      "enabled": false,
+      "kind": "unit-failed",
+      "severity": "warning",
+      "match": {
+        "exe": ["^/usr/lib/systemd/systemd$"],
+        "message": ["^Failed to start (?P<unit>[\\w.@:\\\\-]+\\.(?:service|timer|socket|mount|path|target|scope))"]
+      },
+      "key_template": "{rule}|{unit}",
+      "dedup_window_s": 3600,
+      "source_template": "{unit}",
+      "text_template": "systemd could not start {unit}: {message}"
+    },
+    {
+      "id": "gjs-critical",
+      "enabled": false,
+      "kind": "glib-critical",
+      "severity": "warning",
+      "match": {
+        "message": ["\\bGjs-(?:CRITICAL|WARNING)\\b"]
+      },
+      "key_template": "{rule}|{ident}|{msg}",
+      "dedup_window_s": 600,
+      "source_template": "{ident}",
+      "text_template": "{ident}[{pid}]: {message}"
+    },
+    {
+      "id": "gtk-warning",
+      "enabled": false,
+      "kind": "glib-critical",
+      "severity": "warning",
+      "match": {
+        "message": ["\\b(?:Gtk|Gdk|GLib|GLib-GObject|Adwaita)-(?:WARNING|CRITICAL)\\b"]
+      },
+      "key_template": "{rule}|{ident}|{msg}",
+      "dedup_window_s": 600,
+      "source_template": "{ident}",
+      "text_template": "{ident}[{pid}]: {message}"
+    }
+  ]
+}

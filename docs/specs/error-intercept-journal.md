@@ -57,18 +57,31 @@ pids from the journal:
   may have restarted and its lines not have been processed yet); it also checks `/proc/<pid>/cmdline` while
   the process is still alive.
 
-A gnome-shell `segfault at` line is then published with severity `info` and tag `nested-test-shell` (nested
-pid), or `info` and tag `not-session-shell` (the session pid is known and this is another pid), and never above
-`info`. Only a crash of the real session shell is `critical`. **Known limit:** the kernel prints the crashing
+A gnome-shell `segfault at` line from a **nested** pid is published at the rule's normal severity (`critical`) and tagged
+`nested-test-shell` (context for the agent: real bug or test artefact); a pid that is neither (the session pid is known and
+this is another pid) is `info` with tag `not-session-shell`. A journal message from a process whose command line has a nested
+marker is likewise kept at its rule's severity and tagged. **The nested exemption is a switch, default OFF** (`nested_test_shell.exempt` in
+`intercept-rules.json`, below). **Known limit:** the kernel prints the crashing
 **thread's** name and id, not the process's. A crash on the main thread (`gnome-shell[pid]`, pid = process id)
 is attributed as above. A crash on a worker thread is not attributable: if the worker kept the name
 `gnome-shell` its id is a number the journal never showed, so a crash of the *session* shell on such a thread
 is reported as `not-session-shell` (`info`); a worker with another name (`JS Helper`, `gmain`) inside
-libmutter/libgjs/libmozjs is reported `critical` without the nested check, so a nested test shell can raise
-one. The apport source reports the real session crash with its full report either way. If the session shell
+libmutter/libgjs/libmozjs is reported `critical` without the nested check. The apport source reports the real session crash with its full report either way. If the session shell
 is not known (the seed read failed) the severity stays as the rule says and the event carries
 `shell-pid-unverified`. `info` events go to existing subscribers and never spawn an agent (the library's spawn
 threshold is `warning`).
+
+### The nested-shell switch (shared with the apport path)
+
+`data/intercept-rules.json` (user override `$XDG_CONFIG_HOME/error-intercept/intercept-rules.json`, merged field by
+field, the user's value wins) holds `{"version": 1, "nested_test_shell": {"exempt": false, "mode": "drop", "note": "..."}}`.
+**The module branch (error-intercept) owns and ships the file** and documents it in the module spec; this source only carries a
+small local reader (`journal_rules.load_nested_exempt`), so a missing shipped file means the default, off. With `exempt` false
+(default) nested-shell lines route like any other. With `exempt` true they are dropped: counted as `exempt_nested` in the
+source's stats line, not published. Why it is an owner switch: hyperdock's nested-shell isolation helper (issue 44) already
+keeps those crashes off the desktop; loop protection is the dedup, the rate limit, agent-sub's spawn caps and backoff, never the
+exemption. A value that is not valid (bad JSON, wrong version, `exempt` not a boolean, unknown `mode`) means off and is logged
+(`intercept rules: ...`). The file is re-read with the other rules every 30 s.
 
 ## Rules
 
@@ -160,8 +173,8 @@ Enable a noisy rule: `{"version": 1, "rules": [{"id": "unit-failed", "enabled": 
   window). Equal ones inside `dedup_window_s` are counted and then reported as **one** summary event with
   `data.count` (total occurrences), `data.repeats`, `data.window_s` and `data.summary = true`; the summary goes
   out when the window closes (after the event that closed it, so it never takes that event's token), or at
-  shutdown. A storm of 50 identical JS errors is two publishes. Windows are per severity: a nested test shell's
-  `info` repeats never fold into a real crash's `critical` window (nor the reverse), so the real crash is
+  shutdown. A storm of 50 identical JS errors is two publishes. Windows are per severity, key and tags: a nested test shell's
+  repeats never fold into a real crash's window (nor the reverse), so the real crash is
   published at once and its summary is not tagged as a test shell.
 * **Rate**: a token bucket in the source (default 30 events/min, burst 30; `limits` in the rules file or
   `--rate-per-min`, which wins over the file; edits of `limits` apply on the next reload). Five tokens are kept
