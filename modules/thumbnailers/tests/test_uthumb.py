@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 MODULE = Path(__file__).resolve().parents[1]
@@ -99,6 +100,10 @@ class Rendering(unittest.TestCase):
     def setUp(self):
         self.directory = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        # unit tests never start WebKit: the page renderer is exercised through the real factory (test_factory) and test_webshot
+        patcher = unittest.mock.patch("uthumb.formats.webshot.capture", side_effect=Unsupported("no WebKit in unit tests"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def thumbnail(self, name: str, data: bytes, size: int = 128, mime: str = ""):
         from uthumb import cli
@@ -224,8 +229,30 @@ class Rendering(unittest.TestCase):
         from uthumb.formats import webpage
 
         self.assertEqual(webpage.describe(fixtures.HTML_PAGE.decode()), ("Pocket & Co", "A tiny page.", "Hello"))
-        self.assertCard(self.thumbnail("a.html", fixtures.HTML_PAGE))
-        self.assertDrawn(self.thumbnail("b.html", b"<div>no title</div>\n"))
+        with unittest.mock.patch.object(webpage.webshot, "capture", side_effect=Unsupported("no WebKit")):
+            self.assertCard(self.thumbnail("a.html", fixtures.HTML_PAGE))
+            self.assertDrawn(self.thumbnail("b.html", b"<div>no title</div>\n"))
+
+    def test_html_shows_the_rendered_page_and_falls_back_to_the_card_on_a_blank_one(self):
+        from PIL import Image
+
+        from uthumb.formats import webpage
+
+        def shot(colour, mark):
+            png = os.path.join(tempfile.mkdtemp(), "page.png")
+            picture = Image.new("RGB", (960, 960), colour)
+            if mark:
+                picture.paste((0, 0, 0), (0, 0, 40, 40))  # a flat colour counts as a blank page
+            picture.save(png)
+            return png
+
+        with unittest.mock.patch.object(webpage.webshot, "capture", return_value=shot((10, 120, 200), True)) as capture:
+            image = self.thumbnail("a.html", fixtures.HTML_PAGE)
+        capture.assert_called_once()
+        self.assertCard(image)
+        self.assertEqual(image.getpixel((64, 64))[:3], (10, 120, 200), "the page itself, not the title card")
+        with unittest.mock.patch.object(webpage.webshot, "capture", return_value=shot((10, 120, 200), False)):
+            self.assertNotEqual(self.thumbnail("b.html", fixtures.HTML_PAGE).getpixel((64, 64))[:3], (10, 120, 200))
 
     def test_empty_text_file_is_unsupported(self):
         with self.assertRaises(Unsupported):
@@ -314,6 +341,10 @@ class HostileInput(unittest.TestCase):
     def setUp(self):
         self.directory = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        # unit tests never start WebKit: the page renderer is exercised through the real factory (test_factory) and test_webshot
+        patcher = unittest.mock.patch("uthumb.formats.webshot.capture", side_effect=Unsupported("no WebKit in unit tests"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def thumbnail(self, name: str, data: bytes, size: int = 64, mime: str = ""):
         from uthumb import cli

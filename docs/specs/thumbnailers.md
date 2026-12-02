@@ -35,7 +35,7 @@ lists `font/woff2` for gnome-font-viewer's own `gnome-thumbnail-font`, which ren
 | FreeCAD | `thumbnails/Thumbnail.png` of the `.FCStd` zip |
 | STEP, IGES | wireframe of the B-rep edges (lines, circle and ellipse arcs, B-spline control polygons): no CAD kernel exists in the sandbox, so surfaces are not tessellated |
 | TS, TSX, CSS, JSON, YAML, Vue, Dockerfile, ... | a dark window with traffic-light dots and the first ~30 lines highlighted by Pygments (`one-dark`), the file type as a badge |
-| HTML | a static page card: `<title>` (else `<h1>`), meta description, an `HTML` badge; a page with neither is shown as highlighted source. Rendering the page itself would need a browser engine |
+| HTML | the page as WebKitGTK draws it (ticket #187, below); without it, or when it fails or draws a blank page, a static card: `<title>` (else `<h1>`), meta description, an `HTML` badge; a page with neither is shown as highlighted source |
 | `.ipynb` | the first cells as one highlighted listing, markdown cells as comments |
 
 Not covered, by design or for lack of a way: `.gltf` with external `.bin` buffers (outside the sandbox), Draco/meshopt glTF,
@@ -70,3 +70,34 @@ never crash; a 150 000-triangle file and a 60 000-triangle fan around one vertex
 `/usr` and the input visible and leaves no file behind (skipped where bubblewrap cannot start); hostile inputs (compressed bombs in FBX and 3MF and Blender headers, glTF
 node cycles, 100-million-triangle component trees, pathological HTML) are refused or bounded in time; the module against a scratch home (writes only
 what differs, forgets stale failures, is idempotent, reports missing Pillow/Pygments as a manual step).
+
+**The real factory (ticket #188).** `modules/thumbnailers/tests/test_factory.py` installs the module into a scratch home, writes a sample of
+each of the types below and runs them through `tools/factory_probe.py`, which does what Files does: GIO names the MIME type, libgnome-desktop's
+`DesktopThumbnailFactory` (GObject introspection, system `python3-gi` with `gir1.2-gnomedesktop-4.0`) picks the `.thumbnailer` entry from
+`XDG_DATA_HOME` and `XDG_DATA_DIRS`, runs it in its bubblewrap sandbox and returns the picture. Each sample must come back as 256 x 256 and
+not flat: `.bgcode`, `.FCStd`, embedded-buffer `.gltf`, `.x3d`, `.md`, `.json`, `.toml`, `.php`, `.scad`, `.sh`, `.py` (the types that were only
+unit-tested before) and, as controls, STL, 3MF, G-code, STEP, TSX, Dockerfile, HTML and `.ipynb`. A second case runs the same STL against an
+empty scratch home and expects no thumbnailer at all, which proves the probe reads no ambient entry. `HOME`, `XDG_DATA_HOME` and
+`XDG_CACHE_HOME` are scratch, so the real cache and MIME database are untouched; the probe never writes a cache entry. No type failed: the MIME
+mapping and the sandboxed render of all of them work. The test skips where PyGObject/GnomeDesktop is missing or bubblewrap cannot start.
+To look at the pictures, run the probe by hand: `XDG_DATA_HOME=SCRATCH/.local/share HOME=SCRATCH /usr/bin/python3 modules/thumbnailers/tools/factory_probe.py OUT FILE...`
+(one JSON line per file, the PNGs in `OUT`).
+
+**Rendered HTML (ticket #187, decision: feasible, no root).** The sandbox shows only `/usr`, but the Ubuntu desktop already ships what a page
+render needs there: WebKitGTK (`gir1.2-webkit2-4.1`), GTK 3's in-memory display server `broadwayd` and PyGObject. `uthumb.formats.webshot` runs a
+child that starts `broadwayd` on a unix socket in its private `/tmp`, loads the page into a script-less, ephemeral `WebKit2.WebView` (no media, no WebGL, a 768 MB memory-pressure
+limit) inside a `Gtk.OffscreenWindow` of 960 x 960 CSS pixels (no network: the page is handed over as bytes), waits 250 ms for the first paint and saves the window as a PNG.
+Details that were found by looking at the picture and are pinned by tests: Broadway has no settings daemon, so `gtk-xft-dpi` stays -1 and WebKit derives a negative device scale from it (the page then
+lays out at a hundredth of its size and only its text is drawn): the child sets it to 96 dpi; `broadwayd` listens in the abstract socket namespace, so readiness is a connect to
+`@<runtime dir>/broadway4.socket`, not the existence of a file; the typelib is found as `/usr/lib/*/girepository-1.0/WebKit2-4.1.typelib` (the multiarch directory differs per architecture).
+Inside libgnome-desktop's bubblewrap the child runs as is (WebKit's own sandbox is off: its nested user namespaces are what the factory's seccomp filter forbids, and the
+enclosing bubblewrap is the sandbox); run from a normal session (`uthumb-cache`) it starts a bubblewrap of the same shape itself, so an HTML file never meets WebKit next to the user's files;
+the page path is made absolute first because bubblewrap resolves a relative bind source against the host root. The child's scratch directory lives inside the parent-owned output
+directory, which the parent removes even when it has to stop the child at the 12 s deadline (the child's own waits, 2 s for the display and 6 s for the page, fit inside it).
+
+The sandbox's output file is untrusted. The parent opens it without following links, decodes it as PNG only (never a format Pillow would guess from the content, which could start a
+helper such as Ghostscript) and requires exactly 960 x 960 before using it. Only documents that look like a page (`<!doctype html>`, `<html>`, `<head>` or `<body>` in the first 4 KB) go
+to WebKit: a template partial keeps the highlighted-source card. Any failure (no WebKit or broadwayd, a timeout, a full disk, an unreadable or oversized picture, a flat single-colour
+picture) falls back to the card. Proof: a page with a header, a card and a button went through `tools/factory_probe.py` (the real factory: 256 x 256 result with the blue header, the white card
+and the orange button, looked at), `tests/test_factory.py` runs a page with a solid `#0a78c8` background and a dark corner through the factory and asserts both colours (the card would show neither),
+and `tests/test_webshot.py` covers the real WebKit run, a relative path, the deadline leaving nothing behind, and the output checks.
