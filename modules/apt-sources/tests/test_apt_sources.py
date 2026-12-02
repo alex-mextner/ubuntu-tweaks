@@ -625,6 +625,27 @@ class Conflict(Staged):
         self.assertTrue(shared.exists())
         self.assertFalse(self.path("etc/apt/sources.list.d/second.sources").exists())
 
+    def test_a_foreign_file_with_a_blocked_sources_name_still_holds_the_sources_it_conflicts_with(self):
+        # mozilla.sources is hand-written and nothing replaces it, because mozilla is blocked by mixed.list; it also
+        # declares second's repository with another key, so second must not write its managed file next to it
+        foreign = self.seed(
+            "mozilla.sources",
+            "Types: deb\nURIs: https://second.example.test/apt\nSuites: stable\nComponents: main\n"
+            "Signed-By: /etc/apt/keyrings/vendor.asc\n",
+        )
+        self.seed("mixed.list", self.LINE + self.OTHER)
+        first = self.good()
+        second = self.good(
+            "second", uris=["https://second.example.test/apt"], key_url="https://keys.example.test/second.asc"
+        )
+        before = foreign.read_text()
+        for command, code in (("check", 3), ("install", 10)):
+            result = self.run_script(command, [first, second])
+            self.assertEqual(result.returncode, code, result.stderr + result.stdout)
+        self.assertIn(f"{self.DIR}/mozilla.sources conflicts with {self.DIR}/second.sources", result.stdout)
+        self.assertEqual(foreign.read_text(), before)
+        self.assertFalse(self.path("etc/apt/sources.list.d/second.sources").exists())
+
     def test_a_disabled_stanza_of_another_repository_still_makes_the_file_mixed(self):
         mixed = self.seed(
             "vendor.sources",

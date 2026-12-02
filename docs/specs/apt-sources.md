@@ -159,6 +159,9 @@ writes apt sources; `apt-sources` is currently the only one.
 - A file shared by several sources that clashes stays on the list while any of its owners is blocked, so no co-owner
   writes its managed file next to it; a source whose `.sources` is held back for that reason also keeps its other
   hand-written files of the same repositories until its own file is written.
+- A hand-written file that has a managed source's file name is normally replaced when that source is written. While
+  that source is blocked nothing replaces it, so its declarations are compared for `Signed-By` clashes like any other
+  file's; a clash holds the source it conflicts with (repeated until nothing new is held).
 - `install` runs the probe last, after every change and refresh. If apt still rejects the tree it fails: exit 10 with
   the cause appended when the reason is a known manual conflict above, otherwise exit 1 with the apt cause and the
   files named. A converged tree is never reported as success while apt cannot read it.

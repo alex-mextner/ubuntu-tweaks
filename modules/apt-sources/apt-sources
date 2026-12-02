@@ -544,7 +544,32 @@ class AptSources(Module):
                     )
                 continue
             found.append(Duplicate(path, owners, clash_text(clashes)))
+        self._block_unreplaced(files, managed_names, enabled, result)
         return found
+
+    def _block_unreplaced(
+        self, files: list[Path], managed_names: set[str], enabled: list[Source], result: Inspection
+    ) -> None:
+        """A hand-written file with a managed source's file name is replaced when that source is written. While the
+        source is blocked nothing replaces it, so its declarations are compared like any other file's; a clash holds
+        the source it conflicts with, which can in turn leave another such file in place."""
+        by_file = {source.sources_name: source.name for source in self._sources}
+        pending = [path for path in files if path.name in managed_names]
+        progress = True
+        while progress:
+            progress = False
+            for path in list(pending):
+                if by_file[path.name] not in result.blocked:
+                    continue
+                pending.remove(path)
+                text = read_text_or_none(path) or ""
+                if text.startswith(MARKER):
+                    continue
+                declared = [declaration for declaration in declarations(path, text) if declaration.active]
+                clashes = self._clashes(declared, enabled)
+                if clashes:
+                    self._block(path, clashes, result)
+                    progress = True
 
     @staticmethod
     def _clashes(declared: list[Declaration], enabled: list[Source]) -> list[tuple[Source, Declaration]]:
