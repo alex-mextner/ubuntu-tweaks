@@ -10,8 +10,8 @@ Contract for a planner module (names starting with ``_`` are skipped):
   lines for things that are on the machine but declared nowhere. Reported by ``status``, never
   changed.
 - ``warnings(ctx: Context, backend: SettingsBackend) -> Sequence[str]`` (optional): things the
-  planner skipped (a key with no installed schema); printed under the plan by ``apply`` and
-  ``status``.
+  planner skipped (a key with no installed schema) or that only the user can resolve (a submodule at another
+  commit); printed under the plan by ``apply`` and ``status``.
 
 Public API: ``discover_planners()``, ``build_actions(ctx, backend)``, ``collect_extras(ctx,
 backend)``, ``collect_warnings(ctx, backend)``.

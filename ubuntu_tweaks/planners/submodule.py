@@ -3,9 +3,11 @@
 Accessed via: planner discovery (``planners/__init__.py``).
 
 Assumptions: a submodule is initialized when ``<path>/.git`` exists. A submodule checked out at
-another commit than the umbrella records (dev work) is satisfied, never reset, and is reported
-by ``extras()``; only ``update`` moves it. In a tree without ``.git`` (an unpacked archive) nothing can
-be initialized: a non-empty ``<path>`` counts as present, an empty one is a manual step.
+another commit than the umbrella records is satisfied, never reset, and is reported by ``warnings()`` for the selected
+modules. Ahead of the recorded commit it is dev work (the line says how to keep or drop it); behind or diverged (a
+``git pull`` brought a newer pointer without updating the submodule) it only says how to move it to the recorded commit,
+never offering to commit the old pointer back. In a tree without ``.git`` (an unpacked archive) nothing can be
+initialized: a non-empty ``<path>`` counts as present, an empty one is a manual step.
 """
 
 from __future__ import annotations
@@ -66,8 +68,10 @@ def build(ctx: Context, backend: SettingsBackend) -> Sequence[Action]:
     return [SubmoduleInit(ctx.repo_root, path, name) for name, path in _submodule_paths(ctx)]
 
 
-def extras(ctx: Context, backend: SettingsBackend) -> Sequence[str]:
-    initialized = [path for _, path in _submodule_paths(ctx) if (ctx.repo_root / path / ".git").exists()]
+def warnings(ctx: Context, backend: SettingsBackend) -> Sequence[str]:
+    initialized = [
+        path for name, path in _submodule_paths(ctx) if ctx.selects(name) and (ctx.repo_root / path / ".git").exists()
+    ]
     if not initialized:
         return []
     try:
@@ -78,8 +82,31 @@ def extras(ctx: Context, backend: SettingsBackend) -> Sequence[str]:
     for line in listing.splitlines():
         if line.startswith("+"):  # `git submodule status`: '+' = checked out at another commit
             sha, path = line[1:].split()[:2]
-            lines.append(
-                f"submodule {path} is at {sha[:12]}, not the commit the umbrella records "
-                "(dev work: apply never resets it, only `ubuntu-tweak update` moves it)"
-            )
+            lines.append(_drift_line(ctx, path, sha))
     return lines
+
+
+def _is_ahead(ctx: Context, path: str, sha: str) -> bool:
+    """Whether the checked-out commit descends from the one the umbrella records (dev work, not a stale pointer)."""
+    try:
+        recorded = run(["git", "-C", str(ctx.repo_root), "rev-parse", f":{path}"], capture=True).strip()
+        run(["git", "-C", str(ctx.repo_root / path), "merge-base", "--is-ancestor", recorded, sha])
+    except CommandError:
+        return False
+    return True
+
+
+def _drift_line(ctx: Context, path: str, sha: str) -> str:
+    root = ctx.repo_root
+    goback = f"`git -C {root} submodule update --init --recursive -- {path}`"
+    if not _is_ahead(ctx, path, sha):
+        return (
+            f"submodule {path} is at {sha[:12]}, behind or apart from the commit the umbrella records (a pull "
+            f"brought a newer pointer, or it moved): apply never resets it; move it with {goback} or "
+            "`ubuntu-tweak update --commit`"
+        )
+    return (
+        f"submodule {path} is at {sha[:12]}, ahead of the commit the umbrella records (dev work: apply never resets "
+        f"it). To keep it, push it to the submodule's own repository, then commit the new pointer in a worktree of "
+        f"the umbrella (`git add {path}`); to drop it, {goback} (commits not on a branch are left behind)"
+    )

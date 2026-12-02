@@ -1862,7 +1862,7 @@ first, default 100, stable otherwise); see *Init pipeline*.
 
 | Action (`kind`) | Check | Run |
 |---|---|---|
-| `submodule` | submodule is initialized (`<path>/.git` exists) | `git submodule update --init --recursive -- <path>`; a submodule checked out at another commit (dev work) is reported by `status` as an extra, never reset — only `update` moves it |
+| `submodule` | submodule is initialized (`<path>/.git` exists) | `git submodule update --init --recursive -- <path>`; a submodule checked out at another commit is never reset by `apply`; the preview and `status` warn about it, also with `--only` (limited to the selected modules): ahead of the recorded commit (dev work) the line says how to keep it (push it to the submodule's own repository, commit the new pointer from a worktree) or drop it (`git -C <checkout> submodule update --init --recursive -- <path>`); behind or apart (a `git pull` brought a newer pointer) it only offers the move to the recorded commit, never a "keep" that would roll the pointer back. `update --commit` moves every submodule, whatever `--only` says |
 | `migrate` | see *Migrations* | copy values, retire old uuid |
 | `compile-schemas` | `gschemas.compiled` newer than every `*.gschema.xml` (satisfied when the extension has no schema) | `glib-compile-schemas` |
 | `package` | apt / snap / flatpak name is installed | install the missing names; never remove |
@@ -1938,12 +1938,11 @@ Missing or Modified.
   them there).
 - **Extra** (on disk, not declared), reported only, never changed, never an exit-3 reason:
   extensions enabled by the user that no module declares, symlinks into this repo for
-  uuids no module declares (e.g. the old dock uuid before the migration ran), and a
-  submodule checked out at another commit than the umbrella records (dev work: only
-  `update` moves it, `apply` never resets it). Extras come from each planner's optional
+  uuids no module declares (e.g. the old dock uuid before the migration ran). Extras come from each planner's optional
   `extras()`; `status` prints them only when `--only` is not given.
 - **Manual** (shown by `status`, never an exit-3 reason): the planners' warnings, things `apply` cannot
-  decide or do for you (a missing git identity). The explained layout lists them in their own section
+  decide or do for you (a missing git identity; a submodule checked out at another commit than the umbrella records, see the
+  `submodule` action). The explained layout lists them in their own section
   (*Output*).
 
 ### Reconcile and failover
