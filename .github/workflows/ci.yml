@@ -1,16 +1,55 @@
 name: CI
 
+# A push to ANY branch and a pull request into ANY base both run the checks, so a branch stacked on another
+# feature branch is verified without a throwaway PR into main (#41).
+#
+# Once per PR update: a push to a branch that has an open PR fires both `push` and `pull_request`. GitHub cannot
+# express "push except where a PR exists" in `on:`, and a concurrency group that cancels one of the two leaves a
+# cancelled run on the PR's checks. So the `dedupe` job looks the PR up and the `push` run of such a branch skips
+# `check`; the `pull_request` run does the work. A fork PR whose head branch merely shares the name does not count
+# (its head repository owner differs). A push made before the PR exists still runs; the PR's own run follows.
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
-    branches: [main]
+
+# A newer push or PR update of the same ref supersedes the run in flight; the event is part of the key so a push
+# run never cancels the pull_request run of the same branch.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  dedupe:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      run: ${{ steps.pr.outputs.run }}
+    steps:
+      - id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          run=true
+          if [ "$EVENT" = push ]; then
+            open=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json headRepositoryOwner \
+              --jq "[.[] | select(.headRepositoryOwner.login == \"$OWNER\")] | length")
+            if [ "$open" -gt 0 ]; then run=false; fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "event=$EVENT branch=$BRANCH open_prs=${open:-n/a} -> run=$run"
+
   check:
+    needs: dedupe
+    if: needs.dedupe.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
