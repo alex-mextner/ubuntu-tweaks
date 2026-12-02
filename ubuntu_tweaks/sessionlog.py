@@ -113,17 +113,17 @@ def masked_argv(argv: Iterable[str]) -> list[str]:
 
 _MAX_PENDING = 262144  # characters of one unfinished line held back before it is logged as a line of its own
 _KEPT_TAIL = 16384  # of a line with no character to cut after, this many last characters stay unlogged
-_BREAKS = frozenset(" \t\"'<>,;(){}[]")  # no URL credential or token contains one: a piece may end after it
+_BREAKS = (
+    " \t\"'"  # end a URL password or a token: the masker's own patterns stop at them, so a piece may end after one
+)
 
 
 def _safe_cut(whole: str) -> int:
     """Where an endless line is cut: after its last character that cannot be part of a credential, so a URL with a
-    password or a token is never split between two pieces. A line with none of them keeps its last ``_KEPT_TAIL``
+    password or a token is not split between two pieces (the masker's patterns stop at these characters). A line with none of them keeps its last ``_KEPT_TAIL``
     characters pending instead, which is more than any credential and is masked whole when the rest arrives."""
-    for index in range(len(whole) - 1, -1, -1):
-        if whole[index] in _BREAKS:
-            return index + 1
-    return len(whole) - _KEPT_TAIL
+    last = max(map(whole.rfind, _BREAKS)) + 1
+    return last or len(whole) - _KEPT_TAIL
 
 
 def _timestamp(moment: datetime) -> str:

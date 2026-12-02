@@ -285,6 +285,16 @@ class ApplyProbeTests(unittest.TestCase):
         self.assertTrue(finish.apply_probe([], self.run_of("done", "manual")).ok)
         self.assertTrue(finish.apply_probe([], None).ok)
 
+    def test_an_interrupted_filtered_run_is_judged_as_itself_not_as_the_full_run(self) -> None:
+        # review of ticket 132: the retry stopped in the middle; the full run before it must not hide that
+        root = self.Root()
+        waiting = Entry(action_key(root), "system", "x", "manual", "")
+        full = Run("1", "apply --commit", 0.0, True, 0, [waiting])
+        last = Run("2", "apply --commit", 0.0, False, None, [waiting], ["firefox"])
+        probe = finish.apply_probe([root], last, full)
+        self.assertFalse(probe.ok)
+        self.assertEqual(probe.detail, ui.t("finish.apply.interrupted"))
+
     def test_a_pending_user_level_action_is_not_done(self) -> None:
         # ticket 118: a freshly enabled user-level module must not make apply look done
         probe = finish.apply_probe([self.User()], self.run_of("done"))

@@ -815,7 +815,10 @@ output, so it still sees a terminal; what it prints goes through our streams too
 output, and when it exits non-zero the failure text carries its **last non-empty line** next to the exit code. What you type
 into the child is not logged, but a child's line editor that echoes it back prints it as output, and that is logged. Without a
 terminal on stdin and stdout, or when no pseudo-terminal can be opened, the child gets pipes; a full-screen program started as a
-step may then behave differently from one run by hand: it reads keys line by line). `prepare` is the machine part and needs no
+step may then behave differently from one run by hand: it reads keys line by line). The same caveat holds with the pseudo-terminal:
+a full-screen curses program switches the mode of its output descriptor (the pseudo-terminal), not of the real terminal that
+stays the input, so such a program should be a `prepare`-less step that the owner starts by hand; a prompt a child writes straight
+to `/dev/tty` can appear before output that is still being copied. `prepare` is the machine part and needs no
 keyboard: it is a child with pipes like any other (*Session log*, child output), so its output reaches the screen and the
 session log, and when it fails the step's reason is the **last non-empty line it printed** (`exit code N` only when it
 printed nothing): a script says why it failed in its last line. Its stderr is merged into the stdout pipe (one stream, so
@@ -842,10 +845,10 @@ finished journal run has no failed or deferred item (*Reconcile and failover*); 
 managed setting changed by hand makes `apply` unsettled until `apply` runs again), so a root module that waits for
 the AMO key cannot keep the step that has to come first pending for ever. A run limited by `--only` (the retry the
 summary below prints) lists only its own modules' items, so it never replaces the judgement of the full run before it:
-while the last run was filtered, the journal's kept copy of the last full run, with the filtered runs folded in
+while the last finished run was filtered, the journal's kept copy of the last full run, with the filtered runs folded in
 (*Run journal*), is the run being judged (with no full run on record the filtered run is all there is). It is
-**settled** when that run is finished (not interrupted) and every root action still in the live plan is one that run
-reported (`failed`,
+**settled** when that run is finished (not interrupted; an interrupted filtered run is judged as itself, not replaced by the
+full run) and every root and user-level action still in the live plan is one that run reported (`failed`,
 `blocked` or `manual`): nothing is left that no run attempted. A `deferred` action (root was not obtained, exit 6) is
 work a run with root still has to do, so it never settles. A settled `apply` whose own `gate` says wait does not satisfy
 `requires` either (the steps behind it stay blocked until the gate lets it run again). It stays unsettled when `apply`
