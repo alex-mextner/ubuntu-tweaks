@@ -1,6 +1,7 @@
 """``tool_path.add_user_tool_dirs``: a run started with systemd's bare ``PATH`` still finds the user's package managers."""
 
 import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,11 +17,12 @@ class AddUserToolDirsTests(unittest.TestCase):
         self._temp = tempfile.TemporaryDirectory()
         self.addCleanup(self._temp.cleanup)
         self.root = Path(self._temp.name)
+        self.uid = self.root.stat().st_uid  # the owner of every directory the test makes
         self.home = self.root / "home"
         self.brew = self.root / "brew"
         for patcher in (
             mock.patch.object(tool_path, "DEFAULT_BREW_PREFIX", str(self.brew)),
-            mock.patch.object(tool_path.os, "geteuid", return_value=1000),
+            mock.patch.object(tool_path.os, "geteuid", return_value=self.uid),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -57,6 +59,23 @@ class AddUserToolDirsTests(unittest.TestCase):
         environ = {"PATH": SYSTEMD_DEFAULT}
         tool_path.add_user_tool_dirs(environ, self.home)
         self.assertEqual(environ, {"PATH": SYSTEMD_DEFAULT})
+
+    def test_a_directory_owned_by_another_account_is_not_trusted(self) -> None:
+        self.make("home/.local/bin", "brew/bin")
+        environ = {"PATH": SYSTEMD_DEFAULT}
+        real = os.stat
+
+        def brew_belongs_to_someone_else(path: str, *arguments: object, **options: object) -> os.stat_result:
+            found = real(path, *arguments, **options)
+            if str(path).startswith(str(self.brew)):
+                fields = list(found)
+                fields[stat.ST_UID] = self.uid + 1
+                return os.stat_result(fields)
+            return found
+
+        with mock.patch.object(os, "stat", brew_belongs_to_someone_else):
+            tool_path.add_user_tool_dirs(environ, self.home)
+        self.assertEqual(environ["PATH"], f"{self.home / '.local/bin'}:{SYSTEMD_DEFAULT}")
 
     def test_a_dotdot_spelling_is_not_taken_for_the_directory_it_might_reach(self) -> None:
         self.make("home/.local/bin")
