@@ -201,6 +201,7 @@ class SubmoduleTests(Scenario):
         origin.mkdir()
         self.git(origin, "init")
         write(origin / "modules/dock/module.toml", '[source]\nkind = "submodule"\npath = "gnome-extensions/dock"\n')
+        write(origin / "modules/other/module.toml", '[source]\nkind = "builtin"\n')
         self.git(origin, "submodule", "add", str(upstream), "gnome-extensions/dock")
         self.git(origin, "add", ".")
         self.git(origin, "commit", "-m", "umbrella")
@@ -217,9 +218,9 @@ class SubmoduleTests(Scenario):
         plan.execute()
         self.assertTrue((self.clone / "gnome-extensions/dock/.git").exists())
         self.assertEqual(len(Plan.build(submodule.build(self.context(), self.backend()))), 0)
-        self.assertEqual(submodule.extras(self.context(), self.backend()), [])
+        self.assertEqual(submodule.warnings(self.context(), self.backend()), [])
 
-    def test_submodule_at_another_commit_is_reported_not_reset(self) -> None:
+    def test_submodule_at_another_commit_is_warned_about_not_reset(self) -> None:
         Plan.build(submodule.build(self.context(), self.backend())).execute()
         inside = self.clone / "gnome-extensions/dock"
         write(inside / "dev.txt", "work")
@@ -227,10 +228,35 @@ class SubmoduleTests(Scenario):
         self.git(inside, "commit", "-m", "dev work")
         head = self.git(inside, "rev-parse", "HEAD").strip()
         self.assertEqual(len(Plan.build(submodule.build(self.context(), self.backend()))), 0)
-        (line,) = submodule.extras(self.context(), self.backend())
+        (line,) = submodule.warnings(self.context(), self.backend())
         self.assertIn(head[:12], line)
-        self.assertIn("never resets", line)
+        self.assertIn("ahead of the commit", line)
+        self.assertIn("git add gnome-extensions/dock", line)
+        self.assertIn(f"git -C {self.clone} submodule update --init --recursive -- gnome-extensions/dock", line)
         self.assertEqual(self.git(inside, "rev-parse", "HEAD").strip(), head)
+
+    def test_a_submodule_behind_the_pointer_is_never_offered_a_keep_that_would_roll_the_pointer_back(self) -> None:
+        Plan.build(submodule.build(self.context(), self.backend())).execute()
+        upstream = self.tmp / "upstream"
+        write(upstream / "more.txt", "newer")
+        self.git(upstream, "add", ".")
+        self.git(upstream, "commit", "-m", "second")
+        origin = self.tmp / "origin"
+        self.git(origin / "gnome-extensions/dock", "pull", "-q", "origin", "HEAD")
+        self.git(origin, "add", "gnome-extensions/dock")
+        self.git(origin, "commit", "-m", "bump")
+        self.git(self.clone, "pull", "-q", "--ff-only")  # the pointer moves, the submodule checkout stays
+        (line,) = submodule.warnings(self.context(), self.backend())
+        self.assertIn("behind or apart", line)
+        self.assertNotIn("git add", line)
+        self.assertIn("submodule update --init --recursive -- gnome-extensions/dock", line)
+
+    def test_the_drift_warning_follows_only(self) -> None:
+        Plan.build(submodule.build(self.context(), self.backend())).execute()
+        inside = self.clone / "gnome-extensions/dock"
+        self.git(inside, "commit", "--allow-empty", "-m", "dev work")
+        self.assertEqual(len(submodule.warnings(self.context(frozenset({"dock"})), self.backend())), 1)
+        self.assertEqual(submodule.warnings(self.context(frozenset({"other"})), self.backend()), [])
 
     def test_an_unpacked_archive_has_no_git_to_ask(self) -> None:
         archive = self.tmp / "archive"
