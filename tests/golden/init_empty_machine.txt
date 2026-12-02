@@ -9,7 +9,7 @@ apply:
 machine: home (overlay <tmp>/profile/machines/home)
 profile: <tmp>/profile
 Plan: 30 action(s) to run, 2 already satisfied, 7 need root
-  1. [sudo] [package] apt: install curl, wget, ca-certificates, git, gnupg, openssh-client, zsh, build-essential, procps, file, zip, unzip, 7zip, xz-utils, bzip2, jq, libsecret-tools, wl-clipboard, xclip, xsel, gh (after apt-get update) [base-tools, clipboard, git-gh, zsh]
+  1. [sudo] [package] apt: install curl, wget, ca-certificates, git, gnupg, openssh-client, zsh, build-essential, procps, file, zip, unzip, 7zip, xz-utils, bzip2, jq, libsecret-tools, wl-clipboard, xclip, xsel, gh, zsh-autosuggestions (after apt-get update) [base-tools, clipboard, git-gh, zsh]
   2. [sudo] [login-shell] chsh: set the login shell of alice to /usr/bin/zsh (now unknown)
   3. [gh-login] needs manual: gh auth login (no [git] token_ref set in profile.toml; run `gh auth login`, or set `[git] token_ref` to a keychain item holding a token)
   4. [git-credential] gh auth setup-git --hostname github.com: git asks gh for github.com credentials

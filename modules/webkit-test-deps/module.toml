@@ -1,0 +1,15 @@
+description = "Optional group: the system libraries Playwright's WebKit needs on this host (libavif16, libmanette-0.2-0), for WebKit proofs of the web repos"
+enabled = false   # a test-only group: a machine that runs WebKit proofs opts in with [modules.webkit-test-deps] enabled = true
+
+# Evidence: session 0081559f (2026-10-22): the WebKit proof was blocked because the host lacked libavif16 and
+# libmanette-0.2-0 ("sudo apt; not done"); `dpkg -l` on 2026-11-03 still shows both uninstalled. This is the
+# `playwright install-deps webkit` set that the Ubuntu 26.04 archive does not pull in by itself, declared once so
+# a rebuild has it. Root: the packages step installs them with the other apt names (one sudo batch).
+order = 60
+phase = "base"
+
+[source]
+kind = "builtin"
+
+[install]
+apt = ["libavif16", "libmanette-0.2-0"]

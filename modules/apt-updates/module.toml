@@ -1,0 +1,23 @@
+description = "apt periodic updates policy as one apt.conf.d drop-in: off (no automatic update/upgrade) or security-only (root)"
+# Opt-in: the owner asked for updates off once (2026-06-27), but "no security patches" is the wrong default for every
+# other machine; a machine enables it with [modules.apt-updates] enabled = true.
+enabled = false
+order = 56
+manual = "apt-daily timers masked by you would stop security updates: systemctl unmask apt-daily.timer apt-daily-upgrade.timer, then run apply again"
+
+[source]
+kind = "system"
+install = "apt-updates install"
+check = "apt-updates check"
+preview = "apt-updates plan"
+
+[[coverage]]
+match = ["etc:/etc/apt/apt.conf.d/99ubuntu-tweaks-periodic"]
+class = "tracked"
+reason = "rendered from [modules.apt-updates] by modules/apt-updates"
+
+# Only with mask_timers = true: `systemctl mask` makes these two /dev/null links.
+[[coverage]]
+match = ["etc:/etc/systemd/system/apt-daily.timer", "etc:/etc/systemd/system/apt-daily-upgrade.timer"]
+class = "tracked"
+reason = "masked by modules/apt-updates when mask_timers = true"

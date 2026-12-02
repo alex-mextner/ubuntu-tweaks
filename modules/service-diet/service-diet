@@ -1,0 +1,430 @@
+#!/usr/bin/python3 -B
+"""service-diet module: disable and mask the stock services a machine does not use (a desktop with no modem, ...).
+
+    service-diet check     exit 0 satisfied, 3 drift (read-only, no root)
+    service-diet status    the same facts, one line each
+    service-diet plan      the systemctl commands `install` is going to run (`--dry-run`)
+    service-diet install   as root (sudo): make them true
+
+Options (`[modules.service-diet]`): `disable` (unit names; default ModemManager.service only: avahi and cups-browsed
+are explicit opt-in), `keep` (unit names that win over `disable`, default bluetooth, cups, snapd, NetworkManager) and
+`allow_mdns_loss` (default false). A unit is acted on only after these refusals were passed: it is not in `keep`
+(compared by unit name without its suffix, so `cups.service` also protects cups.socket: exit 1 for the whole module);
+no other unit that is *enabled or running* depends on it (`systemctl list-dependencies --reverse --all`; a dependent
+that is itself being disabled, by exact unit name, does not count: otherwise `needs manual`); `cups-browsed` and the
+avahi units additionally need `lpstat -v` (run with LC_ALL=C) to show no network print queue (a queue is local only
+for usb/file/parallel/serial/cups-pdf/hp:/usb/; everything else is network); the avahi units also need nsswitch.conf's
+`hosts:` line to be free of mDNS (nss-mdns) unless `allow_mdns_loss = true`. Per unit: `systemctl disable --now`
+then `systemctl mask` (a socket or a D-Bus activation would start it again). Nothing is purged and no file of this
+module is written: the only state it changes is systemd's. `SERVICE_DIET_ROOT=DIR` stages the unit directories and
+nsswitch.conf below DIR (tests; needs no root; `systemctl` and `lpstat` are found on PATH, so a test puts doubles
+there). Spec: docs/specs/service-diet.md.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ubuntu_tweaks.module_script import (  # noqa: E402
+    Finding,
+    Module,
+    ModuleError,
+    NeedsManual,
+    environment,
+    main,
+    module_config,
+    read_text_or_none,
+)
+from ubuntu_tweaks.process import CommandResult, Process  # noqa: E402
+
+ROOT_ENV = "SERVICE_DIET_ROOT"
+UNIT_DIRS = ("etc/systemd/system", "usr/lib/systemd/system", "lib/systemd/system")
+LOCAL_UNIT_DIR = UNIT_DIRS[0]
+DEFAULT_DISABLE = ("ModemManager.service",)
+DEFAULT_KEEP = ("bluetooth.service", "cups.service", "snapd.service", "NetworkManager.service")
+OPTIONS = {"disable", "keep", "allow_mdns_loss"}
+UNIT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.@-]*\.(?:service|socket|timer|path)")
+ENABLED_STATES = {"enabled", "enabled-runtime"}
+ACTIVE_STATES = {"active", "activating", "reloading"}
+CUPS_BROWSED = "cups-browsed"
+AVAHI = frozenset({"avahi-daemon"})  # service and socket: what nss-mdns and CUPS' dnssd:// backend talk to
+COMMAND_NOT_FOUND = 127  # what Process.query returns for a missing binary
+# A print queue is LOCAL only when its URI is on this short list; everything else (dnssd, ipp, socket, lpd, smb,
+# implicitclass, bjnp, hp:/net/..., a scheme nobody has heard of) counts as a network printer, so an unknown backend
+# fails closed. A `.local` host is the network whatever the scheme.
+LOCAL_SCHEMES = frozenset({"usb", "file", "parallel", "serial", "cups-pdf"})
+HP_SCHEMES = frozenset({"hp", "hpfax"})  # local only as hp:/usb/...; hp:/net/... is a network device
+NO_QUEUES = "No destinations added"  # what lpstat says (and exits 1 for) when CUPS runs and has no queue
+DEVICE_LINE = re.compile(r"device for (?P<name>\S+?): (?P<uri>\S.*)")
+STEP_TIMEOUT = 120.0  # `disable --now` waits for the service to stop
+
+
+def stem(unit: str) -> str:
+    """The unit name without its suffix: `cups.socket` and `cups.service` are one subject for `keep`."""
+    return unit.rsplit(".", 1)[0]
+
+
+def is_local_uri(uri: str) -> bool:
+    """True only for a device URI that provably needs no network: see LOCAL_SCHEMES. Anything unparsable is network."""
+    try:
+        parts = urlsplit(uri)
+        host = (parts.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    if host == "local" or host.endswith(".local"):
+        return False
+    scheme = parts.scheme.lower()
+    if scheme in HP_SCHEMES:
+        return parts.path.startswith("/usb/")
+    return scheme in LOCAL_SCHEMES
+
+
+def unit_list(options: Mapping[str, object], option: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    raw = options.get(option)
+    if raw is None:
+        return default
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ModuleError(f"[modules.service-diet] {option} must be a list of unit names")
+    bad = [item for item in raw if not UNIT_NAME.fullmatch(item)]
+    if bad:
+        raise ModuleError(
+            f"[modules.service-diet] {option}: {', '.join(repr(item) for item in bad)} is not a unit name with its "
+            "suffix (.service, .socket, .timer or .path)"
+        )
+    return tuple(dict.fromkeys(raw))
+
+
+@dataclass(frozen=True)
+class Options:
+    disable: tuple[str, ...]
+    keep: tuple[str, ...]
+    allow_mdns_loss: bool
+
+
+def parse_options(options: Mapping[str, object]) -> Options:
+    unknown = sorted(set(options) - OPTIONS)
+    if unknown:
+        raise ModuleError(f"[modules.service-diet] unknown option(s): {', '.join(unknown)}")
+    disable = unit_list(options, "disable", DEFAULT_DISABLE)
+    keep = unit_list(options, "keep", DEFAULT_KEEP)
+    allow_mdns_loss = options.get("allow_mdns_loss", False)
+    if not isinstance(allow_mdns_loss, bool):
+        raise ModuleError("[modules.service-diet] allow_mdns_loss must be true or false")
+    protected = {stem(unit) for unit in keep}
+    refused = [unit for unit in disable if stem(unit) in protected]
+    if refused:
+        raise ModuleError(
+            f"[modules.service-diet] refusing to disable {', '.join(refused)}: kept by `keep` "
+            f"({', '.join(keep)}); remove it from `disable` (or from `keep` if you really mean it)"
+        )
+    return Options(disable, keep, allow_mdns_loss)
+
+
+@dataclass
+class UnitState:
+    unit: str
+    installed: bool
+    masked: bool
+    enabled: bool
+    active: bool
+    local_file: bool  # a real file of the same name in /etc/systemd/system: `systemctl mask` refuses to replace it
+    blocker: str | None = None  # why the module will not touch this unit (needs manual)
+
+    @property
+    def pending(self) -> bool:
+        return self.installed and (not self.masked or self.active)
+
+
+@dataclass
+class Inspection:
+    units: list[UnitState] = field(default_factory=list)
+
+    @property
+    def blocked(self) -> list[UnitState]:
+        return [state for state in self.units if state.blocker and state.pending]
+
+    @property
+    def actionable(self) -> list[UnitState]:
+        return [state for state in self.units if state.pending and not state.blocker]
+
+
+class ServiceDiet(Module):
+    name = "service-diet"
+
+    def __init__(self, root: Path, options: Options, process: Process, *, is_root: bool) -> None:
+        self._root = root
+        self._options = options
+        self._process = process
+        self._is_root = is_root
+        self._printing: tuple[list[str], str | None] | None = None
+
+    # -- facts about the machine -----------------------------------------------------------------------------
+
+    def _p(self, relative: str) -> Path:
+        return self._root / relative
+
+    def _query(self, argv: list[str]) -> CommandResult:
+        """Run a read-only probe in the C locale: lpstat and systemctl translate the very words parsed below."""
+        with environment(LC_ALL="C"):
+            return self._process.query(argv, timeout=30)
+
+    def _states(self, verb: str, units: list[str]) -> list[str]:
+        """One `systemctl is-enabled|is-active` for all of them: it prints one state per line, in order. A different
+        number of lines would pair states with the wrong units (and fail open), so that is an error."""
+        if not units:
+            return []
+        states = self._query(["systemctl", verb, "--", *units]).stdout.split()
+        if len(states) != len(units):
+            raise ModuleError(
+                f"`systemctl {verb}` printed {len(states)} state(s) for {len(units)} unit(s) "
+                f"({', '.join(units)}): cannot tell which is which"
+            )
+        return states
+
+    def _is_enabled(self, units: list[str]) -> dict[str, bool]:
+        states = self._states("is-enabled", units)
+        return {unit: state in ENABLED_STATES for unit, state in zip(units, states, strict=True)}
+
+    def _active_states(self, units: list[str]) -> dict[str, bool]:
+        states = self._states("is-active", units)
+        return {unit: state in ACTIVE_STATES for unit, state in zip(units, states, strict=True)}
+
+    def _is_active(self, unit: str) -> bool:
+        return self._active_states([unit])[unit]
+
+    def _read_unit(self, unit: str) -> UnitState:
+        local = self._p(f"{LOCAL_UNIT_DIR}/{unit}")
+        masked = local.is_symlink() and os.readlink(local) == "/dev/null"
+        local_file = local.is_file() and not local.is_symlink()
+        installed = masked or any(
+            (self._p(directory) / unit).exists() or (self._p(directory) / unit).is_symlink() for directory in UNIT_DIRS
+        )
+        enabled = installed and not masked and self._is_enabled([unit])[unit]
+        active = installed and self._is_active(unit)
+        return UnitState(unit, installed, masked, enabled, active, local_file)
+
+    def _dependents(self, unit: str) -> list[str]:
+        """Units that pull `unit` in, minus targets (every enabled service hangs off multi-user.target). `--all` expands
+        service dependents too, so a chain (X requires cups-browsed requires avahi) is followed, not only the first link."""
+        result = self._query(
+            ["systemctl", "list-dependencies", "--reverse", "--all", "--plain", "--no-pager", "--", unit]
+        )
+        if result.returncode != 0:
+            raise ModuleError(
+                f"cannot list what depends on {unit} (systemctl list-dependencies exited {result.returncode})"
+            )
+        names = [line.strip() for line in result.stdout.splitlines()[1:] if line.strip()]
+        return list(dict.fromkeys(name for name in names if not name.endswith(".target") and name != unit))
+
+    def _cups_installed(self) -> bool:
+        return any((self._p(directory) / "cups.service").exists() for directory in UNIT_DIRS)
+
+    def _print_queues(self) -> tuple[list[str], str | None]:
+        """``(network queues, why nobody can tell)``, asked once per inspection."""
+        if self._printing is not None:
+            return self._printing
+        result = self._query(["lpstat", "-v"])
+        out = result.stdout
+        queues: list[str] = []
+        unknown: str | None = None
+        if result.returncode == COMMAND_NOT_FOUND and not self._cups_installed():
+            pass  # no CUPS at all: there is no queue to lose
+        elif result.returncode != 0 and NO_QUEUES not in out + result.stderr:
+            detail = (result.stderr or out).strip().splitlines()
+            unknown = f"`lpstat -v` failed ({result.returncode}): {detail[-1] if detail else 'no output'}"
+        else:
+            for line in out.splitlines():
+                if not line.strip():
+                    continue
+                found = DEVICE_LINE.fullmatch(line.strip())
+                if not found:
+                    unknown = f"unexpected `lpstat -v` line: {line.strip()!r}"
+                    break
+                if not is_local_uri(found.group("uri")):
+                    queues.append(f"{found.group('name')} ({found.group('uri')})")
+        self._printing = (queues, unknown)
+        return self._printing
+
+    def _network_printing_blocker(self, unit: str) -> str | None:
+        """cups-browsed finds network printers and avahi announces/resolves them (dnssd://, ipp://name.local): while
+        a queue uses one, neither may go."""
+        queues, unknown = self._print_queues()
+        if unknown:
+            return f"cannot prove that no network printer is in use: {unknown}"
+        if queues:
+            return f"print queue(s) on the network: {', '.join(queues)}; {unit} is what finds or resolves them"
+        return None
+
+    def _mdns_lookup(self) -> str | None:
+        """The `hosts:` line of nsswitch.conf when it resolves names through mDNS (nss-mdns talks to avahi-daemon)."""
+        text = read_text_or_none(self._p("etc/nsswitch.conf")) or ""
+        for line in text.splitlines():
+            hosts = re.match(r"\s*hosts:(.*)", line.split("#", 1)[0])
+            if hosts and re.search(r"\bmdns\w*", hosts.group(1)):
+                return "hosts: " + " ".join(hosts.group(1).split())
+        return None
+
+    # -- the one inspection ----------------------------------------------------------------------------------
+
+    @staticmethod
+    def _block(state: UnitState, reason: str) -> None:
+        state.blocker = f"{state.blocker}; {reason}" if state.blocker else reason
+
+    def inspect(self) -> Inspection:
+        self._printing = None
+        result = Inspection([self._read_unit(unit) for unit in self._options.disable])
+        pending = {state.unit: state for state in result.units if state.pending}
+        mdns = self._mdns_lookup()
+        for state in pending.values():
+            if state.local_file:
+                self._block(
+                    state,
+                    f"/{LOCAL_UNIT_DIR}/{state.unit} is a file of its own: `systemctl mask` cannot replace it, "
+                    "move it away by hand",
+                )
+            if stem(state.unit) == CUPS_BROWSED or stem(state.unit) in AVAHI:
+                reason = self._network_printing_blocker(state.unit)
+                if reason:
+                    self._block(state, reason)
+            if stem(state.unit) in AVAHI and mdns and not self._options.allow_mdns_loss:
+                self._block(
+                    state,
+                    f"/etc/nsswitch.conf resolves .local names through avahi ({mdns}): masking it breaks "
+                    "`name.local` lookups; set allow_mdns_loss = true to accept that",
+                )
+        # A dependent that is itself going away does not block; one that is blocked stays, so it does block. A unit
+        # becomes blocked only through another blocked unit, hence iterate until nothing new is blocked. "Going" is
+        # an exact unit name: `avahi-daemon.socket` leaving does not let `avahi-daemon.service` (Requires= it) pass.
+        dependents = {unit: self._dependents(unit) for unit in pending}
+        every = sorted({name for names in dependents.values() for name in names})
+        enabled = self._is_enabled(every)
+        running = self._active_states(every)
+        changed = True
+        while changed:
+            changed = False
+            going = {state.unit for state in pending.values() if not state.blocker}
+            held = {stem(state.unit): state.unit for state in pending.values() if state.blocker}
+            for state in pending.values():
+                if state.blocker:
+                    continue
+                if stem(state.unit) in held:  # a socket masked under a running service (or the reverse) is half a job
+                    self._block(state, f"its counterpart {held[stem(state.unit)]} is left as it is (needs manual)")
+                    changed = True
+                    continue
+                needed_by = [
+                    f"{name} ({' and '.join(how)})"
+                    for name in dependents[state.unit]
+                    if name not in going
+                    if (how := [word for word, on in (("enabled", enabled[name]), ("running", running[name])) if on])
+                ]
+                if needed_by:
+                    verb = "depends" if len(needed_by) == 1 else "depend"
+                    self._block(state, f"{', '.join(needed_by)} {verb} on it")
+                    changed = True
+        return result
+
+    def findings(self) -> list[Finding]:
+        facts: list[Finding] = []
+        for state in self.inspect().units:
+            if not state.installed:
+                facts.append(Finding(True, f"{state.unit} is not installed"))
+                continue
+            blocked = bool(state.blocker) and state.pending
+            # The fact the module cannot make true is the one marked manual: a masked unit that still runs is stuck on
+            # "not active" (its mask is fine), every other blocked unit on "masked".
+            note = f"needs manual: {state.blocker}" if blocked else ""
+            facts.append(Finding(not state.enabled, f"{state.unit} is not enabled", "enabled" if state.enabled else ""))
+            facts.append(
+                Finding(
+                    not state.active,
+                    f"{state.unit} is not active",
+                    note if blocked and state.masked else "active" if state.active else "",
+                    manual=blocked and state.masked,
+                )
+            )
+            facts.append(
+                Finding(
+                    state.masked,
+                    f"{state.unit} is masked",
+                    note if blocked and not state.masked else "" if state.masked else "not masked",
+                    manual=blocked and not state.masked,
+                )
+            )
+        return facts
+
+    # -- plan ------------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _steps(state: UnitState) -> list[list[str]]:
+        # `--`: a unit name is never read as an option, whatever a profile puts in `disable`
+        if not state.masked:
+            return [
+                ["systemctl", "disable", "--now", "--", state.unit],
+                ["systemctl", "mask", "--", state.unit],
+            ]
+        return [["systemctl", "stop", "--", state.unit]]  # masked already (by hand) but still running
+
+    def plan(self) -> list[str]:
+        result = self.inspect()
+        lines: list[str] = []
+        for state in result.units:
+            if state.blocker and state.pending:
+                lines.append(f"  skip {state.unit}: needs manual: {state.blocker}")
+            elif state.pending:
+                lines += [f"  {' '.join(step)}" for step in self._steps(state)]
+        if result.actionable:
+            lines.append("  (no package is removed; undo: systemctl unmask UNIT && systemctl enable --now UNIT)")
+        return lines or ["nothing to change"]
+
+    # -- install ---------------------------------------------------------------------------------------------
+
+    def _run(self, argv: list[str]) -> None:
+        result = self._process.query(argv, timeout=STEP_TIMEOUT)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip().splitlines()
+            raise ModuleError(f"{' '.join(argv)} failed ({result.returncode}): {detail[-1] if detail else 'no output'}")
+
+    def apply(self) -> None:
+        if not self._is_root:
+            raise ModuleError("must run as root (ubuntu-tweak runs it through sudo)")
+        result = self.inspect()
+        for state in result.actionable:
+            for step in self._steps(state):
+                self._run(step)
+            sys.stdout.write(f"{'stopped' if state.masked else 'disabled and masked'} {state.unit}\n")
+        if result.blocked:
+            raise NeedsManual(
+                "; ".join(f"{state.unit}: {state.blocker}" for state in result.blocked) + " (left as it is)"
+            )
+        if not result.actionable:
+            sys.stdout.write("nothing to change\n")
+
+
+def build(env: Mapping[str, str]) -> ServiceDiet:
+    staged = env.get(ROOT_ENV)
+    options = parse_options(module_config(env))
+    return ServiceDiet(
+        Path(staged) if staged else Path("/"), options, Process(), is_root=bool(staged) or os.geteuid() == 0
+    )
+
+
+def cli(argv: list[str]) -> int:
+    try:
+        module = build(os.environ)
+    except ModuleError as error:
+        sys.stderr.write(f"service-diet: {error}\n")
+        return 1
+    return main(module, argv, out=sys.stdout, err=sys.stderr)
+
+
+if __name__ == "__main__":
+    sys.exit(cli(sys.argv[1:]))

@@ -1,0 +1,347 @@
+#!/usr/bin/python3 -B
+"""nvidia-power module: the NVIDIA driver's power options in a modprobe drop-in of its own, plus a udev rule.
+
+    nvidia-power check     exit 0 satisfied, 3 drift (read-only, no root)
+    nvidia-power status    the same facts, one line each
+    nvidia-power plan      what `install` is going to do, with a diff for every file (`--dry-run`)
+    nvidia-power install   as root (sudo): make them true
+
+Options (`[modules.nvidia-power]`): `dynamic_power` ("off" | "coarse" | "fine", default "off": the value the one-off
+fix script `fix-nvidia-rtd3.sh` wrote, NVreg_DynamicPowerManagement=0x00), `preserve_video_memory` (bool, default
+true), `temporary_file_path` (absolute path, default "/var"; used only with preserve_video_memory) and
+`runtime_pm_udev` (bool, default false). The package-owned /etc/modprobe.d/nvidia-graphics-drivers-kms.conf is never
+touched. With preserve_video_memory the nvidia-suspend / -hibernate / -resume units are enabled. The initramfs is not
+rebuilt, the driver is never reloaded and the running GPU is never touched: the options apply from the next boot.
+`NVIDIA_POWER_ROOT=DIR` stages every path below DIR (tests; needs no root). Spec: docs/specs/nvidia-power.md.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ubuntu_tweaks.module_script import (  # noqa: E402
+    Finding,
+    Module,
+    ModuleError,
+    NeedsManual,
+    main,
+    module_config,
+    read_text_or_none,
+    unified_diff_lines,
+    write_file,
+)
+from ubuntu_tweaks.process import Process  # noqa: E402
+
+ROOT_ENV = "NVIDIA_POWER_ROOT"
+# modprobe applies every *.conf in order of file name (across all directories) and the last `options` value for a
+# parameter wins; "nvidia-zz-" sorts after the package files (nvidia-graphics-drivers-kms.conf, nvidia-runtimepm.conf, ...).
+MODPROBE_FILE = "etc/modprobe.d/nvidia-zz-ubuntu-tweaks.conf"
+UDEV_FILE = "etc/udev/rules.d/80-ubuntu-tweaks-nvidia-pm.rules"
+# Directories in modprobe's precedence order: a file name in an earlier one shadows the same name in a later one.
+MODPROBE_DIRS = ("etc/modprobe.d", "run/modprobe.d", "usr/local/lib/modprobe.d", "usr/lib/modprobe.d", "lib/modprobe.d")
+PARAMS = "proc/driver/nvidia/params"
+BACKUP_DIR = "var/backups/ubuntu-tweaks/nvidia-power"
+MARKER = "# Managed by ubuntu-tweaks (nvidia-power)"
+SLEEP_UNITS = ("nvidia-suspend.service", "nvidia-hibernate.service", "nvidia-resume.service")
+OPTIONS = {"dynamic_power", "preserve_video_memory", "temporary_file_path", "runtime_pm_udev"}
+DYNAMIC = {"off": "0x00", "coarse": "0x01", "fine": "0x02"}
+PARAM_VALUE = {"0x00": "0", "0x01": "1", "0x02": "2"}  # /proc/driver/nvidia/params prints decimals
+PATH_OK = re.compile(r"/[A-Za-z0-9_./-]*")
+FOREIGN = re.compile(r"^\s*options\s+nvidia\s+(.*)$")
+REBOOT = "reboot (or reload the nvidia driver) for the new module options to take effect; the module never does either"
+INITRAMFS = (
+    "the initramfs is not touched; only if the options must be inside it too, run `sudo update-initramfs -u -k all` yourself"
+)
+
+
+@dataclass(frozen=True)
+class Options:
+    dynamic_power: str
+    preserve: bool
+    temporary_file_path: str
+    runtime_pm_udev: bool
+
+
+def parse_options(options: Mapping[str, object]) -> Options:
+    unknown = sorted(set(options) - OPTIONS)
+    if unknown:
+        raise ModuleError(f"[modules.nvidia-power] unknown option(s): {', '.join(unknown)}")
+    dynamic = options.get("dynamic_power", "off")
+    if not isinstance(dynamic, str) or dynamic not in DYNAMIC:
+        raise ModuleError('[modules.nvidia-power] dynamic_power must be "off", "coarse" or "fine"')
+    flags: dict[str, bool] = {}
+    for name, default in (("preserve_video_memory", True), ("runtime_pm_udev", False)):
+        value = options.get(name, default)
+        if not isinstance(value, bool):
+            raise ModuleError(f"[modules.nvidia-power] {name} must be true or false")
+        flags[name] = value
+    path = options.get("temporary_file_path", "/var")
+    if not isinstance(path, str) or not PATH_OK.fullmatch(path):
+        raise ModuleError("[modules.nvidia-power] temporary_file_path must be an absolute path without spaces or quotes")
+    return Options(dynamic, flags["preserve_video_memory"], path, flags["runtime_pm_udev"])
+
+
+def same_value(found: str, wanted: str) -> bool:
+    """modprobe hands the string to the driver's integer parser: `0`, `0x00` and `00` are one value."""
+    try:
+        return int(found, 0) == int(wanted, 0)
+    except ValueError:
+        return found == wanted
+
+
+def wanted_parameters(options: Options) -> dict[str, str]:
+    wanted = {"NVreg_DynamicPowerManagement": DYNAMIC[options.dynamic_power]}
+    wanted["NVreg_PreserveVideoMemoryAllocations"] = "1" if options.preserve else "0"
+    if options.preserve:
+        wanted["NVreg_TemporaryFilePath"] = options.temporary_file_path
+    return wanted
+
+
+def render_modprobe(options: Options) -> str:
+    lines = [
+        f"{MARKER}: change [modules.nvidia-power] in the profile instead.",
+        "# Own drop-in, named to sort after the package's nvidia-*.conf files (the last value wins); they stay untouched.",
+        *(f"options nvidia {key}={value}" for key, value in wanted_parameters(options).items()),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def render_udev(options: Options) -> str:
+    # D3 is allowed ("auto") only when the driver may use it; with dynamic_power = "off" the rule pins the device on.
+    control = "on" if options.dynamic_power == "off" else "auto"
+    return (
+        f"{MARKER}: change [modules.nvidia-power] in the profile instead.\n"
+        "# Runtime power management of the NVIDIA display controllers (PCI vendor 0x10de, class 0x03xxxx).\n"
+        'ACTION=="add|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x03[0-9]*", '
+        f'TEST=="power/control", ATTR{{power/control}}="{control}"\n'
+    )
+
+
+@dataclass
+class Write:
+    """One file `install` writes (``new`` None: removes the module's own file); ``old`` None when absent."""
+
+    path: Path
+    old: str | None
+    new: str | None
+    backup: bool
+
+
+@dataclass
+class Inspection:
+    facts: list[Finding] = field(default_factory=list)
+    blocked: str | None = None
+    conflicts: list[str] = field(default_factory=list)  # later-sorting files that override a managed option
+    writes: list[Write] = field(default_factory=list)
+    enable: list[str] = field(default_factory=list)
+
+    @property
+    def clean(self) -> bool:
+        return self.blocked is None and not self.writes and not self.enable
+
+
+class NvidiaPower(Module):
+    name = "nvidia-power"
+
+    def __init__(
+        self, root: Path, options: Options, process: Process, *, is_root: bool, clock: datetime | None = None
+    ) -> None:
+        self._root = root
+        self._options = options
+        self._process = process
+        self._is_root = is_root
+        self._stamp = (clock or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
+
+    def _p(self, relative: str) -> Path:
+        return self._root / relative
+
+    def _shown(self, path: Path) -> str:
+        try:
+            return "/" + str(path.relative_to(self._root))
+        except ValueError:
+            return str(path)
+
+    def _unit_state(self, unit: str) -> str:
+        result = self._process.query(["systemctl", "is-enabled", unit], timeout=20)
+        return (result.stdout.strip().splitlines() or ["not-found"])[0] if result.returncode else "enabled"
+
+    def _modprobe_files(self) -> list[Path]:
+        """Every effective modprobe config file in modprobe's reading order: sorted by file name, a name in an earlier
+        directory shadowing the same name in a later one (and /lib being /usr/lib on a merged-/usr system)."""
+        seen: dict[str, Path] = {}
+        real: set[Path] = set()
+        for directory in MODPROBE_DIRS:
+            base = self._p(directory)
+            if not base.is_dir() or base.resolve() in real:
+                continue
+            real.add(base.resolve())
+            for path in base.glob("*.conf"):
+                seen.setdefault(path.name, path)
+        return [seen[name] for name in sorted(seen)]
+
+    def _overriding_settings(self) -> list[str]:
+        """Files read AFTER this module's drop-in that set a managed option to another value: they win, so the option
+        would not take effect. Earlier files lose to the drop-in and are irrelevant. Never edited."""
+        wanted = wanted_parameters(self._options)
+        notes: list[str] = []
+        for path in self._modprobe_files():
+            if path.name <= Path(MODPROBE_FILE).name:
+                continue
+            for line in (read_text_or_none(path) or "").splitlines():
+                match = FOREIGN.match(line)
+                for token in match.group(1).split() if match else []:
+                    key, _, value = token.strip('"').partition("=")
+                    if key in wanted and not same_value(value, wanted[key]):
+                        notes.append(f"{self._shown(path)} sets {key}={value}, read after this module's drop-in (wanted {wanted[key]})")
+        return notes
+
+    def _driver_params(self) -> dict[str, str]:
+        text = read_text_or_none(self._p(PARAMS)) or ""
+        return {k.strip(): v.strip() for k, _, v in (line.partition(":") for line in text.splitlines()) if v}
+
+    def inspect(self) -> Inspection:
+        result = Inspection()
+        self._inspect_file(result, MODPROBE_FILE, render_modprobe(self._options))
+        self._inspect_file(result, UDEV_FILE, render_udev(self._options) if self._options.runtime_pm_udev else None)
+        for note in self._overriding_settings():
+            result.facts.append(Finding(False, "no later modprobe file overrides a managed option", note, manual=True))
+            result.conflicts.append(note)
+        if self._options.preserve:
+            self._inspect_units(result)
+        params = self._driver_params()
+        if params:
+            want = PARAM_VALUE[DYNAMIC[self._options.dynamic_power]]
+            live = params.get("DynamicPowerManagement", "?")
+            detail = "running driver matches" if live == want else f"running driver has {live}; the wanted {want} applies after a reboot"
+            result.facts.append(Finding(True, "running driver's DynamicPowerManagement (informational)", detail))
+        return result
+
+    def _inspect_file(self, result: Inspection, relative: str, new: str | None) -> None:
+        path = self._p(relative)
+        old = read_text_or_none(path)
+        shown = self._shown(path)
+        if new is None:
+            if old is None:
+                result.facts.append(Finding(True, f"{shown} is absent"))
+            elif old.startswith(MARKER):
+                result.facts.append(Finding(False, f"{shown} is absent", "the module's rule is still there; runtime_pm_udev = false"))
+                result.writes.append(Write(path, old, None, backup=False))
+            else:
+                result.facts.append(Finding(True, f"{shown} is not the module's file", "left alone, not removed"))
+            return
+        result.facts.append(Finding(old == new, f"{shown} holds the declared content", "" if old is not None else "missing"))
+        if old != new:
+            result.writes.append(Write(path, old, new, backup=old is not None and not old.startswith(MARKER)))
+
+    def _inspect_units(self, result: Inspection) -> None:
+        for unit in SLEEP_UNITS:
+            state = self._unit_state(unit)
+            if state in ("not-found", "") or "not-found" in state:
+                result.facts.append(Finding(False, f"{unit} is enabled", "unit not installed", manual=True))
+                result.blocked = result.blocked or (
+                    f"{unit} does not exist: install the NVIDIA driver package (nvidia-driver-NNN-open), "
+                    "then run apply again"
+                )
+            elif state.startswith("masked"):
+                result.facts.append(Finding(False, f"{unit} is enabled", state, manual=True))
+                result.blocked = result.blocked or f"{unit} is masked: run `sudo systemctl unmask {unit}` yourself, then run apply again"
+            else:
+                enabled = state == "enabled"
+                result.facts.append(Finding(enabled, f"{unit} is enabled", "" if enabled else state))
+                if not enabled:
+                    result.enable.append(unit)
+
+    def findings(self) -> list[Finding]:
+        return self.inspect().facts
+
+    # -- plan ------------------------------------------------------------------------------------------------
+
+    def plan(self) -> list[str]:
+        result = self.inspect()
+        if result.blocked:
+            return [f"needs manual: {result.blocked}"]
+        lines: list[str] = []
+        backup = f"/{BACKUP_DIR}/<UTC timestamp>"
+        for item in result.writes:
+            shown = self._shown(item.path)
+            if item.backup:
+                lines.append(f"  back up {shown} to {backup}/{item.path.name}")
+            lines.append(f"  {'write' if item.new is not None else 'remove'} {shown}")
+            lines += unified_diff_lines(shown, item.old, item.new or "")
+        if result.enable:
+            lines.append(f"  systemctl enable {' '.join(result.enable)}")
+        for note in result.conflicts:
+            lines.append(f"  needs manual (nothing here can fix it): {note}")
+        if not lines:
+            return ["nothing to change"]
+        if result.writes:
+            lines.append(f"  note: {REBOOT}")
+            lines.append(f"  note: {INITRAMFS}")
+        return lines
+
+    # -- install ---------------------------------------------------------------------------------------------
+
+    def _backup(self, path: Path) -> None:
+        target = self._p(f"{BACKUP_DIR}/{self._stamp}")
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target / path.name)
+
+    def apply(self) -> None:
+        if not self._is_root:
+            raise ModuleError("must run as root (ubuntu-tweak runs it through sudo)")
+        result = self.inspect()
+        if result.blocked:
+            raise NeedsManual(result.blocked)
+        if result.clean:
+            if result.conflicts:
+                raise NeedsManual("; ".join(result.conflicts))
+            sys.stdout.write("nothing to change\n")
+            return
+        for item in result.writes:
+            if item.backup:
+                self._backup(item.path)
+            if item.new is None:
+                item.path.unlink()
+                sys.stdout.write(f"removed {self._shown(item.path)}\n")
+            else:
+                write_file(item.path, item.new, 0o644)
+                sys.stdout.write(f"wrote {self._shown(item.path)}\n")
+        if result.enable:
+            done = self._process.query(["systemctl", "enable", *result.enable], timeout=60)
+            if done.returncode != 0:
+                detail = (done.stderr or done.stdout).strip().splitlines()
+                raise ModuleError(f"systemctl enable failed ({done.returncode}): {detail[-1] if detail else 'no output'}")
+            sys.stdout.write(f"enabled {' '.join(result.enable)}\n")
+        if result.writes:
+            sys.stdout.write(f"note: {REBOOT}\nnote: {INITRAMFS}\n")
+        if result.conflicts:
+            raise NeedsManual("; ".join(result.conflicts))
+
+
+def build(env: Mapping[str, str]) -> NvidiaPower:
+    staged = env.get(ROOT_ENV)
+    options = parse_options(module_config(env))
+    return NvidiaPower(Path(staged) if staged else Path("/"), options, Process(), is_root=bool(staged) or os.geteuid() == 0)
+
+
+def cli(argv: list[str]) -> int:
+    try:
+        module = build(os.environ)
+    except ModuleError as error:
+        sys.stderr.write(f"nvidia-power: {error}\n")
+        return 1
+    return main(module, argv, out=sys.stdout, err=sys.stderr)
+
+
+if __name__ == "__main__":
+    sys.exit(cli(sys.argv[1:]))
