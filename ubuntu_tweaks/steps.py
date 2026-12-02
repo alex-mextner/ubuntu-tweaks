@@ -34,8 +34,10 @@ Steps (``[[step]] name = ...``, arguments as extra keys of the entry):
   installer would otherwise ask sudo for.
 - ``brew-install`` (``prefix``, ``url``, ``sha256``): downloads the pinned installer, refuses it unless
   its SHA-256 matches, runs it with ``NONINTERACTIVE=1``.
-- ``user-timer`` (``name``, ``command``, ``calendar``, default ``daily``): a user systemd service that runs
-  ``command`` at login plus a timer on ``calendar``, both enabled; user level, never root (the ``autoheal`` module).
+- ``user-timer`` (``name``, ``command``, ``calendar``, default ``daily``, optional ``precheck``): a user systemd service
+  that runs ``command`` at login plus a timer on ``calendar``, both enabled; user level, never root (the ``autoheal``
+  module). The service pins ``HOME`` / ``XDG_*`` / the session bus address from ``%h`` / ``%t`` and unsets the
+  variables that could redirect dconf, logs or backups (``PINNED_ENVIRONMENT``); ``precheck`` is its ``ExecStartPre``.
 
 Public API: ``STEPS``, ``StepEnv``, ``StepFactory``, ``get_step(name)``, ``default_fetch``, and the action
 classes ``LoginShellAction``, ``RcFileAction``, ``GitConfigAction``, ``GitCredentialAction``,
@@ -496,6 +498,24 @@ def _brew_install(env: StepEnv, module: str, args: Mapping[str, TomlValue]) -> l
 UNIT_ENABLED = "enabled"
 UNIT_ACTIVE = "active"
 
+# The unit's own environment, from systemd's specifiers (``%h`` the account's home, ``%t`` its runtime directory),
+# so whatever a polluted ``systemctl --user show-environment`` holds (a nested test shell once published its
+# temporary HOME/XDG_*/DBUS address there, see ``env_guard``) cannot reach an unattended run that writes settings.
+# ``UBUNTU_TWEAK_UNATTENDED=1`` makes ``env_guard`` ignore its test override; the variables a polluted manager could
+# still use to redirect dconf, logs or backups are unset.
+PINNED_ENVIRONMENT = (
+    "Environment=HOME=%h\n"
+    "Environment=XDG_RUNTIME_DIR=%t\n"
+    "Environment=XDG_CONFIG_HOME=%h/.config\n"
+    "Environment=XDG_DATA_HOME=%h/.local/share\n"
+    "Environment=XDG_CACHE_HOME=%h/.cache\n"
+    "Environment=XDG_STATE_HOME=%h/.local/state\n"
+    "Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus\n"
+    "Environment=UBUNTU_TWEAK_UNATTENDED=1\n"
+    "UnsetEnvironment=DCONF_PROFILE DCONF_USER_CONFIG_DIR GSETTINGS_BACKEND UBUNTU_TWEAK_ALLOW_FOREIGN_ENV UBUNTU_TWEAK_KEY_BACKUP_DIR "
+    "UBUNTU_TWEAK_LOG_DIR UBUNTU_TWEAK_SESSION_LOG UBUNTU_TWEAK_SHELL_LOADED\n"
+)
+
 
 class UserTimerAction(Action):
     """A user systemd service plus timer that runs a command at login and on a calendar (the ``autoheal`` module):
@@ -506,14 +526,15 @@ class UserTimerAction(Action):
     phase = Phase.BASE
     kind = "user-timer"
 
-    def __init__(self, env: StepEnv, name: str, command: str, calendar: str) -> None:
+    def __init__(self, env: StepEnv, name: str, command: str, calendar: str, precheck: str | None = None) -> None:
         self._env = env
         self._name = name
         self._calendar = calendar
         self.key = f"user-timer:{name}"
+        pre = f"ExecStartPre={precheck}\n" if precheck else ""
         self._service = (
             f"[Unit]\nDescription=ubuntu-tweak {name} (unattended: user level, no root)\n\n"
-            f"[Service]\nType=oneshot\nExecStart={command}\n\n[Install]\nWantedBy=default.target\n"
+            f"[Service]\nType=oneshot\n{PINNED_ENVIRONMENT}{pre}ExecStart={command}\n\n[Install]\nWantedBy=default.target\n"
         )
         self._timer = (
             f"[Unit]\nDescription=ubuntu-tweak {name} timer\n\n"
@@ -570,16 +591,17 @@ class UserTimerAction(Action):
 
 def _user_timer(env: StepEnv, module: str, args: Mapping[str, TomlValue]) -> list[Action]:
     where = f"module {module} step user-timer"
-    _only_args(args, where, "name", "command", "calendar")
+    _only_args(args, where, "name", "command", "calendar", "precheck")
     name = _text_arg(args, "name", where, module)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
         raise ConfigError(f"{where}: 'name' must be letters, digits, '.', '_' or '-', got {name!r}")
     command = _text_arg(args, "command", where)
     calendar = _text_arg(args, "calendar", where, "daily")
-    for label, value in (("command", command), ("calendar", calendar)):
+    precheck = _text_arg(args, "precheck", where) if "precheck" in args else None
+    for label, value in (("command", command), ("calendar", calendar), ("precheck", precheck or "")):
         if any(ord(char) < 32 or ord(char) == 127 for char in value):
             raise ConfigError(f"{where}: '{label}' must be one line without control characters")
-    return [UserTimerAction(env, name, command, calendar)]
+    return [UserTimerAction(env, name, command, calendar, precheck)]
 
 
 STEPS: dict[str, StepFactory] = {

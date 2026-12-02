@@ -173,6 +173,64 @@ git clone --recurse-submodules https://github.com/alex-mextner/ubuntu-tweaks ~/u
    system (capture preview, status) is allowed; writing happens only when the user runs a
    command with `--commit`.
 7. Extras (on disk, not declared) are reported, never removed.
+8. **One trusted `gsettings` / `dconf`.** The engine never resolves these two tools through `PATH` (an agent shell
+   puts Homebrew's `gsettings` first; it has no dconf backend and writes `~/.config/glib-2.0/settings/keyfile`, which
+   the desktop never reads). Every child process whose `argv[0]` is `gsettings` or `dconf` runs as
+   `/usr/bin/<tool>` with `GSETTINGS_BACKEND=dconf` (`ubuntu_tweaks/gsettings_tools.py`; a tool missing from
+   `/usr/bin` is "not installed", never a `PATH` fallback, and `doctor` checks the same path). `GioBackend` refuses to
+   start (exit 5) when Gio would use the keyfile or null backend; `memory` is the scratch backend of tests. While
+   `~/.config/glib-2.0/settings/keyfile` exists, `status` and `apply` (also `--dry-run`) print a warning that says so and, when the opt-in module `stray-gsettings-keyfile` is shipped, names it (no warning while that module is
+   enabled: it reports the file as drift).
+9. **A mutating command runs in the account's own environment** (`ubuntu_tweaks/env_guard.py`, ticket
+   [#203](https://github.com/alex-mextner/ubuntu-tweaks/issues/203)). The account home is the passwd database's
+   `pw_dir`, never `$HOME`. Before anything is planned, a command with `--commit` (or `--yes`) refuses with **exit 8** and
+   names each variable when `HOME` is not that home, when `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XDG_CACHE_HOME` /
+   `XDG_STATE_HOME` is relative, outside that home (a temporary directory is named as such) or missing, when
+   `XDG_RUNTIME_DIR` is not `/run/user/<uid>`, or when `DBUS_SESSION_BUS_ADDRESS` is anything but `unix:path=` under it or `unix:runtime=yes` (an abstract
+   socket or another transport is a bus whose dconf service is not the session's), or when the user dconf database this
+   process reads is not the session's (below). An XDG directory that is a symlink out of the home (`~/.cache` on another
+   disk) is fine as long as the variable names a path of the home. An unset variable is fine; a uid without a passwd
+   entry is refused for a mutating command and warned about for a read-only one. A read-only command (`status`, `list`, any `--dry-run`) still runs but prints a `WARNING`
+   block on stderr first, because what it reads is then not the real settings. `GioBackend.write` / `reset` check again
+   (and `restore-keys` / `env-check`, which use the `dconf` tool and so ignore `GSETTINGS_BACKEND`) that the user dconf database this process reads (`DCONF_PROFILE`'s `user-db:`, under `XDG_CONFIG_HOME`, else `$HOME/.config` like GLib) is
+   `<passwd home>/.config/dconf/user`, the one the session's dconf service writes: Gio reads the file and writes over the
+   session bus, so with a different file a "single-item edit" of a list key replaces the real list from an empty copy.
+   `UBUNTU_TWEAK_ALLOW_FOREIGN_ENV=1` is the one override, for tests and scratch sessions (`tests/__init__.py`,
+   `scripts/integration.sh`); a mutating run then prints a warning, `env-check` says the environment is not the
+   account's. It never opens the real settings: the write-time check still refuses unless the write is covered
+   (`override_covers_write`: Gio's memory backend, which writes nowhere, or a private bus together with a scratch dconf
+   profile whose `user-db:` is not named `user`: the client writes through `/ca/desrt/dconf/Writer/<name>`, so
+   whatever environment the service the bus starts has, it can never write the account's own `user` file). A mutating
+   run under the override stops with exit 8 before anything is planned when that is not the case (a *scratch session* is
+   the override together with an environment that is not the account's own; an override exported in a clean
+   environment changes nothing). The listing of the systemd user manager is decoded like `finish` does
+   (`systemd_env`: a value with a space comes as `$'...'`), and an unattended `env-check` that cannot read it fails
+   with exit 8 (inside the unit `HOME` / `XDG_*` are pinned, so the manager is the only place pollution shows). The
+   repair command it prints sets `HOME`, `XDG_RUNTIME_DIR` and the bus address to their right values and unsets the others. About 50 backup
+   runs are kept (the newest ones plus the newest non-restore run with a readable backup, which `--last` needs); the run
+   being restored is never pruned; a directory that is not named like a run is ignored. The key backups of such a run go to `UBUNTU_TWEAK_KEY_BACKUP_DIR` or that
+   environment's own state directory, never the account's real store. The memory backend is refused outside a declared
+   scratch session (its writes vanish when the process exits). A set but empty `HOME` is refused; a missing standard XDG
+   directory (`~/.cache` not created yet) is fine. `env-check` resolves no checkout and no profile. It is never honored while `UBUNTU_TWEAK_UNATTENDED=1`, which the autoheal unit
+   sets itself. `finish` counts as changing the machine unless `--dry-run`. Not covered: whether the real database holds a
+   value this process cannot see (an empty database in the right place reads as unset), and an account whose session
+   moves `XDG_CONFIG_HOME` away from `~/.config` (the check assumes the default layout: an interactive command is refused
+   and the autoheal unit's `env-check` refuses it from the systemd user manager's environment, rather than writing
+   to the wrong database). `UBUNTU_TWEAK_PROFILE` and `UBUNTU_TWEAKS_DIR`
+   keep working for the unit (a profile in a custom place under `~`), but `env-check` refuses them, from the unit's and
+   from the manager's environment, when they do not name an existing directory inside the home (a leaked scratch
+   profile or a deleted worktree must not steer the unattended run); its error names `systemctl --user unset-environment`.
+   Writes by the `dconf` tool (a migration's `dconf load`) ignore `GSETTINGS_BACKEND`, so the pre-plan gate of a
+   mutating run under the override demands the private-bus-plus-scratch-profile condition even on the memory backend;
+   the test suite runs with an empty `XDG_RUNTIME_DIR` (no bus to fall back to) and a `user-db:scratch` profile.
+10. **A list key is backed up before it is replaced** (`ubuntu_tweaks/key_backup.py`). `GioBackend.write` / `reset` of an
+    array-typed key (`enabled-extensions`, ...) first save its previous user value, `dconf dump` style with header
+    comments, to `<passwd home>/.local/state/ubuntu-tweaks/key-backups/<UTC time>-<pid>/<NNN>-<key>.dconf` (one directory
+    per process run, one file per write, `# state: unset` when the key had no user value), say where on stderr and in the
+    session log, and refuse to write when the backup cannot be written. The location never follows `$HOME` or
+    `$XDG_STATE_HOME` (except in a declared scratch session, invariant 9). Restore: `ubuntu-tweak restore-keys --last --commit`, or `--run NAME --commit` for any run, or by hand
+    `/usr/bin/dconf write <key> '<value from the file>'`. `tests/test_env_guard.py` replays the 2026-11-02 incident (polluted
+    environment: exit 8, nothing planned, no backend opened, no write).
 
 ### Commands
 
@@ -208,6 +266,8 @@ Covered by `tests/test_launcher.py`.
 | `note <target> "reason" [--origin shared\|overlay] [--commit]` | Adds, changes or removes the reason (comment) of a bundle key, a package or a system value. Preview by default. |
 | `show [--changed\|--all] [--panel ID] [--format text\|md\|html] [--output FILE] [--ssh [USER@]HOST]` | Read-only Russian overview of all settings of this machine (or, with `--ssh`, another one) grouped by Settings panel, with explanations, readable values, defaults and a status (see *show*). |
 | `finish [--step ID] [--yes]` | The human-only steps that are still left, in the order they can be done: the built-in `apply` step (root, with an optional go/wait gate) and the `[[finish]]` steps of the enabled modules. Each is shown with why, the exact action and its automatic check; the machine part runs by itself. `--dry-run` only lists (read-only checks, no sudo); exit 3 while a required step is not done (see *Finish*). |
+| `env-check` | Read-only. Exit 0 when `HOME`, `XDG_*`, the session bus address and the dconf database are the account's own, else exit 8 with every offending variable named (*Safety invariants* 9). Unless the scratch override is on it also reads `systemctl --user show-environment` (what the session's dconf service and every unit inherit) and applies the same rules there, plus a session-wide `XDG_CONFIG_HOME` other than `~/.config` (the service then writes a database this engine does not read), so the unit's pinned variables cannot hide a polluted or moved manager environment. Resolves no checkout and no profile. The `ExecStartPre` of the autoheal unit. |
+| `restore-keys [--last \| --run NAME] [--all] [--commit]` | Without flags: the key backups, newest run first (restore runs tagged; the newest ten, `--all` lists every one; about 50 runs are kept: the newest ones plus the newest non-restore run). `--last`: what the newest run that is not a restore replaced and the value each list key had before it; `--last --commit` writes those values back with `/usr/bin/dconf` and saves what it replaced as a new, tagged run, so a restore is undone with `--run <that run> --commit` and repeating `--last --commit` never flips the keys back. Preview by default (*Safety invariants* 10). Exit 2 when there is nothing to restore or the run is unknown. Resolves no checkout and no profile. |
 
 Global flags, accepted before or after the command: `--profile DIR`, `--machine NAME`,
 `--only <name,…>` (modules for `apply`/`status`, panels for `capture`), and the output flags
@@ -215,7 +275,8 @@ Global flags, accepted before or after the command: `--profile DIR`, `--machine 
 
 Exit codes: 0 ok, 1 internal error, 2 invalid config, 3 drift, 4 unknown module, 5 refused
 (secret finding or unsafe path), 6 root needed but not obtainable (*Elevation*), 7 partial: the run finished but an
-action failed or was blocked (*Reconcile and failover*). The constants live in one place,
+action failed or was blocked (*Reconcile and failover*), 8 the process is not in the account's own environment: nothing
+was changed (*Safety invariants* 9). The constants live in one place,
 `ubuntu_tweaks/errors.py`, and top-level errors map to them. A command-line usage error
 (unknown command or flag) is argparse's own exit 2. A name in `--only` that no module
 declares is exit 4.
@@ -2079,6 +2140,18 @@ run) and (re)starts the timer at once (`systemctl --user restart autoheal.timer`
 calendar until restarted; never the service, which would apply inside the apply that installs it), and the check
 requires the timer to be active, so it assumes a reachable user systemd manager (as the `is-enabled` check already
 did): a timer that is only enabled would not fire until the next login ([#95](https://github.com/alex-mextner/ubuntu-tweaks/issues/95)).
+
+The unit does not trust the systemd user manager's environment (ticket [#203](https://github.com/alex-mextner/ubuntu-tweaks/issues/203):
+a nested test shell once published its temporary `HOME` / `XDG_*` there, and the daily run then rewrote the real
+`enabled-extensions` from an empty database). The generated `autoheal.service` sets `HOME=%h`,
+`XDG_RUNTIME_DIR=%t`, `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XDG_CACHE_HOME` / `XDG_STATE_HOME` under `%h`,
+`DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus` and `UBUNTU_TWEAK_UNATTENDED=1` with `Environment=`, unsets
+`DCONF_PROFILE`, `GSETTINGS_BACKEND`, `UBUNTU_TWEAK_ALLOW_FOREIGN_ENV`, `UBUNTU_TWEAK_KEY_BACKUP_DIR`,
+`UBUNTU_TWEAK_LOG_DIR`, `UBUNTU_TWEAK_SESSION_LOG` (a leaked one makes the run think it is nested and write no log),
+and `UBUNTU_TWEAK_SHELL_LOADED` (it would skip the check that the replacement extension is loaded) with `UnsetEnvironment=` (an unset wins over a set, so no pinned variable is listed there), and
+runs `ubuntu-tweak env-check` as `ExecStartPre=` (the step's `precheck`). The timer stays `Persistent=true`. A failing
+pre-check fails the unit with exit 8 before anything is planned. The existing unit file differs byte for byte, so the
+next `apply --commit` rewrites it (*Drift*).
 
 ### Coverage
 

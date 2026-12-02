@@ -264,7 +264,7 @@ class GioBackendTests(unittest.TestCase):
             subprocess.run([compile_schemas, str(schemas)], check=True, capture_output=True)
 
             profile = root / "dconf-profile"
-            profile.write_text("user-db:user\n", encoding="utf-8")
+            profile.write_text("user-db:scratch\n", encoding="utf-8")
             runtime = root / "run"
             runtime.mkdir(mode=0o700)
             env = {

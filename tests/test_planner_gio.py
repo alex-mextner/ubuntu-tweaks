@@ -54,7 +54,7 @@ class GioPlannerTests(unittest.TestCase):
             subprocess.run([tools["dconf"], "compile", str(root / "defaults.db"), str(keyfiles)], check=True)
 
             profile = root / "dconf-profile"
-            profile.write_text(f"user-db:user\nfile-db:{root / 'defaults.db'}\n", encoding="utf-8")
+            profile.write_text(f"user-db:scratch\nfile-db:{root / 'defaults.db'}\n", encoding="utf-8")
             runtime = root / "run"
             runtime.mkdir(mode=0o700)
             env = {

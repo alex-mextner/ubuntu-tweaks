@@ -20,7 +20,9 @@ Public API:
   ``gi`` module becomes a one-line "sudo apt install python3-gi" message with exit 1; any other
   exception prints a traceback and returns ``ExitCode.INTERNAL``. ``--dry-run`` (a global flag) turns the
   command into its preview, ends the run with ``dry run: nothing was changed`` on stderr and is a usage error
-  (exit 2) together with ``--commit`` / ``--yes``.
+  (exit 2) together with ``--commit`` / ``--yes``. Before anything else runs, ``env_guard.enforce`` refuses a command
+  with ``--commit`` / ``--yes`` (or one that sets ``mutating``, like ``env-check``) with exit 8 when the process is not
+  in the account's own environment, and makes every other command print a warning (ticket #203).
 - ``build_parser() -> argparse.ArgumentParser`` and ``discover_commands() -> list[ModuleType]``.
 """
 
@@ -32,7 +34,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
 
-from ubuntu_tweaks import commands, identity, sessionlog, ui
+from ubuntu_tweaks import commands, env_guard, identity, sessionlog, ui
 from ubuntu_tweaks.checkout import stable_checkout, warning_line
 from ubuntu_tweaks.context import REPO_ROOT, Context
 from ubuntu_tweaks.discovery import discover
@@ -146,6 +148,18 @@ def _refuse_dry_run_commit(args: argparse.Namespace) -> None:
             raise ConfigError(f"--dry-run and --{word} exclude each other: a dry run never changes anything")
 
 
+def _mutating(args: argparse.Namespace) -> bool:
+    """A run that will change the machine: a commit word (not a dry run), or a command that declares ``mutating``
+    (``env-check``, the autoheal pre-flight, which must fail where a commit would)."""
+    if getattr(args, "mutating", False):
+        return True
+    if args.dry_run:
+        return False
+    return bool(getattr(args, "mutating_unless_dry_run", False)) or any(
+        getattr(args, word, False) for word in ("commit", "yes")
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else list(argv)
     return sessionlog.run_logged(arguments, lambda: _run(arguments))
@@ -157,20 +171,24 @@ def _run(argv: Sequence[str]) -> int:
         sessionlog.set_command(args.command)
         ui.configure(color=args.color or "auto", plain=bool(args.plain), lang=args.lang)
         _refuse_dry_run_commit(args)
-        checkout = stable_checkout(REPO_ROOT, os.environ)
-        if not checkout.is_stable:
-            print(warning_line(checkout.root, checkout.running), file=sys.stderr)
-        if getattr(args, "plans_links", False):
-            checkout.require_usable(args.command)
-        context = Context(
-            repo_root=checkout.root if checkout.usable else checkout.running,
-            profile=_resolve_profile(args),
-            only=_only(args.only),
-            running_root=checkout.running,
-        )
-        sessionlog.note("profile", str(context.profile.root))
-        sessionlog.note("machine", context.profile.machine)
-        result = args.handler(context, args)
+        env_guard.enforce(mutating=_mutating(args))
+        if getattr(args, "standalone", False):  # env-check, restore-keys: no checkout, no profile lookup
+            result = args.handler(None, args)
+        else:
+            checkout = stable_checkout(REPO_ROOT, os.environ)
+            if not checkout.is_stable:
+                print(warning_line(checkout.root, checkout.running), file=sys.stderr)
+            if getattr(args, "plans_links", False):
+                checkout.require_usable(args.command)
+            context = Context(
+                repo_root=checkout.root if checkout.usable else checkout.running,
+                profile=_resolve_profile(args),
+                only=_only(args.only),
+                running_root=checkout.running,
+            )
+            sessionlog.note("profile", str(context.profile.root))
+            sessionlog.note("machine", context.profile.machine)
+            result = args.handler(context, args)
     except UbuntuTweakError as error:
         print(ui.format_error(str(error), int(error.exit_code), fix=error.fix, stream=sys.stderr), file=sys.stderr)
         return int(error.exit_code)

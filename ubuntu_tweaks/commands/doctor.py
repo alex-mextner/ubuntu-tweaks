@@ -3,7 +3,7 @@
 Accessed via: ``bin/ubuntu-tweak doctor``; ``commands/apply.py`` and ``commands/init.py`` run
 ``ensure_requirements`` (and reuse ``requirements`` / ``missing`` / ``install``) so one ``--commit`` repairs everything.
 
-Checks ``python3-gi`` (importable ``gi``), ``dconf-cli`` (``dconf``), ``git``, ``glib-compile-schemas``
+Checks ``python3-gi`` (importable ``gi``), ``dconf-cli`` (``/usr/bin/dconf``, never a PATH lookalike), ``git``, ``glib-compile-schemas``
 (package ``libglib2.0-bin``) and every enabled module's ``[deps] apt`` (``dpkg-query``). A requirement
 that an enabled module installs itself (``[install] apt``: ``git`` by ``base-tools`` / ``git-gh``, a
 module's dependency) is reported ``planned``, not ``MISSING``: ``init`` / ``apply`` install it, so
@@ -33,6 +33,7 @@ from ubuntu_tweaks.commands._support import has_gi, root_session, say
 from ubuntu_tweaks.context import Context
 from ubuntu_tweaks.elevation import RootSession
 from ubuntu_tweaks.errors import ExitCode
+from ubuntu_tweaks.gsettings_tools import trusted_tool
 from ubuntu_tweaks.manifest import module_defaults
 from ubuntu_tweaks.process import elevate
 from ubuntu_tweaks.process import run as run_command
@@ -82,7 +83,7 @@ def requirements(ctx: Context, *, honor_planned: bool = True) -> list[Requiremen
     planned = planned_installs(ctx) if honor_planned else {}
     found = [
         Requirement("python3-gi (PyGObject)", "python3-gi", "the CLI", has_gi),
-        Requirement("dconf", "dconf-cli", "settings", _binary("dconf")),
+        Requirement("dconf", "dconf-cli", "settings", lambda: trusted_tool("dconf") is not None),
         Requirement("git", "git", "submodules, update", _binary("git"), planned.get("git")),
         Requirement("glib-compile-schemas", "libglib2.0-bin", "extension schemas", _binary("glib-compile-schemas")),
     ]

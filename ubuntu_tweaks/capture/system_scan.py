@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Literal
 
 from ubuntu_tweaks.capture.rules import Mark, PackageRules
+from ubuntu_tweaks.gsettings_tools import prepare
 from ubuntu_tweaks.profile import Packages
 
 type Runner = Callable[[Sequence[str]], str | None]
@@ -62,7 +63,8 @@ class SystemItem:
 
 def default_runner(argv: Sequence[str]) -> str | None:
     try:
-        done = subprocess.run(list(argv), capture_output=True, text=True, timeout=30, check=False)
+        command, env = prepare(argv)
+        done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return done.stdout if done.returncode == 0 else None

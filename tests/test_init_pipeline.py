@@ -120,6 +120,7 @@ class EmptyMachine(TempDirCase):
             ),
             mock.patch.object(Path, "home", return_value=self.home),
             mock.patch.object(doctor.shutil, "which", return_value=None),
+            mock.patch.object(doctor, "trusted_tool", return_value=None),
             mock.patch.object(doctor, "has_gi", return_value=True),
             mock.patch.object(doctor, "apt_installed", return_value=False),
         ):

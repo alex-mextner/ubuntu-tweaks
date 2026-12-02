@@ -26,6 +26,11 @@ Public API:
   ``user_value(schema, path, key) -> Variant | None``, ``default(schema, path, key) ->
   Variant``, ``write(schema, path, key, value)``, ``reset(schema, path, key)``,
   ``list_user_keys() -> tuple[UserKey, ...]``, ``schemas() -> tuple[SchemaInfo, ...]``.
+- ``GioBackend`` raises ``gsettings_tools.UntrustedBackendError`` (exit 5) at construction when Gio runs on the keyfile
+  or null backend; ``dconf dump`` runs as ``/usr/bin/dconf`` (``gsettings_tools.prepare``).
+- ``GioBackend.write`` / ``reset`` first call ``env_guard.require_dconf_write_target`` (``EnvironmentUnsafe``, exit 8,
+  when the dconf database this process reads is not the passwd-home one the session's service writes) and, for an
+  array-typed key, save its previous user value with ``key_backup.record`` (a failed backup stops the write).
 - ``SchemaInfo(id, path)``: an installed schema and its fixed dconf directory (``None`` when
   relocatable); ``schemas()`` is how code maps a dconf directory back to the schema that owns it.
 - ``GioBackend(extra_schema_dirs=())``: the real backend (``Gio.SettingsSchemaSource`` chained
@@ -67,8 +72,10 @@ gi.require_version("Gio", "2.0")
 
 from gi.repository import Gio, GLib  # noqa: E402
 
+from ubuntu_tweaks import env_guard, key_backup  # noqa: E402
 from ubuntu_tweaks.dconf_path import is_dconf_dir_path  # noqa: E402
 from ubuntu_tweaks.errors import ConfigError, UbuntuTweakError  # noqa: E402
+from ubuntu_tweaks.gsettings_tools import UntrustedBackendError, backend_problem, prepare  # noqa: E402
 
 type Variant = GLib.Variant
 type KeyFileData = dict[str, dict[str, str]]
@@ -182,6 +189,13 @@ def _check_value_type(schema: str, key: str, expected: str, value: Variant) -> N
 
 class GioBackend(SettingsBackend):
     def __init__(self, extra_schema_dirs: Sequence[Path] = ()) -> None:
+        backend_name = type(Gio.SettingsBackend.get_default()).__gtype__.name
+        problem = backend_problem(backend_name)
+        if problem is None and backend_name.endswith("MemorySettingsBackend") and not env_guard.scratch_session():
+            # the in-memory backend loses every write and reads every key as unset: a scratch tool, never a real run
+            problem = f"GSettings would use {backend_name}: writes would vanish when the process exits"
+        if problem is not None:
+            raise UntrustedBackendError(problem)
         self._dirs = tuple(extra_schema_dirs)
         source = Gio.SettingsSchemaSource.get_default()
         for directory in self._dirs:
@@ -245,15 +259,35 @@ class GioBackend(SettingsBackend):
     def in_range(self, schema: str, key: str, value: Variant) -> bool:
         return self._key(schema, key).range_check(value)
 
+    def _full_key(self, schema: str, path: str | None, key: str) -> str:
+        return _resolve_dconf_path(schema, self._schema(schema).get_path(), path) + key
+
+    def _prepare_change(self, schema: str, path: str | None, key: str, new: Variant | None) -> None:
+        """Before a key changes: refuse when this process's dconf database is not the one the session's service
+        writes (``env_guard``), and save the previous value of an array key (``key_backup``; no backup, no write)."""
+        env_guard.require_dconf_write_target()
+        if not self.key_type(schema, key).startswith("a") or not self._open(schema, path, key).is_writable(key):
+            return  # a locked key cannot change: no backup of a write that will fail
+        old = self._open(schema, path, key).get_user_value(key)
+        if old is None or new is None:
+            unchanged = old is None and new is None
+        else:
+            unchanged = old.equal(new)
+        if unchanged:
+            return
+        key_backup.record(self._full_key(schema, path, key), None if old is None else format_value(old))
+
     def write(self, schema: str, path: str | None, key: str, value: Variant) -> None:
         _check_value_type(schema, key, self.key_type(schema, key), value)
         if not self.in_range(schema, key, value):
             raise SettingsError(f"{schema} {key}: {format_value(value)} is outside the allowed range")
+        self._prepare_change(schema, path, key, value)
         if not self._open(schema, path, key).set_value(key, value):
             raise SettingsError(f"{schema} {key}: {format_value(value)} is read-only")
         Gio.Settings.sync()
 
     def reset(self, schema: str, path: str | None, key: str) -> None:
+        self._prepare_change(schema, path, key, None)
         self._open(schema, path, key).reset(key)
         Gio.Settings.sync()
 
@@ -267,7 +301,8 @@ class GioBackend(SettingsBackend):
 
     def list_user_keys(self) -> tuple[UserKey, ...]:
         try:
-            dump = subprocess.run(["dconf", "dump", "/"], capture_output=True, text=True, check=True, timeout=60).stdout
+            argv, env = prepare(["dconf", "dump", "/"])
+            dump = subprocess.run(argv, env=env, capture_output=True, text=True, check=True, timeout=60).stdout
         except FileNotFoundError as error:
             raise SettingsError("dconf is not installed (package dconf-cli)") from error
         except subprocess.TimeoutExpired as error:

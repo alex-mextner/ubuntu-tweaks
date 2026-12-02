@@ -12,3 +12,7 @@ kind = "builtin"
 name = "user-timer"
 command = "%h/.local/bin/ubuntu-tweak apply --commit --no-sudo --plain"
 calendar = "daily"
+# The unit pins HOME/XDG_*/the session bus from systemd's specifiers and runs `env-check` first: a polluted systemd
+# user environment (a nested test shell once published a temporary HOME there) fails the unit with exit 8 before any
+# planning, instead of letting `apply` rewrite the real settings from an empty database.
+precheck = "%h/.local/bin/ubuntu-tweak env-check"
