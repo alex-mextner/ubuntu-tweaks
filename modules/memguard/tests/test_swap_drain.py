@@ -4,9 +4,12 @@ Run: python3 -B -m unittest discover -s modules/memguard/tests
 """
 
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pwd
+import shutil
 import signal
 import subprocess
 import sys
@@ -15,6 +18,7 @@ import textwrap
 import time
 import tomllib
 import unittest
+from unittest import mock
 
 MODULE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, MODULE)
@@ -447,6 +451,39 @@ class Watchdog(Case):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.calls().count("swapon /swap_new.img"), 1)
         self.assertEqual(self.state()["last"]["result"], "done")
+
+
+class RootHeavyScan(unittest.TestCase):
+    """As root (swap-drain.service) the scan runs through runuser. systemd's PATH for the unit
+    is /usr/local/bin:/usr/bin:/bin, and on Ubuntu runuser lives only in /usr/sbin and /sbin
+    (ticket #24: every drain skipped with "FileNotFoundError: runuser")."""
+
+    @staticmethod
+    def load_script():
+        loader = importlib.machinery.SourceFileLoader("swap_drain_script", SWAP_DRAIN)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module
+
+    @unittest.skipUnless(shutil.which("runuser", path="/usr/sbin:/sbin"), "util-linux runuser not installed")
+    def test_runuser_is_found_with_the_service_path(self):
+        script = self.load_script()
+        cfg = {**ms.DEFAULTS, "user": ME, "heavy_gate": "/gate.py", "heavy_max_live": 2}
+        seen = {}
+
+        def fake_run(argv, **kw):
+            seen["argv"], seen["env"] = argv, kw["env"]
+            return subprocess.CompletedProcess(argv, 0, stdout='{"limit": 2, "runners": []}', stderr="")
+
+        with mock.patch.object(script.os, "geteuid", return_value=0), \
+                mock.patch.object(script.subprocess, "run", fake_run):
+            runners, limit = script.heavy_runners(cfg)
+        self.assertEqual((runners, limit), ([], 2))
+        self.assertEqual(os.path.basename(seen["argv"][0]), "runuser")
+        # what execvpe would run: the first argv word looked up on the PATH the child is given
+        found = shutil.which(seen["argv"][0], path=seen["env"]["PATH"])
+        self.assertIsNotNone(found, f"{seen['argv'][0]!r} is not found on PATH={seen['env']['PATH']}")
 
 
 class Config(unittest.TestCase):

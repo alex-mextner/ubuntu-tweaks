@@ -343,7 +343,9 @@ files. Installed by `modules/hang-capture/install.sh` (root, idempotent):
   - `heavy-run` (off by default): a heavy-operation gate's own `/proc` live-runner scan (a
     script exposing `scan_live_runners()` and `_max_live()`, named by `heavy_gate` or found
     through the `cmd` of the JSON file `heavy_hook`; run as the desktop user, never as
-    root, because the gate is a user-writable file) reports fewer runners than its limit
+    root, because the gate is a user-writable file; as root the scan goes through `runuser`, and the
+    child gets `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` because the
+    unit's own `PATH` lacks the `/usr/sbin` where Ubuntu keeps `runuser`, ticket #24) reports fewer runners than its limit
     (or `heavy_max_live`). A scan that cannot run skips the drain too (fail
     closed: the drain is the disruptive side); `heavy_gate = ""` (the default) turns the scan off.
   - `heavy-lock`: a shared non-blocking `flock` on every `heavy_locks` path (default none;

@@ -31,6 +31,10 @@ SWAPON_TRIES, SWAPON_RETRY_S = 5, 2.0   # a failed swapon is retried: a device l
 # unit's TimeoutStopSec=90, so systemd never kills the drain mid-recovery with swap left off.
 SWAPON_TIMEOUT_S = 8
 STOP = []                  # set by SIGTERM (systemctl stop swap-drain): abort like the watchdog
+# The heavy scan's child PATH. systemd gives the unit /usr/local/bin:/usr/bin:/bin, but runuser
+# lives only in /usr/sbin and /sbin on Ubuntu: without them the root branch raises
+# FileNotFoundError and every drain skips (ticket #24).
+CHILD_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # Runs as the desktop user (never as root: the gate is a user-writable file) and prints the
 # gate's own live-runner scan, so the drain uses the same runner list and limit as the gate.
@@ -91,7 +95,7 @@ def heavy_runners(cfg):
     argv = [sys.executable, "-c", HEAVY_SCAN, gate]
     if os.geteuid() == 0:
         argv = ["runuser", "-u", cfg["user"], "--"] + argv
-    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": user_home(cfg["user"]), "LC_ALL": "C.UTF-8"}
+    env = {"PATH": CHILD_PATH, "HOME": user_home(cfg["user"]), "LC_ALL": "C.UTF-8"}
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=20, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
