@@ -1045,8 +1045,11 @@ Details of the planner (`ubuntu_tweaks/planners/settings.py`, helpers in `setkey
 - **Merge.** All active shared bundles are merged key by key; machine bundles override shared
   ones at the key level (the overlay key *shadows* the shared one; `bundles` lists the shadows).
   The same key in two shared bundles, or in two machine bundles, with **different** values is
-  invalid config (exit 2) naming both files and lines (values compare as text); with identical
+  invalid config (exit 2) naming both files and lines; with identical
   values it is a *duplicate* warning (shown by `apply`, `status` and `bundles`) and planned once.
+  `apply`, `status` and `capture` compare two spellings as typed GVariants through the key's schema, so `5` and
+  `uint32 5`, or `1` and `1.0`, are one value (a duplicate); `bundles` runs without PyGObject and compares the text
+  (ticket #39).
   Nothing is ever picked silently.
 - **Header.** An optional `[ubuntu-tweak]` section is the bundle's header, not a dconf section, and
   never reaches a plan: `description = "..."` (bare text is accepted too), `machines = ["home"]`
@@ -1086,7 +1089,8 @@ file atomically (a profile file that is a symlink is refused, exit 5):
   comment block. A key stays in its layer (shared to `settings/`, overlay to
   `machines/<machine>/settings/`), so a move never changes which machines see it. A section that
   empties is dropped and its own comment goes along; a key the destination already holds with the
-  same value is merged (the other copy goes, its reason kept when the destination has none); a
+  same value is merged (the other copy goes; the destination's reason stays first and the source's follows it unless
+  they are the same, and a section comment the destination already has is not repeated: ticket #43); a
   pattern that matches nothing is invalid (exit 2). A move never changes where a key applies: it is
   refused (exit 2) between bundles whose `machines` / `requires-module` headers differ, and a new
   destination inherits the source's `machines` and `requires-module` (not its description). No
@@ -1222,9 +1226,10 @@ and the comments alone. `ubuntu-tweak note packages:apt:<name> "reason"` adds or
 `brew = ["ripgrep"]` lists Homebrew formulae: the `brew` module's `formulae` post installs the missing
 ones with `brew install` after the Homebrew install itself (see *Base modules*); the lists union like the
 others and a name starting with `-` is invalid config. There is no `brew` package action: the formulae
-are a `[[post]]` of the module, so a machine without the `brew` module never plans them. `capture` does not
-scan Homebrew yet ([#48](https://github.com/alex-mextner/ubuntu-tweaks/issues/48)); the capture writer keeps
-an existing `brew` array and its comments.
+are a `[[post]]` of the module, so a machine without the `brew` module never plans them. `capture` scans
+`brew leaves` (the formulae asked for, not their dependencies; no `brew` is an empty answer), proposes the ones the
+profile lacks in the packages section and the SUMMARY, and `--commit` appends them to the `brew` array keeping its
+order and comments ([#48](https://github.com/alex-mextner/ubuntu-tweaks/issues/48)).
 
 **User-level managers** (`uv`, `npm`, `bun`, `cargo`, `pipx`; `ubuntu_tweaks/tool_packages.py`). Each list holds
 install *specs*, the argument the manager's install command takes, and the spec's NAME is what the installed-check and
@@ -1580,7 +1585,7 @@ matching rule wins**, specific before general) and a unit test fails when this t
 | `region-language` | `/org/gnome/system/locale/**`; the system `locale` is a root adapter (`system.toml`) | `S/R` |
 | `accessibility` | `/org/gnome/desktop/a11y/**`, `toolkit-accessibility`, `text-scaling-factor` | `S` |
 | `users` | `/org/freedesktop/accounts/**`: accounts | `X` |
-| `date-time` | `/org/gnome/desktop/datetime/**`, `interface/clock-*` (including `clock-format`), `/org/gnome/shell/world-clocks/**`; the `timezone` is a root adapter in the machine overlay's `system.toml` | `S/R` |
+| `date-time` | `/org/gnome/desktop/datetime/**`, `/org/gnome/desktop/calendar/**` (week start), `interface/clock-*` (including `clock-format`), `/org/gnome/shell/world-clocks/**`; the `timezone` is a root adapter in the machine overlay's `system.toml` | `S/R` |
 | `about` | hostname and device name are not in dconf; `/etc/hostname` is never captured | `X` |
 | `ubuntu-desktop` | Ubuntu Dock (`dash-to-dock`), `ding`, tiling-assistant behaviour, app grid folders, `favorite-apps` | `S` |
 | `wellbeing` | `/org/gnome/desktop/break-reminders/**`, `/org/gnome/desktop/screen-time-limits/**` | `S` |
@@ -1676,7 +1681,11 @@ schemas. Then, in this order:
    as the trailing reason comment, in place (`toml_edit`: existing order and comments stay), re-parsed and compared
    with the intended data first. The unit files themselves arrive through the allow-list of section 2: a unit whose file section 2 did not adopt
    (a secret in it) is not proposed, and a description with a secret is not used as a reason. A secret in the unit file or in a
-   drop-in keeps the unit out of the proposal under `--only units` too. `--only units` proposes without adopting files,
+   drop-in keeps the unit out of the proposal under `--only units` too; the drop-ins checked are those of the template
+   and, for an instance (`name@x.service`), of the instance itself (`name@x.service.d`), and the scan exempts the
+   same email keys (`[secrets] email_exempt_keys`) as section 2. The reason is the `Description=` of the `[Unit]`
+   section only (the last one wins, as in systemd), with control characters removed so that the comment in `units.toml`
+   stays valid TOML (ticket #117). `--only units` proposes without adopting files,
    so use `--only files,units` to get both; an explicit `--only units` with nothing to propose still prints the block.
 4. **Skipped**, with a reason class: `secret`, `identity`, `hardware`, `state` (volatile runtime keys an app or
    the daemon rewrites by itself, never captured: window geometry `window-*`, recents, app-picker-layout,
@@ -1709,7 +1718,9 @@ user grouped is never moved, and a key held under another panel's overlay file i
 (3) the panel's own bundle. A key the profile already holds is never skipped as `state` or `auto`
 (it is the user's choice). A new key that a shared bundle *not applying here* (another machine's
 `machines` header, a disabled `requires-module`) already holds goes to the machine overlay, not the
-shared layer, so the other machine does not meet a conflict. A new key whose destination bundle
+shared layer, so the other machine does not meet a conflict; so does a changed value of a held key that lives in a
+shared bundle when such a bundle holds the key with another typed value than the captured one (the shared copy
+stays, the overlay shadows it here: ticket #43). A new key whose destination bundle
 exists but does not apply on this
 machine (`machines`, `requires-module`) is invalid config (exit 2). The preview shows the
 destination bundle of every key. The `state` globs never apply under `[state_keep]` (keybindings, privacy,
@@ -1755,7 +1766,9 @@ longer has stay) and the file is written atomically; an adopted file is copied i
 replaced atomically by an absolute symlink to the profile copy, so a failure before the last step
 leaves the original untouched; `packages.toml` gets the proposed names appended to their array
 (existing order and comments untouched) and `system.toml` the proposed values replaced or added in
-place, both edited by `toml_edit.py` and re-parsed and compared with the intended data before
+place, both edited by `toml_edit.py` (a table written with dotted keys such as `keyboard.layout = "us"` gets the new
+key with the same dotted prefix; a table written as an inline table `keyboard = { ... }` cannot take a key and is
+refused with a `ConfigError` naming the file and line) and re-parsed and compared with the intended data before
 anything is written (ticket #29). Before anything is written the commit refuses (exit 5, nothing
 written) a directory that resolves outside `$HOME` or the profile, a destination that is a symlink
 or a directory, and an adopted file whose bytes differ from the ones scanned for the preview: what

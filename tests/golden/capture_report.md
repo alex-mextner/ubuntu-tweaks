@@ -48,7 +48,7 @@ dconf user keys in scope: 13 = 5 captured + 5 skipped + 2 unmapped + 1 at schema
 
 files: 1 to adopt, 0 allow-listed but not adopted, 1 candidates (never adopted unless promoted)
 
-packages: 6 new (3 apt, 2 snap, 1 flatpak), 0 already in the profile
+packages: 8 new (3 apt, 2 snap, 1 flatpak, 2 brew), 0 already in the profile
 
 system: 5 to write (timezone, locale, keyboard.model, keyboard.layout, keyboard.options)
 
@@ -113,6 +113,8 @@ apt baseline: dependencies of ubuntu-desktop, ubuntu-desktop-minimal, ubuntu-min
 
 + flatpak (1 new, 0 already in the profile): org.example.Flat
 
++ brew (2 new, 0 already in the profile): jq, ripgrep
+
 ### system.toml proposal
 
 |  | key | value | goes to | note |
@@ -165,4 +167,4 @@ at schema default (not listed): 1
 
 ## 5. Totals
 
-totals: settings: 5 keys in 4 bundles (2 shared, 3 machine; 5 new, 0 differ, 0 same), 2 unmapped, 5 skipped, 0 keyfile overrides, 1 at default, 13 user keys in scope; files: 1 to adopt, 0 not adopted, 1 candidates; packages: 6 new; system: 5 to write; secret findings in adopted items: 0
+totals: settings: 5 keys in 4 bundles (2 shared, 3 machine; 5 new, 0 differ, 0 same), 2 unmapped, 5 skipped, 0 keyfile overrides, 1 at default, 13 user keys in scope; files: 1 to adopt, 0 not adopted, 1 candidates; packages: 8 new; system: 5 to write; secret findings in adopted items: 0

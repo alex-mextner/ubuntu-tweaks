@@ -13,8 +13,11 @@ Model (spec, *Bundles*):
   dconf directory; panel names are only what ``capture`` names files by default.
 - Active bundles are merged key by key. An overlay key beats a shared key (a *shadow*, reported). The
   same key twice among the active shared bundles, or twice among the active overlay bundles, is a
-  *conflict* when the values differ (``ConfigError``, exit 2, naming both files and lines; values
-  compare as text) and a *duplicate* warning when they are identical. Nothing is picked silently.
+  *conflict* when the values differ (``ConfigError``, exit 2, naming both files and lines) and a
+  *duplicate* warning when they are identical. Values compare as text; a caller that can read the
+  schema (``apply``, ``status``, ``capture``) passes ``typed_equal`` so that ``5`` and ``uint32 5``, or
+  ``1`` and ``1.0``, count as the same value (the loader itself stays free of PyGObject). Nothing is
+  picked silently.
 - An optional ``[ubuntu-tweak]`` section is the bundle's header, not dconf: ``description``,
   ``machines`` (TOML list: the bundle applies only on those machine names) and ``requires-module``
   (the bundle applies only while that module is enabled). Unknown header keys, wrong types and an
@@ -23,8 +26,8 @@ Model (spec, *Bundles*):
 
 Public API: ``HEADER_SECTION``, ``Bundle``, ``BundleKey``, ``Located``, ``Clash``, ``Shadow``,
 ``BundleSet`` (``bundles``, ``active()``, ``conflicts``, ``duplicates``, ``shadows``,
-``winners``, ``locate()``, ``require_valid()``, ``duplicate_warnings()``), ``load_bundles(profile,
-module_enabled=None)``, ``module_gate(modules_dir, profile)``, ``validate_bundle_name(name)``,
+``winners``, ``locate()``, ``require_valid()``, ``duplicate_warnings()``), ``TypedEqual``, ``load_bundles(profile,
+module_enabled=None, typed_equal=None)``, ``module_gate(modules_dir, profile)``, ``validate_bundle_name(name)``,
 ``read_bundle(file, source, machine)``, ``key_path(section, key)``.
 """
 
@@ -47,6 +50,8 @@ HEADER_KEYS = ("description", "machines", "requires-module")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*")
 
 type ModuleGate = Callable[[str], bool | None]
+# (section, key, first text, second text) -> typed equality, None when the schema cannot tell
+type TypedEqual = Callable[[str, str, str, str], bool | None]
 
 
 def validate_bundle_name(name: str) -> str:
@@ -111,10 +116,11 @@ class Clash:
 
     first: Located
     second: Located
+    typed_same: bool = False  # the texts differ but the schema says they are one value (``5`` / ``uint32 5``)
 
     @property
     def same_value(self) -> bool:
-        return self.first.key.value == self.second.key.value
+        return self.typed_same or self.first.key.value == self.second.key.value
 
 
 @dataclass(frozen=True)
@@ -200,13 +206,13 @@ class BundleSet:
         return next((b for b in self.bundles if b.name == name and b.origin == origin), None)
 
     @cached_property
-    def inactive_shared(self) -> dict[tuple[str, str], Located]:
-        """Keys that shared bundles *not applying on this machine* hold: another machine reads them."""
-        found: dict[tuple[str, str], Located] = {}
+    def inactive_shared(self) -> dict[tuple[str, str], list[Located]]:
+        """Keys that shared bundles *not applying on this machine* hold, with every holder: another machine reads them."""
+        found: dict[tuple[str, str], list[Located]] = {}
         for bundle in self.bundles:
             if bundle.origin == "shared" and not bundle.active:
                 for key in bundle.keys:
-                    found.setdefault((key.section, key.key), Located(bundle, key))
+                    found.setdefault((key.section, key.key), []).append(Located(bundle, key))
         return found
 
     @cached_property
@@ -246,11 +252,14 @@ class BundleSet:
         ]
 
 
-def load_bundles(profile: Profile, module_enabled: ModuleGate | None = None) -> BundleSet:
+def load_bundles(
+    profile: Profile, module_enabled: ModuleGate | None = None, typed_equal: TypedEqual | None = None
+) -> BundleSet:
     """Read every bundle, decide which ones apply here and find the clashes among those.
 
     ``module_enabled(name)`` says whether module ``name`` is enabled (``None``: no such module); without
-    it ``requires-module`` is not evaluated."""
+    it ``requires-module`` is not evaluated. ``typed_equal`` decides a clash of two different texts: ``True`` makes it a
+    duplicate, ``False`` or ``None`` (no schema) a conflict."""
     bundles: list[Bundle] = []
     for file in profile.bundle_files():
         source = file.path.relative_to(profile.root).as_posix()
@@ -272,7 +281,13 @@ def load_bundles(profile: Profile, module_enabled: ModuleGate | None = None) -> 
             found = Located(bundle, key)
             slot = (bundle.origin, key.section, key.key)
             if slot in seen:
-                clash = Clash(seen[slot], found)
+                first = seen[slot]
+                typed = (
+                    typed_equal is not None
+                    and first.key.value != key.value
+                    and typed_equal(key.section, key.key, first.key.value, key.value) is True
+                )
+                clash = Clash(first, found, typed)
                 (duplicates if clash.same_value else conflicts).append(clash)
             else:
                 seen[slot] = found

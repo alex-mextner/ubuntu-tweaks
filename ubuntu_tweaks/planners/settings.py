@@ -178,7 +178,7 @@ def _module_entries(
 
 def _bundle_entries(ctx: Context, index: SchemaIndex, resolution: _Resolution) -> BundleSet:
     profile = ctx.profile
-    bundles = load_bundles(profile, module_gate(ctx.modules_dir, profile))
+    bundles = load_bundles(profile, module_gate(ctx.modules_dir, profile), index.typed_equal)
     bundles.require_valid()
     for bundle in bundles.active():
         phase = Phase.SETTINGS_PROFILE if bundle.origin == "shared" else Phase.SETTINGS_MACHINE

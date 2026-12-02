@@ -139,8 +139,9 @@ def plan_move(
             target.add(key.section, key.key, removed.value, removed.comment, removed.section_comment)
             lines.append(f"move {key.full}: {held.where} -> {where}{reason}")
         else:  # load_bundles already refused two different values for one key in one layer: same value here
-            if removed.comment and not target.reason(target_entry):
-                target.set_comment(key.section, key.key, comment_text(removed.comment))
+            mine, theirs = comment_text(target.reason(target_entry)), comment_text(removed.comment)
+            if theirs and theirs != mine:  # the destination's reason stays first, the source's follows
+                target.set_comment(key.section, key.key, f"{mine}\n{theirs}" if mine else theirs)
             if removed.section_comment:
                 target.append_section_comment(key.section, removed.section_comment)
             lines.append(f"merge {key.full}: {held.where} dropped, {where} already holds the same value{reason}")

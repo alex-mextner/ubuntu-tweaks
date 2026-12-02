@@ -1,7 +1,7 @@
 """Section 3 of `capture`: the ``packages.toml`` and ``system.toml`` proposals.
 
 Accessed via: ``plan.build_plan``. Read-only: ``apt-mark showmanual``, ``apt-cache depends``,
-``snap list``, ``flatpak list``, ``timedatectl show``, ``localectl status`` and two files
+``snap list``, ``flatpak list``, ``brew leaves``, ``timedatectl show``, ``localectl status`` and two files
 (``/etc/default/keyboard``, the installer baseline) read through an injectable ``Runner`` so tests
 need no system tools. A missing tool is an empty answer, never an error.
 
@@ -9,7 +9,8 @@ Packages: apt = manually installed packages minus the installer baseline
 (``/var/log/installer/initial-status.gz`` when present, else the direct dependencies of the
 Ubuntu metapackages) minus the ``[packages] ignore`` globs (kernels, language packs, runtime
 libraries; ``keep`` globs win). snap = installed snaps minus base/plumbing snaps and the seeded
-ones. flatpak = installed applications. Marks: ``+`` not yet in the profile's ``packages.toml``,
+ones. flatpak = installed applications. brew = ``brew leaves`` (the formulae asked for, not their
+dependencies; no brew is an empty answer). Marks: ``+`` not yet in the profile's ``packages.toml``,
 ``=`` already there.
 
 System: timezone (a machine-overlay value), locale and console keyboard (shared unless the overlay
@@ -46,7 +47,7 @@ _DEPENDS = re.compile(r"^[ |]*(?:Pre)?Depends: ([^<\s]\S*)$")
 
 @dataclass(frozen=True)
 class PackageItem:
-    manager: Literal["apt", "snap", "flatpak"]
+    manager: Literal["apt", "snap", "flatpak", "brew"]
     name: str
     mark: Mark
 
@@ -195,6 +196,8 @@ def scan_packages(
     ]
     for name in sorted(_flatpak_apps(run, flatpak_user_dir)):
         items.append(PackageItem("flatpak", name, "=" if name in existing.flatpak else "+"))
+    for name in sorted(_lines(run(["brew", "leaves"]))):
+        items.append(PackageItem("brew", name, "=" if name in existing.brew else "+"))
     return items, apt.note
 
 

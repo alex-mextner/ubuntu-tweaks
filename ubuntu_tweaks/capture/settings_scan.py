@@ -222,13 +222,35 @@ def scan_settings(
             result.unmapped.append(Unmapped(full, resolved.schema))
             continue
         flags: list[str] = ["path"] if has_machine_path(value) else []
+        rerouted = False
         if held is not None:
             # (1) the profile already holds the key: it stays in its bundle, never moves
             target: Target = "machine" if held.bundle.origin == "overlay" else "shared"
             mark, previous = _classify_existing(held, value, resolved, backend)
+            routed = rules.bundle_route(full)
+            bundle_name, route = held.bundle.name, "profile"
+            if (
+                mark != "="
+                and target == "shared"
+                and any(
+                    _classify_existing(other, value, resolved, backend)[0] != "="
+                    for other in bundles.inactive_shared.get((section, key), ())
+                )
+            ):
+                # a shared bundle of other machines holds another value: rewriting the shared one would leave
+                # two active shared holders that disagree there, so this machine's value goes to its overlay
+                target, rerouted = "machine", True
+                flags.append("other-machines")
+                bundle_name, route = routed or panel, "rule" if routed else "panel"
+                destination = bundles.find(bundle_name, "overlay")
+                if destination is not None and not destination.active:
+                    raise ConfigError(
+                        f"capture would write {full} into {destination.source}, which does not apply on this machine "
+                        f"({destination.inactive}); route it elsewhere with [capture.bundles] or fix the bundle header"
+                    )
             entry = KeyEntry(
-                panel, target, held.bundle.name, directory, key, text, mark, previous, tuple(flags), "profile",
-                held.key.reason,
+                panel, target, bundle_name, directory, key, text, mark, previous, tuple(flags), route,
+                "" if rerouted else held.key.reason,
             )  # fmt: skip
         else:
             routed = rules.bundle_route(full)  # (2) [capture.bundles], (3) the built-in panel file
@@ -248,7 +270,7 @@ def scan_settings(
                 "rule" if routed else "panel", "",
             )  # fmt: skip
         result.entries.append(entry)
-        if held is not None:
+        if held is not None and not rerouted:
             # identical duplicates in other bundles of the same layer must follow, or the profile would conflict
             for clash in bundles.duplicates:
                 other = clash.second

@@ -75,6 +75,39 @@ class MergeRuleTests(BundleCase):
         self.assertEqual(len(bundles.duplicates), 1)
         self.assertIn("settings/a.ini:2 and settings/b.ini:2", bundles.duplicate_warnings()[0])
 
+    def test_a_typed_comparison_turns_a_text_conflict_into_a_duplicate(self) -> None:
+        # ticket #39: `5` and `uint32 5` are one typed value; the loader has no PyGObject, the caller supplies the check
+        self.shared("a", IFACE + "volume=5\n")
+        self.shared("b", IFACE + "volume=uint32 5\n")
+        with self.assertRaises(ConfigError):
+            load_bundles(self.profile).require_valid()  # without a typed check the text differs: a conflict
+        calls: list[tuple[str, str, str, str]] = []
+
+        def typed_equal(section: str, key: str, first: str, second: str) -> bool | None:
+            calls.append((section, key, first, second))
+            return first.removeprefix("uint32 ") == second.removeprefix("uint32 ")
+
+        bundles = load_bundles(self.profile, typed_equal=typed_equal)
+        bundles.require_valid()
+        self.assertEqual((len(bundles.duplicates), len(bundles.conflicts)), (1, 0))
+        self.assertEqual(calls, [("org/gnome/desktop/interface", "volume", "5", "uint32 5")])
+        self.assertIn("duplicate key /org/gnome/desktop/interface/volume", bundles.duplicate_warnings()[0])
+
+    def test_a_typed_comparison_that_cannot_decide_leaves_the_text_verdict(self) -> None:
+        self.shared("a", IFACE + "volume=5\n")
+        self.shared("b", IFACE + "volume=6\n")
+        bundles = load_bundles(self.profile, typed_equal=lambda *_args: None)
+        self.assertEqual((len(bundles.duplicates), len(bundles.conflicts)), (0, 1))
+
+    def test_a_typed_comparison_is_not_asked_when_the_text_is_equal(self) -> None:
+        self.shared("a", IFACE + "volume=5\n")
+        self.shared("b", IFACE + "volume=5\n")
+
+        def never(*_args: str) -> bool | None:
+            raise AssertionError("same text needs no typed comparison")
+
+        self.assertEqual(len(load_bundles(self.profile, typed_equal=never).duplicates), 1)
+
     def test_two_overlay_bundles_conflict_like_two_shared_ones(self) -> None:
         self.overlay("a", IFACE + "gtk-theme='A'\n")
         self.overlay("b", IFACE + "gtk-theme='B'\n")
@@ -214,6 +247,27 @@ class ReviewFixTests(BundleCase):
         dev = (self.root / "settings/dev.ini").read_text()
         self.assertIn("# the mutter section", dev)
         self.assertIn("# tile by hand", dev)
+
+    def test_a_merge_keeps_both_reasons_the_destinations_first(self) -> None:
+        # ticket #43
+        self.shared("src", "[org/gnome/mutter]\n# from the source\nedge-tiling=false\n")
+        self.shared("dev", "[org/gnome/mutter]\n# from the destination\nedge-tiling=false\n")
+        self.run_cli("bundle-move", "dev", "org/gnome/mutter/edge-tiling", "--commit")
+        dev = (self.root / "settings/dev.ini").read_text()
+        self.assertIn("# from the destination\n# from the source\nedge-tiling=false\n", dev)
+        self.assertNotIn("edge-tiling", (self.root / "settings/src.ini").read_text())
+
+    def test_a_merge_of_the_same_reason_does_not_repeat_it(self) -> None:
+        self.shared("src", "[org/gnome/mutter]\n# tile by hand\nedge-tiling=false\n")
+        self.shared("dev", "[org/gnome/mutter]\n# tile by hand\nedge-tiling=false\n")
+        self.run_cli("bundle-move", "dev", "org/gnome/mutter/edge-tiling", "--commit")
+        self.assertEqual((self.root / "settings/dev.ini").read_text().count("# tile by hand"), 1)
+
+    def test_a_merge_never_duplicates_an_identical_section_comment(self) -> None:
+        self.shared("src", "# the mutter section\n[org/gnome/mutter]\nedge-tiling=false\n")
+        self.shared("dev", "# the mutter section\n[org/gnome/mutter]\nedge-tiling=false\n")
+        self.run_cli("bundle-move", "dev", "org/gnome/mutter/edge-tiling", "--commit")
+        self.assertEqual((self.root / "settings/dev.ini").read_text().count("# the mutter section"), 1)
 
     def test_a_destination_directory_that_escapes_the_profile_is_refused(self) -> None:
         self.shared("src", "[org/gnome/mutter]\nedge-tiling=false\n")

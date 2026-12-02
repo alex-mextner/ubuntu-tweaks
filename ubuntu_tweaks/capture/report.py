@@ -210,7 +210,7 @@ def _packages_section(doc: Document, plan: CapturePlan, verbose: bool) -> None:
     if plan.packages is not None:
         doc.heading(3, "packages.toml proposal")
         doc.lines(plan.packages_note)
-        for manager in ("apt", "snap", "flatpak"):
+        for manager in ("apt", "snap", "flatpak", "brew"):
             items = [i for i in plan.packages if i.manager == manager]
             new = [i.name for i in items if i.mark == "+"]
             doc.lines(
@@ -381,7 +381,7 @@ def _summary_section(doc: Document, plan: CapturePlan, machine: str) -> None:
     if plan.packages is not None:
         new = Counter(i.manager for i in plan.packages if i.mark == "+")
         doc.lines(
-            f"packages: {sum(new.values())} new ({new['apt']} apt, {new['snap']} snap, {new['flatpak']} flatpak), "
+            f"packages: {sum(new.values())} new ({new['apt']} apt, {new['snap']} snap, {new['flatpak']} flatpak, {new['brew']} brew), "
             f"{sum(1 for i in plan.packages if i.mark != '+')} already in the profile"
         )
     if plan.system is not None:

@@ -178,3 +178,53 @@ class CommitTests(UnitCaptureCase):
             os.path.realpath(self.home() / USER / "demo.service"),
             os.path.realpath(self.tmp / "profile/files" / USER / "demo.service"),
         )
+
+
+class EdgeCaseTests(UnitCaptureCase):
+    """Ticket #117: the four edge cases left from the review of the units section."""
+
+    def test_a_secret_only_in_the_drop_in_of_an_instance_keeps_the_instance_out(self) -> None:
+        write(self.home() / USER / "watch@.service", "[Unit]\nDescription=Watcher %i\n")
+        wants = self.home() / USER / "default.target.wants"
+        wants.mkdir(parents=True)
+        for instance in ("watch@leaky.service", "watch@fine.service"):
+            (wants / instance).symlink_to(self.home() / USER / "watch@.service")
+        write(self.home() / USER / "watch@leaky.service.d/env.conf", f"[Service]\nEnvironment=KEY={FAKE_TOKEN}\n")
+        plan, _rules = make_plan(self, only=frozenset({"units"}))
+        assert plan.units is not None
+        self.assertEqual([i.name for i in plan.units], ["watch@fine.service"])
+
+    def test_an_email_in_an_exempt_key_does_not_keep_a_unit_out_like_in_the_files_section(self) -> None:
+        self.enable("demo.service", "[Unit]\nDescription=Demo job\n[Service]\nenabled-extensions=ding@rastersoft.com\n")
+        plan, _rules = make_plan(self, only=frozenset({"units"}))
+        assert plan.units is not None
+        self.assertEqual([i.name for i in plan.units], ["demo.service"])
+
+    def test_an_email_in_another_key_still_keeps_a_unit_out(self) -> None:
+        self.enable("demo.service", "[Unit]\nDescription=Demo job\n[Service]\nEnvironment=OWNER=me@example.com\n")
+        plan, _rules = make_plan(self, only=frozenset({"units"}))
+        assert plan.units is not None
+        self.assertEqual(plan.units, [])
+
+    def test_a_control_character_in_the_description_does_not_make_the_commit_fail(self) -> None:
+        self.enable("demo.service", "[Unit]\nDescription=Demo\x01 job\x7f\n[Service]\nExecStart=/bin/true\n")
+        plan, rules = make_plan(self)
+        assert plan.units is not None
+        self.assertEqual(plan.units[0].reason, "Demo job")
+        commit_plan(plan, rules, self.home())
+        self.assertIn('"demo.service",  # Demo job', (self.tmp / "profile/units.toml").read_text(encoding="utf-8"))
+
+    def test_the_description_is_read_from_the_unit_section_only(self) -> None:
+        text = (
+            "[Service]\nDescription=wrong\nExecStart=/bin/true\n[Unit]\nDescription=right\n[Install]\nDescription=no\n"
+        )
+        self.enable("demo.service", text)
+        plan, _rules = make_plan(self)
+        assert plan.units is not None
+        self.assertEqual(plan.units[0].reason, "right")
+
+    def test_no_description_in_the_unit_section_means_no_reason(self) -> None:
+        self.enable("demo.service", "[Service]\nDescription=wrong\nExecStart=/bin/true\n")
+        plan, _rules = make_plan(self)
+        assert plan.units is not None
+        self.assertEqual(plan.units[0].reason, "")

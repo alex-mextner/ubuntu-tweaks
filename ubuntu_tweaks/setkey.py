@@ -59,6 +59,7 @@ from ubuntu_tweaks.settings import (
     format_value,
     is_satisfied,
     parse_value,
+    section_to_path,
 )
 
 from gi.repository import GLib  # noqa: E402  (ubuntu_tweaks.settings has pinned the GLib typelib version)
@@ -120,6 +121,19 @@ class SchemaIndex:
                 return ResolvedKey(schema, path, directory, key)
         names = ", ".join(schema for schema, _ in candidates)
         return Unresolved(f"no key {key} in {names}")
+
+    def typed_equal(self, section: str, key: str, first: str, second: str) -> bool | None:
+        """Whether two keyfile value texts of ``section`` / ``key`` are the same typed value (``5`` and
+        ``uint32 5``, ``1`` and ``1.0``); ``None`` when no schema key or a text that does not parse says nothing."""
+        resolved = self.resolve(section_to_path(section), key)
+        if not isinstance(resolved, ResolvedKey):
+            return None
+        try:
+            return parse_value(self.backend, resolved.schema, key, first).equal(
+                parse_value(self.backend, resolved.schema, key, second)
+            )
+        except SettingsError:
+            return None
 
 
 @dataclass(frozen=True)

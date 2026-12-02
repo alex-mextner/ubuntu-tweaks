@@ -13,7 +13,9 @@ Assumptions:
 - An edit changes the least text. New array items are appended after the last one (an existing
   order is never sorted); a new key goes after the last key of its table (a new top-level key before
   the first ``[table]``); a new table goes to the end of the file. Everything else, comments and blank
-  lines included, stays byte for byte.
+  lines included, stays byte for byte. A table whose keys are dotted (``keyboard.layout = "us"``) gets
+  the new key with the same dotted prefix; a table that is an inline table (``keyboard = { ... }``)
+  cannot take a key and is refused (``ConfigError`` naming the file and line).
 - The *reason* of an array item is its trailing ``# comment`` on the same line, else the full-line
   comment block directly above it; ``set_item_comment`` replaces whichever exists, else writes a
   trailing comment. The reason of a scalar key is the full-line comment block directly above it. An
@@ -55,6 +57,7 @@ class _Item:
 @dataclass(frozen=True)
 class _Key:
     path: tuple[str, ...]  # table path + dotted key parts
+    table_len: int  # how many leading parts of ``path`` come from the ``[table]`` header
     start: int
     value_start: int
     value_end: int
@@ -215,13 +218,13 @@ class TomlDoc:
                 raise self._fail(start, "a key has no value")
             if text[pos] in "\"'":
                 end = self._string_end(pos)
-                keys.append(_Key((*table, *path), start, pos, end, None, None))
+                keys.append(_Key((*table, *path), len(table), start, pos, end, None, None))
             elif text[pos] == "[":
                 items, close, end = self._array(pos)
-                keys.append(_Key((*table, *path), start, pos, end, items, close))
+                keys.append(_Key((*table, *path), len(table), start, pos, end, items, close))
             else:
                 end = self._scalar_end(pos, in_array=False)
-                keys.append(_Key((*table, *path), start, pos, end, None, None))
+                keys.append(_Key((*table, *path), len(table), start, pos, end, None, None))
             pos = end
         self._keys, self._headers = keys, headers
 
@@ -258,20 +261,39 @@ class TomlDoc:
 
     # ------------------------------------------------------------------ writing: values
 
+    @staticmethod
+    def _name(part: str) -> str:
+        return part if _BARE.fullmatch(part) else _quote(part)
+
+    def _refuse_inline_parent(self, table: tuple[str, ...]) -> None:
+        """A key cannot be added to an inline table (``keyboard = { layout = "us" }``): name its line."""
+        for k in self._keys:
+            if 0 < len(k.path) <= len(table) and k.path == table[: len(k.path)]:
+                raise self._fail(
+                    k.start,
+                    f"cannot add a key to {'.'.join(table)}: it is an inline table or a value here; use a [table]",
+                )
+
     def _insert_key(self, table: tuple[str, ...], key: str, rendered: str) -> None:
         """Add ``key = rendered`` at the end of ``table`` (top level: before the first ``[table]``); a
         table that does not exist yet is created at the end of the file."""
         text = self._text
         body = f"{key if _BARE.fullmatch(key) else _quote(key)} = {rendered}"
+        self._refuse_inline_parent(table)
         in_table = [k for k in self._keys if k.path[:-1] == table]
         header = next((h for h in self._headers if h.path == table), None)
         if in_table or header is not None:
+            body = f"{self._name(key)} = {rendered}"
             if in_table:
-                offset = self._line_bounds(self._line_of(in_table[-1].value_end - 1))[1]
+                last = in_table[-1]
+                dotted = "".join(f"{self._name(part)}." for part in last.path[last.table_len : -1])
+                body = dotted + body  # keep the dotted prefix the table's own keys are written with
+                offset = self._line_bounds(self._line_of(last.value_end - 1))[1]
             else:
                 offset = self._line_bounds(self._line_of(header.start))[1]  # type: ignore[union-attr]
             self._replace(offset, offset, f"\n{body}" + ("\n" if offset == len(text) else ""))
         elif not table:
+            body = f"{self._name(key)} = {rendered}"
             first = self._headers[0] if self._headers else None
             if first is not None:
                 at = self._line_bounds(self._comment_above(first.start)[0])[0]  # above the header's own comment
@@ -279,7 +301,8 @@ class TomlDoc:
             else:
                 self._replace(len(text), len(text), ("" if not text or text.endswith("\n") else "\n") + f"{body}\n")
         else:
-            names = ".".join(part if _BARE.fullmatch(part) else _quote(part) for part in table)
+            body = f"{self._name(key)} = {rendered}"
+            names = ".".join(self._name(part) for part in table)
             lead = "" if not text else ("\n" if text.endswith("\n") else "\n\n")
             self._replace(len(text), len(text), f"{lead}[{names}]\n{body}\n")
 

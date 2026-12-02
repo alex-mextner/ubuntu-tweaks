@@ -532,6 +532,33 @@ class BundleTests(SettingsPlannerCase):
             )
         )
 
+    def test_the_same_typed_value_spelled_two_ways_is_a_duplicate_not_a_conflict(self) -> None:
+        # ticket #39: `1` and `1.0` are one double, `5` and `uint32 5` one unsigned integer
+        volume = FakeSchema("org.example.vol", {"level": FakeKey("u", "0")}, path="/org/example/vol/")
+        write(
+            self.profile_root / "settings/a.ini",
+            "[org/gnome/desktop/interface]\ntext-scaling-factor=2\n[org/example/vol]\nlevel=5\n",
+        )
+        write(
+            self.profile_root / "settings/b.ini",
+            "[org/gnome/desktop/interface]\ntext-scaling-factor=2.0\n[org/example/vol]\nlevel=uint32 5\n",
+        )
+        backend = FakeBackend([*SCHEMAS, volume])
+
+        planned = sorted(a.describe().split(" =")[0] for a in planner.build(self.context(), backend))
+        self.assertEqual(planned, ["/org/example/vol/level", "/org/gnome/desktop/interface/text-scaling-factor"])
+        warnings = planner.warnings(self.context(), backend)
+        self.assertEqual(
+            sorted(line.split(":")[0] for line in warnings),
+            ["duplicate key /org/example/vol/level", "duplicate key /org/gnome/desktop/interface/text-scaling-factor"],
+        )
+
+    def test_typed_different_values_stay_a_conflict(self) -> None:
+        write(self.profile_root / "settings/a.ini", "[org/gnome/desktop/interface]\ntext-scaling-factor=1\n")
+        write(self.profile_root / "settings/b.ini", "[org/gnome/desktop/interface]\ntext-scaling-factor=1.5\n")
+        with self.assertRaises(ConfigError):
+            planner.build(self.context(), FakeBackend(SCHEMAS))
+
     def test_an_overlay_bundle_beats_a_shared_bundle_of_another_name(self) -> None:
         write(self.profile_root / "settings/a.ini", "[org/gnome/desktop/interface]\ngtk-theme='A'\n")
         write(self.profile_root / "machines/home/settings/other.ini", "[org/gnome/desktop/interface]\ngtk-theme='B'\n")

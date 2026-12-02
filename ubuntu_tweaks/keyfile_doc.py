@@ -234,10 +234,15 @@ class KeyfileDoc:
             at = len(lines)
 
     def append_section_comment(self, section: str, lines: Sequence[str]) -> None:
-        """Add ``lines`` to the end of ``section``'s own comment block (directly above its header)."""
+        """Add ``lines`` to the end of ``section``'s own comment block (directly above its header); lines the block
+        already holds are not repeated."""
         headers = self._section_headers(normalize_section(section))
         if not headers:
             raise KeyError(section)
+        present = {line.strip() for line in self._lines[headers[0].comment_start : headers[0].line]}
+        lines = [line for line in lines if line.strip() not in present or not line.strip()]
+        if not any(line.strip() for line in lines):
+            return
         self._lines[headers[0].line : headers[0].line] = list(lines)
         self._trailing_newline = True
         self._reparse()

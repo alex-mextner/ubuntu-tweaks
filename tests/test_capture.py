@@ -138,6 +138,8 @@ def fake_runner(argv: Sequence[str]) -> str | None:
         )
     if command == "flatpak":
         return "org.example.Flat\n"
+    if command == "brew":
+        return "jq\nripgrep\n"
     if command == "timedatectl":
         return "Europe/Belgrade\n"
     if command == "localectl":
@@ -591,6 +593,8 @@ class SystemScanTests(TempDirCase):
                 ("snap", "code"),
                 ("snap", "firefox"),
                 ("flatpak", "org.example.Flat"),
+                ("brew", "jq"),
+                ("brew", "ripgrep"),
             ],
         )
         self.assertEqual(
@@ -893,7 +897,7 @@ class CommitTests(TempDirCase):
         self.assertEqual(data["apt"], ["libssl-dev", "ripgrep", "tmux"])
         self.assertEqual(data["flatpak_remote"], "flathub-beta")
         self.assertIs(data["apt_update"], True)
-        self.assertEqual(data["brew"], ["ripgrep"])
+        self.assertEqual(data["brew"], ["ripgrep", "jq"])  # ripgrep is in the profile already: only jq is new
         for kept in (
             "# my notes",
             "# needed for X",
@@ -1070,7 +1074,7 @@ class ReviewRegressionTests(TempDirCase):
             fake_runner, load_rules().packages, Packages(), installer_baseline=baseline, snap_seed=seed
         )
         self.assertEqual(
-            [(i.manager, i.name) for i in items if i.manager != "flatpak"],
+            [(i.manager, i.name) for i in items if i.manager not in ("flatpak", "brew")],
             [("apt", "curl"), ("apt", "libssl-dev"), ("apt", "tmux"), ("snap", "code")],  # ripgrep: in the baseline
         )
         self.assertIn("initial-status.gz", note)
@@ -1334,6 +1338,48 @@ class ReviewFixCaptureTests(TempDirCase):
         load_bundles(Profile(self.tmp / "profile", "laptop", "flag")).require_valid()
         load_bundles(Profile(self.tmp / "profile", "testbox", "flag")).require_valid()
 
+    def test_a_changed_held_key_goes_to_the_overlay_when_an_inactive_shared_bundle_holds_another_value(self) -> None:
+        # ticket #43: rewriting the shared `mine` would leave two active shared holders with different values on `laptop`
+        write(
+            self.tmp / "profile/settings/mine.ini",
+            "[org/gnome/desktop/interface]\n# my choice\ncolor-scheme='default'\n",
+        )
+        write(
+            self.tmp / "profile/settings/laptop.ini",
+            "[ubuntu-tweak]\nmachines = [\"laptop\"]\n[org/gnome/desktop/interface]\ncolor-scheme='default'\n",
+        )
+        home = self.tmp / "home"
+        home.mkdir()
+        plan, rules = make_plan(self)
+        assert plan.settings is not None
+        found = [e for e in plan.settings.entries if e.key == "color-scheme"]
+        self.assertEqual(
+            [(e.target, e.bundle, e.mark, e.previous, e.flags) for e in found],
+            [("machine", "appearance", "~", "'default'", ("other-machines",))],
+        )
+        commit_plan(plan, rules, home)
+        self.assertIn("color-scheme='default'", (self.tmp / "profile/settings/mine.ini").read_text())
+        overlay = (self.tmp / "profile/machines/testbox/settings/appearance.ini").read_text()
+        self.assertIn("color-scheme='prefer-dark'", overlay)
+        from ubuntu_tweaks.bundles import load_bundles
+
+        for machine in ("laptop", "testbox"):
+            load_bundles(Profile(self.tmp / "profile", machine, "flag")).require_valid()
+        again, _rules = make_plan(self)
+        assert again.settings is not None
+        self.assertEqual([e.mark for e in again.settings.entries if e.key == "color-scheme"], ["="])
+
+    def test_a_changed_held_key_stays_in_its_shared_bundle_when_the_inactive_holder_has_the_same_value(self) -> None:
+        write(self.tmp / "profile/settings/mine.ini", "[org/gnome/desktop/interface]\ncolor-scheme='default'\n")
+        write(
+            self.tmp / "profile/settings/laptop.ini",
+            "[ubuntu-tweak]\nmachines = [\"laptop\"]\n[org/gnome/desktop/interface]\ncolor-scheme='prefer-dark'\n",
+        )
+        plan, _rules = make_plan(self)
+        assert plan.settings is not None
+        found = next(e for e in plan.settings.entries if e.key == "color-scheme")
+        self.assertEqual((found.target, found.bundle, found.mark), ("shared", "mine", "~"))
+
     def test_a_key_the_profile_holds_is_not_dropped_as_auto_or_state(self) -> None:
         schemas = (
             *SCHEMAS,
@@ -1385,6 +1431,21 @@ class ReviewFixCaptureTests(TempDirCase):
         bundles = load_bundles(Profile(self.tmp / "profile", "testbox", "flag"))
         bundles.require_valid()
         self.assertEqual({b.keys[0].value for b in bundles.bundles if b.name in ("a", "b")}, {"'prefer-dark'"})
+
+    def test_typed_equal_duplicates_do_not_stop_a_capture(self) -> None:
+        # ticket #39: the same sleep timeout spelled `3600` and `int32 3600` in two bundles
+        write(
+            self.tmp / "profile/settings/a.ini",
+            "[org/gnome/settings-daemon/plugins/power]\nsleep-inactive-ac-timeout=3600\n",
+        )
+        write(
+            self.tmp / "profile/settings/b.ini",
+            "[org/gnome/settings-daemon/plugins/power]\nsleep-inactive-ac-timeout=int32 3600\n",
+        )
+        plan, _rules = make_plan(self)
+        assert plan.settings is not None
+        found = [e for e in plan.settings.entries if e.key == "sleep-inactive-ac-timeout"]
+        self.assertEqual({e.mark for e in found}, {"="})
 
     def test_a_secret_in_a_value_of_a_touched_bundle_still_refuses(self) -> None:
         write(
@@ -1516,6 +1577,12 @@ class WellbeingPanelTests(unittest.TestCase):
         ):
             self.assertEqual(panel(full), "apps", full)
 
+    def test_the_calendar_week_start_belongs_to_date_time_not_the_unmapped_bucket(self) -> None:
+        # ticket #28: the real-machine preview listed org.gnome.desktop.calendar/week-start-day as unmapped
+        rule = load_rules().panel_rule("/org/gnome/desktop/calendar/week-start-day")
+        self.assertIsNotNone(rule)
+        self.assertEqual(rule.panel if rule else None, "date-time")
+
 
 class SummaryAndModesTests(CaptureRunner):
     def test_dry_run_is_the_preview_and_writes_nothing(self) -> None:
@@ -1544,7 +1611,7 @@ class SummaryAndModesTests(CaptureRunner):
             "per Settings panel",
             "not captured, per class",
             "files:",
-            "packages: 6 new (3 apt, 2 snap, 1 flatpak)",
+            "packages: 8 new (3 apt, 2 snap, 1 flatpak, 2 brew)",
             "system: 5 to write",
             "secret findings in adopted items: 0",
             "unmapped: 2",

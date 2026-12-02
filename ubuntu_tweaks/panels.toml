@@ -308,7 +308,10 @@ paths = ["/org/gnome/desktop/a11y/**", "/org/gnome/desktop/interface/toolkit-acc
 [[rule]]
 panel = "date-time"
 to = "shared"
-paths = ["/org/gnome/desktop/datetime/**", "/org/gnome/desktop/interface/clock-*", "/org/gnome/shell/world-clocks/**"]
+paths = [
+  "/org/gnome/desktop/datetime/**", "/org/gnome/desktop/calendar/**", "/org/gnome/desktop/interface/clock-*",
+  "/org/gnome/shell/world-clocks/**",
+]
 
 [[rule]]
 panel = "appearance"

@@ -98,7 +98,7 @@ def _planned_writes(plan: CapturePlan) -> list[tuple[Path, str]]:
         if new:
             data = read_toml(profile.packages_toml)
             added: dict[str, list[str]] = {}
-            for manager in ("apt", "snap", "flatpak"):
+            for manager in ("apt", "snap", "flatpak", "brew"):
                 names = [item.name for item in new if item.manager == manager]
                 if names:
                     added[manager] = names

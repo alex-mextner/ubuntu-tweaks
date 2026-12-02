@@ -76,11 +76,10 @@ def build_plan(
     wants_settings = not only or bool(panels)
     settings = None
     if wants_settings:
-        bundles = load_bundles(profile, module_enabled)
+        index = SchemaIndex(backend)
+        bundles = load_bundles(profile, module_enabled, index.typed_equal)
         bundles.require_valid()
-        settings = scan_settings(
-            backend, SchemaIndex(backend), rules, bundles, home / ".config/glib-2.0/settings/keyfile", panels
-        )
+        settings = scan_settings(backend, index, rules, bundles, home / ".config/glib-2.0/settings/keyfile", panels)
     files = scan_files(home, profile, rules) if not only or "files" in only else None
     packages, note = None, ""
     if not only or "packages" in only:
@@ -93,7 +92,9 @@ def build_plan(
         system = scan_system(run, read_toml(profile.system_toml), read_toml(profile.overlay_system_toml), keyboard_file)
     units = None
     if not only or "units" in only:
-        units = scan_units(home, profile, {skip.rel for skip in files.skipped} if files else ())
+        units = scan_units(
+            home, profile, {skip.rel for skip in files.skipped} if files else (), rules.email_exempt_keys
+        )
     return CapturePlan(profile, only, settings, files, packages, note, system, units)
 
 
