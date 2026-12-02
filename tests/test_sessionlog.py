@@ -254,6 +254,40 @@ class SessionTextTests(LogCase):
         self.assertNotIn(TOKEN[:20], log)
         self.assertNotIn(TOKEN[20:], log)
 
+    def test_a_credential_straddling_the_cut_of_a_line_without_spaces_is_masked(self) -> None:
+        def command() -> int:
+            sys.stdout.write("x" * 262144 + "https://alice:")
+            sys.stdout.write("SYNTHETIC-PASSWORD-123@example.org/\n")
+            return 0
+
+        log = self.logged(command)[3]
+
+        self.assertNotIn("alice", log)
+        self.assertNotIn("SYNTHETIC-PASSWORD-123", log)
+        self.assertIn("https://***@example.org/", log)
+
+    def test_a_token_that_begins_in_the_kept_tail_and_ends_after_the_cut_is_masked(self) -> None:
+        def command() -> int:
+            sys.stdout.write("y" * 262000 + "z" * 200 + "=" + TOKEN[:20])
+            sys.stdout.write(TOKEN[20:] + "\n")
+            return 0
+
+        log = self.logged(command)[3]
+
+        self.assertNotIn(TOKEN[:20], log)
+        self.assertNotIn(TOKEN[20:], log)
+
+    def test_a_secret_longer_than_half_the_cap_is_still_cut_so_the_line_is_logged_in_pieces(self) -> None:
+        run = "Ab1" * 100000  # one base64 run of 300000 characters: each piece is itself a long run
+
+        def command() -> int:
+            sys.stdout.write(run + "\n")
+            return 0
+
+        log = self.logged(command)[3]
+
+        self.assertNotIn("Ab1Ab1Ab1Ab1", log)
+
     def test_many_threads_writing_at_once_keep_every_line_whole(self) -> None:
         def command() -> int:
             def spam(number: int) -> None:

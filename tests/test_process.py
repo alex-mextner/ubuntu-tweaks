@@ -149,6 +149,16 @@ class StreamedOutputTests(unittest.TestCase):
         self.shown(lambda: process_module.run_streamed([sys.executable, "-c", script], last_line=last))
         self.assertEqual(last, ["https://***@example.org/"])
 
+    def test_last_line_masks_a_credential_where_a_line_without_spaces_is_cut(self) -> None:
+        script = (
+            "import sys, time; sys.stdout.write('x' * 262144 + 'https://alice:'); sys.stdout.flush(); time.sleep(0.3); "
+            "sys.stdout.write('SYNTHETIC-PASSWORD-123@example.org/\\n')"
+        )
+        last: list[str] = []
+        self.shown(lambda: process_module.run_streamed([sys.executable, "-c", script], last_line=last))
+        self.assertNotIn("SYNTHETIC-PASSWORD-123", last[0])
+        self.assertTrue(last[0].endswith("https://***@example.org/"), last[0][-60:])
+
     def test_last_line_is_what_the_session_log_shows_even_after_many_erased_lines(self) -> None:
         script = "import sys; sys.stdout.write('-----BEGIN ' + 'PRIVATE KEY-----\\n' + '\\x1b[2K\\n' * 201 + 'SYNTHETIC-KEY-FRAGMENT\\n')"
         last: list[str] = []
