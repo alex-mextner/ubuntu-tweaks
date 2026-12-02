@@ -177,6 +177,11 @@ class QueueLimitTests(GjsRunnerCase):
     def test_the_per_minute_limit_survives_disable_and_enable(self) -> None:
         self.assertEqual(self.results["filesAfterReenableBehindLimit"], 10)
 
+    def test_the_record_that_waited_behind_the_limit_is_delivered_once_after_it(self) -> None:
+        titles = self.results["titlesAfterLimitExpired"]
+        self.assertEqual(len(titles), 11)
+        self.assertEqual(titles.count("Limited 10"), 1)
+
 
 class NullUserRulesFileTests(GjsRunnerCase):
     """A user file that holds the JSON literal null exists: the rules stay observe-only, as for any unusable file."""
@@ -186,6 +191,9 @@ class NullUserRulesFileTests(GjsRunnerCase):
 
     def test_a_user_file_holding_json_null_leaves_the_shipped_rules_observe_only(self) -> None:
         self.assertEqual(self.results["dialogWithNullUserFile"], [])
+        records = self.results["recordsWithNullUserFile"]
+        self.assertEqual([(r["action"], r["title"]) for r in records], [("observe", "Foo has crashed")])
+        self.assertEqual(records[0]["rule"], "generic-error-dialog")
 
 
 if __name__ == "__main__":

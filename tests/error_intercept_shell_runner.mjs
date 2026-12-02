@@ -109,6 +109,22 @@ const countSpoolFiles = () => {
     }
 };
 
+const spoolRecords = () => {
+    const dir = GLib.build_filenamev([stateDir, 'spool']);
+    const records = [];
+    try {
+        const enumerator = Gio.File.new_for_path(dir).enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        let info;
+        while ((info = enumerator.next_file(null)) !== null) {
+            const [, bytes] = Gio.File.new_for_path(GLib.build_filenamev([dir, info.get_name()])).load_contents(null);
+            records.push(JSON.parse(decoder.decode(bytes)));
+        }
+    } catch {
+        return records;
+    }
+    return records;
+};
+
 const scenario = GLib.getenv('EI_SCENARIO') ?? 'main';
 const results = {};
 
@@ -134,6 +150,8 @@ if (scenario === 'null-rules') {
     const dialog = new FakeWindow(Meta.WindowType.DIALOG);
     appear(dialog, {title: 'Foo has crashed', wmClass: 'org.unknown.App'});
     results.dialogWithNullUserFile = [...dialog.calls];
+    pump(100);
+    results.recordsWithNullUserFile = spoolRecords();
     interceptor.stop();
     print(JSON.stringify(results));
     System.exit(0);
@@ -212,6 +230,11 @@ if (scenario.startsWith('queue-')) {
     interceptor.start();
     pump(400);
     results.filesAfterReenableBehindLimit = countSpoolFiles();
+    // once the minute is over the record that waited is delivered, once
+    const clock = interceptor._gateNow.bind(interceptor);
+    interceptor._gateNow = () => clock() + 61_000;
+    pump(400);
+    results.titlesAfterLimitExpired = titles();
     }
     interceptor.stop();
     print(JSON.stringify(results));
