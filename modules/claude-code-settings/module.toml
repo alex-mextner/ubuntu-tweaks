@@ -1,0 +1,13 @@
+description = "Claude Code keeps session history for ten years: cleanupPeriodDays = 3650 in ~/.claude/settings.json, every other key left alone"
+enabled = true
+order = 101   # after rig (100, opt-in), which also writes ~/.claude
+manual = "~/.claude/settings.json cannot be settled by the module (not a JSON object, a broken link, or a file of your dotfiles checkout without the key): the message names the problem; fix it, then run apply again"
+
+# Claude Code deletes transcripts older than cleanupPeriodDays (30 by default) on every start, which purged ~13k restored
+# sessions within minutes. User level, no root: the installer rewrites one key of one file in $HOME (spec: Claude Code settings).
+[source]
+kind = "system"
+root = false
+install = "claude-code-settings install"
+check = "claude-code-settings check"
+preview = "claude-code-settings plan"

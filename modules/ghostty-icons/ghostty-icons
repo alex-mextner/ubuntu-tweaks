@@ -1,0 +1,59 @@
+#!/usr/bin/python3 -B
+"""ghostty-icons module: the icons of a user-level Ghostty where GTK, the dock and the app grid look for them.
+
+    ghostty-icons check     exit 0 satisfied, 3 unsatisfied (read-only)
+    ghostty-icons status    the same facts, one line each
+    ghostty-icons plan      what install would change
+    ghostty-icons install   as the desktop user: copy the icons into <data home>/icons/hicolor, refresh its icon cache when it has one
+
+Options (`[modules.ghostty-icons]`, JSON in UBUNTU_TWEAK_MODULE_CONFIG): `prefix`, the unpacked Ghostty
+(default ~/.local/opt/ghostty). The target is $XDG_DATA_HOME/icons/hicolor, else ~/.local/share/icons/hicolor.
+Spec: docs/specs/ubuntu-tweak-cli.md, *Ghostty icons*.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ghostty_icons_lib import GhosttyIcons  # noqa: E402
+
+from ubuntu_tweaks.module_script import ModuleError, invoking_account, main, module_config  # noqa: E402
+from ubuntu_tweaks.process import Process  # noqa: E402
+
+
+def data_home(home: Path, env: Mapping[str, str]) -> Path:
+    configured = env.get("XDG_DATA_HOME")
+    return Path(configured) if configured else home / ".local/share"
+
+
+def prefix(home: Path, options: Mapping[str, object]) -> Path:
+    configured = options.get("prefix", "~/.local/opt/ghostty")
+    if not isinstance(configured, str) or not configured:
+        raise ModuleError("the option `prefix` must be a path")
+    path = home / configured[2:] if configured.startswith("~/") else Path(configured)
+    if not path.is_absolute():
+        raise ModuleError(f"the option `prefix` must be absolute or start with ~/: {configured}")
+    return path
+
+
+def build() -> GhosttyIcons:
+    if os.geteuid() == 0:
+        raise ModuleError("ghostty-icons installs into the desktop user's home: run it as that user, not as root")
+    home = invoking_account(os.environ).home
+    return GhosttyIcons(home, prefix(home, module_config(os.environ)), Process(), data_home(home, os.environ))
+
+
+if __name__ == "__main__":
+    try:
+        module = build()
+    except ModuleError as error:
+        sys.stderr.write(f"ghostty-icons: {error}\n")
+        sys.exit(1)
+    sys.exit(main(module, sys.argv[1:], out=sys.stdout, err=sys.stderr))

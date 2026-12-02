@@ -1,0 +1,46 @@
+#!/usr/bin/python3 -B
+"""claude-code-settings module: keep Claude Code's session retention at ten years.
+
+    claude-code-settings check     exit 0 satisfied, 3 unsatisfied (a file that needs a human is unsatisfied with a manual finding) (read-only)
+    claude-code-settings status    the same facts, one line each
+    claude-code-settings plan      what install would change
+    claude-code-settings install   as the desktop user: cleanupPeriodDays = 3650 in settings.json, every other key kept
+
+The file is `$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json` (the locations Claude Code itself reads).
+Spec: docs/specs/ubuntu-tweak-cli.md, *Claude Code settings*.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from claude_code_settings_lib import ClaudeCodeSettings  # noqa: E402
+
+from ubuntu_tweaks.module_script import ModuleError, invoking_account, main  # noqa: E402
+
+
+def config_dir(home: Path, env: Mapping[str, str]) -> Path:
+    configured = env.get("CLAUDE_CONFIG_DIR")
+    return Path(configured) if configured else home / ".claude"
+
+
+def build() -> ClaudeCodeSettings:
+    if os.geteuid() == 0:
+        raise ModuleError("claude-code-settings edits the desktop user's settings: run it as that user, not as root")
+    return ClaudeCodeSettings(config_dir(invoking_account(os.environ).home, os.environ))
+
+
+if __name__ == "__main__":
+    try:
+        module = build()
+    except ModuleError as error:
+        sys.stderr.write(f"claude-code-settings: {error}\n")
+        sys.exit(1)
+    sys.exit(main(module, sys.argv[1:], out=sys.stdout, err=sys.stderr))
