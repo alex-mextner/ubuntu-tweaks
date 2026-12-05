@@ -1,0 +1,95 @@
+{
+  "kind": "archival-snapshots-not-shipped-or-merged",
+  "project": "ubuntu-tweaks",
+  "batch": "005",
+  "sources": [
+    {
+      "id": "28925c22a9df",
+      "original_path": "/run/media/ultra/backups/home-ultra/xp/ubuntu-tweaks/.worktrees/error-intercept-journal",
+      "head": "a1ddd0b734384f0768f9cb79921d0d3fc2f5f506",
+      "files": 315,
+      "manifest": "sources/28925c22a9df/manifest.json"
+    },
+    {
+      "id": "644e7bdfbba3",
+      "original_path": "/run/media/ultra/backups/home-ultra/xp/ubuntu-tweaks/.worktrees/ei-core",
+      "head": "f208cc780467d309d23fc032d2859011c9d22827",
+      "files": 384,
+      "manifest": "sources/644e7bdfbba3/manifest.json"
+    },
+    {
+      "id": "758b35e2fdbc",
+      "original_path": "/run/media/ultra/backups/home-ultra/xp/ubuntu-tweaks/.worktrees/ut-misc-tickets",
+      "head": "10e66f9823353e9c63def61af07465e6a0ffb49e",
+      "files": 415,
+      "manifest": "sources/758b35e2fdbc/manifest.json"
+    },
+    {
+      "id": "8c1fe90741be",
+      "original_path": "/run/media/ultra/backups/home-ultra/xp/ubuntu-tweaks/.worktrees/cli-polish",
+      "head": "10e66f9823353e9c63def61af07465e6a0ffb49e",
+      "files": 640,
+      "manifest": "sources/8c1fe90741be/manifest.json"
+    },
+    {
+      "id": "df8957f77847",
+      "original_path": "/run/media/ultra/backups/home-ultra/xp/ubuntu-tweaks/.worktrees/ut-coverage-tickets",
+      "head": "10e66f9823353e9c63def61af07465e6a0ffb49e",
+      "files": 477,
+      "manifest": "sources/df8957f77847/manifest.json"
+    },
+    {
+      "id": "e9eccabe1075",
+      "original_path": "/run/media/ultra/backups/home-ultra/xp/ubuntu-tweaks/.worktrees/ut-eng-log",
+      "head": "10e66f9823353e9c63def61af07465e6a0ffb49e",
+      "files": 425,
+      "manifest": "sources/e9eccabe1075/manifest.json"
+    }
+  ],
+  "required_source_refs": {
+    "refs/wip/ubuntu-backup-20261205/head/28925c22a9df": "a1ddd0b734384f0768f9cb79921d0d3fc2f5f506",
+    "refs/wip/ubuntu-backup-20261205/head/644e7bdfbba3": "f208cc780467d309d23fc032d2859011c9d22827",
+    "refs/wip/ubuntu-backup-20261205/head/758b35e2fdbc": "10e66f9823353e9c63def61af07465e6a0ffb49e",
+    "refs/wip/ubuntu-backup-20261205/head/8c1fe90741be": "10e66f9823353e9c63def61af07465e6a0ffb49e",
+    "refs/wip/ubuntu-backup-20261205/head/df8957f77847": "10e66f9823353e9c63def61af07465e6a0ffb49e",
+    "refs/wip/ubuntu-backup-20261205/head/e9eccabe1075": "10e66f9823353e9c63def61af07465e6a0ffb49e",
+    "refs/wip/ubuntu-backup-20261205/index/28925c22a9df": "da201d03cbc91c8139832094617b288bfa699753",
+    "refs/wip/ubuntu-backup-20261205/index/644e7bdfbba3": "8780ba4c093410c368bd7dbc5ada227a1e98eec3",
+    "refs/wip/ubuntu-backup-20261205/index/758b35e2fdbc": "9d0d31eed1047056ae9f1552b52975ab2c989bf0",
+    "refs/wip/ubuntu-backup-20261205/index/8c1fe90741be": "988d98992a165b9238d36d0c681169b264c03a38",
+    "refs/wip/ubuntu-backup-20261205/index/df8957f77847": "9c414d765b9297e2a41c8d4659a67510c89eb944",
+    "refs/wip/ubuntu-backup-20261205/index/e9eccabe1075": "b0eb5c99d396b88a6867cdb2bffdd0cf66391eb8",
+    "refs/wip/ubuntu-backup-20261205/state/10e66f9823353e9c63def61af07465e6a0ffb49e": "10e66f9823353e9c63def61af07465e6a0ffb49e",
+    "refs/wip/ubuntu-backup-20261205/state/11469d66a8bced7d2b9b94b1f7051ceb1d374c2f": "11469d66a8bced7d2b9b94b1f7051ceb1d374c2f",
+    "refs/wip/ubuntu-backup-20261205/state/14ac1d4f4ec1d7a828c153e14e4398d6bf3cf784": "14ac1d4f4ec1d7a828c153e14e4398d6bf3cf784",
+    "refs/wip/ubuntu-backup-20261205/state/1ded021dc94aa6de48aa2690be64ae278f8154ae": "1ded021dc94aa6de48aa2690be64ae278f8154ae",
+    "refs/wip/ubuntu-backup-20261205/state/20f532ccca0c6f9fe8a8fa5b2cffb77ff1c373f0": "20f532ccca0c6f9fe8a8fa5b2cffb77ff1c373f0",
+    "refs/wip/ubuntu-backup-20261205/state/290822b87024c2c25eb5661be8516cc75a071649": "290822b87024c2c25eb5661be8516cc75a071649",
+    "refs/wip/ubuntu-backup-20261205/state/524510e8cc499c570ea6e28e49b42719274ca404": "524510e8cc499c570ea6e28e49b42719274ca404",
+    "refs/wip/ubuntu-backup-20261205/state/53e173588ff947ac00a26b3426da6fefe0d4abcc": "53e173588ff947ac00a26b3426da6fefe0d4abcc",
+    "refs/wip/ubuntu-backup-20261205/state/5d81934b217e79df57e28c89f43f8cb8af8e8af9": "5d81934b217e79df57e28c89f43f8cb8af8e8af9",
+    "refs/wip/ubuntu-backup-20261205/state/60ac570d8731fcbc91216a184507a9f3d573dcd0": "60ac570d8731fcbc91216a184507a9f3d573dcd0",
+    "refs/wip/ubuntu-backup-20261205/state/62eb3f7a3f1b3cfd1f2f190e2de1e7ded8da67bb": "62eb3f7a3f1b3cfd1f2f190e2de1e7ded8da67bb",
+    "refs/wip/ubuntu-backup-20261205/state/68f0d82ab62a043f4ca30ee7fe76b46850b0982a": "68f0d82ab62a043f4ca30ee7fe76b46850b0982a",
+    "refs/wip/ubuntu-backup-20261205/state/6bbf2795030bf10033366d90e981edd32b9f4032": "6bbf2795030bf10033366d90e981edd32b9f4032",
+    "refs/wip/ubuntu-backup-20261205/state/765a6fa96a174f1396300f58ea4badc376fab924": "765a6fa96a174f1396300f58ea4badc376fab924",
+    "refs/wip/ubuntu-backup-20261205/state/77c521b7811917ff1cdfb8715710f0c15ba40de8": "77c521b7811917ff1cdfb8715710f0c15ba40de8",
+    "refs/wip/ubuntu-backup-20261205/state/8dfa8f038b74e99e2b389460b90d2d78c7a3f497": "8dfa8f038b74e99e2b389460b90d2d78c7a3f497",
+    "refs/wip/ubuntu-backup-20261205/state/90c2847edaf0f2b3e43b9acc7313708ca1069792": "90c2847edaf0f2b3e43b9acc7313708ca1069792",
+    "refs/wip/ubuntu-backup-20261205/state/9dd9dfc7c05d621a63a0ab5b67505f923d7c72c2": "9dd9dfc7c05d621a63a0ab5b67505f923d7c72c2",
+    "refs/wip/ubuntu-backup-20261205/state/9f81f30031bff81855a73e384fee3bb9165edc29": "9f81f30031bff81855a73e384fee3bb9165edc29",
+    "refs/wip/ubuntu-backup-20261205/state/a1ddd0b734384f0768f9cb79921d0d3fc2f5f506": "a1ddd0b734384f0768f9cb79921d0d3fc2f5f506",
+    "refs/wip/ubuntu-backup-20261205/state/c18961adac99f051e75ece31e432791e4314f8dd": "c18961adac99f051e75ece31e432791e4314f8dd",
+    "refs/wip/ubuntu-backup-20261205/state/c1a4085783074c4c6a4e1c82e93d67627af2179c": "c1a4085783074c4c6a4e1c82e93d67627af2179c",
+    "refs/wip/ubuntu-backup-20261205/state/cff74da5eed8b6f4ffc17f23e6a0ee2657ee9830": "cff74da5eed8b6f4ffc17f23e6a0ee2657ee9830",
+    "refs/wip/ubuntu-backup-20261205/state/d5fc634f036e3d1ba13b7351eb8a0fc076263881": "d5fc634f036e3d1ba13b7351eb8a0fc076263881",
+    "refs/wip/ubuntu-backup-20261205/state/dbdfa6e78fafe353cdf65380cd3648c70ce63cc7": "dbdfa6e78fafe353cdf65380cd3648c70ce63cc7",
+    "refs/wip/ubuntu-backup-20261205/state/e6538c02004336adeca60e4b45ce1955289ae93f": "e6538c02004336adeca60e4b45ce1955289ae93f",
+    "refs/wip/ubuntu-backup-20261205/state/f02d7a4ff35086843f4c91da8e3eb050ee6e3289": "f02d7a4ff35086843f4c91da8e3eb050ee6e3289",
+    "refs/wip/ubuntu-backup-20261205/state/f1e0104eb8d69da21416ca34fdaf703419617c69": "f1e0104eb8d69da21416ca34fdaf703419617c69",
+    "refs/wip/ubuntu-backup-20261205/state/f208cc780467d309d23fc032d2859011c9d22827": "f208cc780467d309d23fc032d2859011c9d22827",
+    "refs/wip/ubuntu-backup-20261205/state/f52ecc9564f6483a7b2b1943f58d4eda04492b09": "f52ecc9564f6483a7b2b1943f58d4eda04492b09",
+    "refs/wip/ubuntu-backup-20261205/state/fe930667a984e19e8e350639f7311d0304c99eee": "fe930667a984e19e8e350639f7311d0304c99eee"
+  },
+  "collection_script_sha256": "772de66c0c123bb4aa4812baea24a670a3368a1ead12c8ed0c4ea1ec25213bbe"
+}

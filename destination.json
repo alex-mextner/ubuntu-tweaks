@@ -1,0 +1,13 @@
+{
+  "at": "2026-12-05T02:50:56.101889+00:00",
+  "canonical_project": "github.com/alex-mextner/ubuntu-tweaks",
+  "repository": "alex-mextner/archive-ubuntu-tweaks-worktrees",
+  "clone_url": "https://github.com/alex-mextner/archive-ubuntu-tweaks-worktrees.git",
+  "html_url": "https://github.com/alex-mextner/archive-ubuntu-tweaks-worktrees",
+  "private": true,
+  "owner_id": 111590326,
+  "actions_enabled": false,
+  "created_this_run": true,
+  "existing_project_private": false,
+  "log": "/tmp/ubuntu-private-destination-f8q1rc1g/execution.log"
+}
