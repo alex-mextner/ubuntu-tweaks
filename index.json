@@ -1,0 +1,20 @@
+{
+  "kind": "archival-snapshots-not-shipped-or-merged",
+  "project": "ubuntu-tweaks",
+  "batch": "003",
+  "sources": [
+    {
+      "id": "022394e3ef8e",
+      "original_path": "/run/media/ultra/backups/home-ultra/work/github-workflow-personal-20261120/ubuntu-tweaks/.worktrees/workflow-pins-20261120",
+      "head": "cb9a740eb4157d78db33e2813e2fbc0ec7694c59",
+      "files": 426,
+      "manifest": "sources/022394e3ef8e/manifest.json"
+    }
+  ],
+  "required_source_refs": {
+    "refs/wip/ubuntu-backup-20261205/head/022394e3ef8e": "cb9a740eb4157d78db33e2813e2fbc0ec7694c59",
+    "refs/wip/ubuntu-backup-20261205/index/022394e3ef8e": "b103f7b285485b332bff3ec42de7b6a240218053",
+    "refs/wip/ubuntu-backup-20261205/state/cb9a740eb4157d78db33e2813e2fbc0ec7694c59": "cb9a740eb4157d78db33e2813e2fbc0ec7694c59"
+  },
+  "collection_script_sha256": "772de66c0c123bb4aa4812baea24a670a3368a1ead12c8ed0c4ea1ec25213bbe"
+}
