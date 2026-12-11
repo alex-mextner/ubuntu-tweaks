@@ -1,0 +1,27 @@
+#!/usr/bin/python3 -B
+"""Module commands invoked by ubuntu-tweak's rootless system-module planner."""
+
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ibus_empty_surroundings import IbusEmptySurroundings  # noqa: E402
+from ubuntu_tweaks.module_script import ModuleError, invoking_account, module_config, run_cli  # noqa: E402
+
+
+def build(env: Mapping[str, str]) -> IbusEmptySurroundings:
+    if os.geteuid() == 0:
+        raise ModuleError("run this module as the desktop user, not root")
+    if module_config(env):
+        raise ModuleError("ibus-empty-surroundings takes no options")
+    account = invoking_account(env)
+    return IbusEmptySurroundings(account.home, account.uid)
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli("ibus-empty-surroundings", build, sys.argv[1:]))

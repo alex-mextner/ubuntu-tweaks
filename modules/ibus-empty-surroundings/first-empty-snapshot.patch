@@ -1,0 +1,14 @@
+--- a/bus/engineproxy.c
++++ b/bus/engineproxy.c
+@@ -54,2 +54 @@
+-    /* cached surrounding text (see also IBusEnginePrivate and
+-       IBusInputContextPrivate) */
++    /* NULL until the first client snapshot; empty text is a valid snapshot. */
+@@ -109 +107,0 @@
+-static IBusText *text_empty = NULL;
+@@ -476,3 +473,0 @@
+-    text_empty = ibus_text_new_from_static_string ("");
+-    g_object_ref_sink (text_empty);
+-
+@@ -486 +480,0 @@
+-    engine->surrounding_text = g_object_ref_sink (text_empty);

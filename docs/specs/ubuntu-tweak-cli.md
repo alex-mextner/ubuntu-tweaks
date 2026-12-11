@@ -478,6 +478,7 @@ switchable per machine with `[modules.<name>] enabled = false` in `machines/<hos
 | 8c | thumbnails in Files, the file chooser and the dock for 3D and web-development files | `thumbnailers` (86) |
 | 8d | cursor lag under load: the shell never swaps and wins CPU contention | `session-priority` (87) |
 | 8e | a desktop notification, naming the failed unit and its log line, when a plugged-in sound card has no PipeWire card of its own (opt-in; while off its retirement removes it) | `audio-health` (88) |
+| 8f | initial caret in empty GNOME text fields is forwarded to input methods (opt-in; applicable Ubuntu version only) | `ibus-empty-surroundings` (89) |
 | 9 | GNOME settings and profile files | the settings and files phases (no module order: they follow the install phases) |
 | 10 | rig (opt-in: + tmux, omp, `ctmux`) | `rig` (100) |
 
@@ -516,6 +517,7 @@ covers all of them; `tests/test_init_pipeline.py` fails when this table and a `m
 | `thumbnailers` | 86 | `system` (user level, no root) | on |
 | `session-priority` | 87 | `system` (user level, no root) | on |
 | `audio-health` | 88 | `system` (user level, no root; retires itself while off) | off |
+| `ibus-empty-surroundings` | 89 | `system` (user level, no root; retires itself while off or incompatible) | off |
 | `gsconnect` | 90 | `packages` | off |
 | `allowlockedremotedesktop` | 91 | local extension link, toggle | off |
 | `autoheal` | 95 | `base` (a user timer, never root; *Reconcile and failover*, *Self-heal*) | off |
@@ -691,6 +693,42 @@ Tests: `modules/session-priority/tests`.
 
 A user-level `system` module (`root = false`, order 88, tickets #236 and #244, **off by default**; turn it on per machine with `[modules.audio-health] enabled = true` in `profile.toml` or the machine's `machine.toml`) that sends a desktop notification when a plugged-in sound card has no PipeWire card of its own. While it is off its declared retirement removes what an earlier apply installed. Full spec: [audio-health.md](audio-health.md).
 
+### Initial caret reports (`ibus-empty-surroundings`)
+
+On Ubuntu 26.04 GNOME Wayland, IBus can discard an application's first empty caret report
+because it looks like the daemon's initial cache. Input methods that wait for an actual
+caret then refuse even an empty editable field. This workaround only fixes reports the
+application sent; it does not infer a caret when an application never sent one.
+See [issue #271](https://github.com/alex-mextner/ubuntu-tweaks/issues/271).
+
+Opt in on one machine with `[modules.ibus-empty-surroundings] enabled = true` in
+`machine.toml`. `ubuntu-tweak apply --dry-run --only ibus-empty-surroundings` previews the
+change; the owner can add `--commit` to apply. It builds only the daemon from the Ubuntu
+source pinned to the signed archive's SHA-256 entries. The build uses the listed toolchain
+packages; if they do not match, it reports the prerequisite rather than install packages
+or request sudo. No built binary is distributed in the checkout.
+
+At each load or reload, a user systemd generator adds a drop-in only when the vendor
+unit checksum still matches. When Ubuntu changes that unit, the next manager reload
+uses the vendor's own launch command unchanged. If an older definition is still
+loaded before the reload, its runtime check rejects the patched daemon and uses the
+previous stock flags. That check also selects stock in other sessions and for missing
+or modified binaries or incompatible IBus or GLib versions. Disable the module and
+apply to remove only its own files; an enabled module also retires them after an
+incompatible package or
+unit change. Conflicts are reported rather than overwritten. Apply reloads the user manager's
+unit definitions and checks that it loaded the new launch command. Retirement reloads
+the definitions without the managed override. Neither operation stops or restarts IBus.
+The running process is unchanged; the new command is used the next time the service
+starts, normally when starting a new GNOME session. No reboot is required to reload the
+definitions, including when the user manager lingers. If IBus starts for another reason
+after the reload, it uses the new command then. The stock fallback is checked at launch,
+not after a candidate crashes. On Ubuntu 26.04 amd64, the launcher accepts `ibus` and
+`libibus-1.0-5` only when both are `1.5.34~rc2-1` or both are `1.5.34~rc2-1ubuntu0.1`,
+with GLib `2.88.0-1ubuntu0.1` and the matching vendor unit. Apply builds from the
+source for the installed release. Mixed or untested versions keep stock; do not defer
+Ubuntu updates to keep this workaround enabled.
+
 ### Base modules
 
 Steps 1-4. All are `kind = "builtin"`, `phase = "base"`, enabled by default.
@@ -801,6 +839,7 @@ After doing one, run `ubuntu-tweak apply --commit` again.
 | `sudo` password | every `[sudo]` action | root actions ask on the terminal | answer the prompt of `sudo` once, up front (*Elevation*; the same password covers the whole run). Without a terminal (ssh without `-t`, an agent or a sandbox with `no_new_privs`) every user-level action still runs, the root actions are listed as the root remainder with the command to run from a normal terminal, and the exit code is 6; or use a temporary NOPASSWD sudoers file for the remote run and remove it afterwards (ticket #54) |
 | user manager unreachable, or a foreign override of a setting | `session-priority` | the module reloads the user manager and reads the kernel's cgroup files back; without a session bus (ssh without a login session, a sandbox) it cannot, and an override by another drop-in or `set-property` survives a reload | run `systemctl --user daemon-reload` from the desktop session; if a value still differs, `systemctl --user cat session.slice org.gnome.Shell@ubuntu.service` shows the overriding drop-in |
 | user manager silent while audio-health is switched off | `audio-health` | the retirement (`retire`) leaves the timer and the files alone when no user manager answers (ssh without a login session, `su`, cron): removing the units under a running timer would leave it firing at a missing script | run `ubuntu-tweak apply --commit --only audio-health` in the desktop user's own session (*Audio health*) |
+| IBus prerequisites or user manager unavailable | `ibus-empty-surroundings` | the user-level build may need Ubuntu build tools, or cannot safely replace conflicting files or reload a manager it cannot reach | resolve the reported prerequisite or conflict and run `ubuntu-tweak apply --commit --only ibus-empty-surroundings` in the desktop user's session |
 | `ssh-server` lock-out guard | `ssh-server` | `password_auth = false` with no key would lock you out | add a public key to `~/.ssh/authorized_keys` (`ssh-copy-id`) |
 | FileVault volume, or the kernel module under Secure Boot | `disks` | an encrypted APFS volume needs a password no unit can type and the module never stores; a DKMS module needs a signing key enrolled with a reboot | mount it by hand (`apfs-fuse -r <password> <device> <dir>`); or `sudo mokutil --import /var/lib/shim-signed/mok/MOK.der`, reboot, confirm; or keep the default `driver = "fuse"` (*Disks*) |
 | `agent-sub` missing | `error-intercept` | the `agent-tools` package that provides `agent-sub` comes from a repository the module does not fetch | install agent-tools, or set `[modules.error-intercept] agent_tools_dir` to its directory (*Error interception*) |

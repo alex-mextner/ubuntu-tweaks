@@ -1,0 +1,23 @@
+description = "Forward the first empty text-field snapshot to GNOME input methods on the affected Ubuntu IBus release"
+enabled = false
+order = 89
+manual = "resolve the reported conflict or prerequisite, then rerun apply in your desktop session. The next IBus start uses the new command; no manual restart is needed."
+
+[source]
+kind = "system"
+root = false
+install = "ibus-empty-surroundings install"
+check = "ibus-empty-surroundings check"
+preview = "ibus-empty-surroundings plan"
+retire = "ibus-empty-surroundings retire"
+retire_check = "ibus-empty-surroundings retire-check"
+retire_preview = "ibus-empty-surroundings retire-plan"
+
+[[coverage]]
+match = [
+  "unit:org.freedesktop.IBus.session.GNOME.service",
+  "file:~/.local/libexec/ubuntu-tweaks/ibus-empty-surroundings/ibus-daemon",
+  "file:~/.config/systemd/user-generators/90-ubuntu-tweaks-ibus-empty-surroundings",
+]
+class = "tracked"
+reason = "written by modules/ibus-empty-surroundings"

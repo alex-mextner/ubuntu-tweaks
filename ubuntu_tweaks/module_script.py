@@ -297,9 +297,9 @@ def apt_get(process: Process, *arguments: str, cwd: Path | None = None) -> None:
 
 
 def read_owned_file(path: Path, uid: int, limit: int) -> bytes:
-    """Bytes of a regular file the desktop user owns, read without following a final symlink."""
+    """Read a regular owned file; reject symlinks and FIFOs without waiting for them."""
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
         raise ModuleError(f"cannot read {path}: {error.strerror}") from error
     info = os.fstat(descriptor)
