@@ -817,6 +817,7 @@ After doing one, run `ubuntu-tweak apply --commit` again.
 | a wireplumber conf requires a module wireplumber cannot find; or a retired conf cannot go back | `wireplumber-portal-conf` | the module only retires the stray `/usr/local` xdg-desktop-portal conf; any other broken conf (`/etc`, `/usr/share`, another `/usr/local` file) is the owner's. Its retired copy is restored when the module appears, but never over a file: another file or link at the live name, or several retired copies with different bytes, wait for the owner | install the named module from a package into `/usr/lib/<arch>/wireplumber-0.5`, or remove the conf named in the output (a package's conf under `/usr/share`: mask it with an empty file of the same name in `/etc/wireplumber/wireplumber.conf.d`); for a retired copy, keep the one you want as `10-xdg-desktop-portal.conf` and remove the rest; then run `apply` again |
 | The Firefox snap while root is unavailable | `firefox-snap-absent` | `snap remove firefox` needs root; the rootless run only removes the stale launcher | `ubuntu-tweak apply --only firefox-snap-absent --commit` (as your normal user: it asks for sudo itself, so your profile is found; no `--purge`, a snapshot is kept even with automatic snapshots off; `snap saved` lists it) (*`docs/specs/firefox-snap-absent.md`*) |
 | missing `python3` | `rig`, `dotfiles` | their installers need it (it ships with Ubuntu) | `sudo apt-get install -y python3` |
+| missing physical keyboard enrollment | `stt-hold` | you choose which keyboard can trigger dictation | create the private enrollment and connect that keyboard before applying (see [STT modifier hold](#stt-modifier-hold)) |
 
 ### Finish (`finish`): the human-only steps in one command
 
@@ -1006,6 +1007,44 @@ default and switchable per machine. No other module is added until it has real c
 
 Ticket #234. `modules/wireplumber-portal-conf/` (kind `system`, root, on by default, no options, order 57). The full
 spec is `docs/specs/wireplumber-portal-conf.md`.
+
+### STT modifier hold
+
+`stt-hold` is an off-by-default root module enrolling one keyboard on one local seat for the desktop account.
+It does not manage the existing dictation shortcut. It requires systemd 253+, STT modifier socket protocol v1,
+and a physical keyboard with a unique serial and stable `-event-kbd` link in `/dev/input/by-id/`.
+
+See the [repeatable enrollment, preview and removal steps](../../README.md#stt-modifier-hold-setup).
+
+The system manager owns `/run/stt-hold/<uid>.v1.sock` and its parent. Only the enrolled UID can open
+it; one connection is served at a time. The client verifies PID 1 and UID 0 with `SO_PEERCRED` before
+accepting frames; the unprivileged helper verifies the client UID. Its activation guard rejects static
+accounts before receiving keyboard descriptors. Systemd opens the selected keyboard twice read-only,
+with independent event and state queues. Any process with the enrolled UID can connect; session membership
+is not proven. Logind gates events on the enrolled seat in a local GDM Wayland password or automatic login.
+Unprivileged status verifies the configured unit and passive socket metadata, not its process owner.
+Root apply and retirement require the manager's actual listener; the connecting client checks peer credentials.
+The root-managed `/etc/stt/hold-modifiers/<uid>` opts STT in after the listener is in place. Retire before recycling the same login and UID; from a root login an administrator can use `modules/stt-hold/provision retire` to revoke an orphaned enrollment.
+Retirement revokes the owned marker before inspecting installed units. If a listener or unit definition
+cannot be verified, the provisioner leaves it untouched and reports the conflict for an administrator.
+The helper sends only `ready`, then `begin` and `end` or `cancel` (LF-terminated ASCII).
+One Ctrl and one Alt must remain down for an observed 120 ms dwell; released queued chords are not replayed.
+A third key within the dwell suppresses the gesture; one arriving later cancels but cannot undo inserted text.
+Only the enrolled event node is read, not other nodes such as a composite keyboard's media keys.
+The keyboard remains available to the focused application. The chord must clear before rearming.
+The supported GNOME lock must update logind's `LockedHint`. A reported lock or switch invalidates
+queued input even if the same session is unlocked again by the next poll. The helper checks membership
+and lock state before processing input and emitting edges. Logind and evdev are asynchronous; the helper cannot
+atomically observe compositor lock or distinguish hardware that falsely asserts the enrolled device's serial.
+Unreported lockers are unsupported; the gate trusts logind and does not defend against a malicious enrolled UID.
+While disarmed, the helper snapshots the event descriptor to discard stale transitions. Before `begin` and during a hold it snapshots the separate state descriptor, preserving queued events. A detected missed release cancels.
+After a missed release while blocked, all-up on the separate state descriptor allows rearming.
+Do not enable this mode with a remapper or other application exclusively grabbing the enrolled event node.
+A grab can hide a full release and repress between identical key-state samples. Without taking over the
+keyboard, the helper cannot distinguish that cycle from a continuous hold or guarantee the dwell.
+Session loss, overflow and disconnect close the connection. Each activation reopens the exact enrolled link.
+Descriptor serial and seat are checked before reading; held keys cannot start a take; no keycodes leave.
+A helper exit without a final frame is a cancellation for the STT client, not a request to finalize a take.
 
 ### Profile layout
 

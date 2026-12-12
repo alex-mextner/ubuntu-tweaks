@@ -1,0 +1,877 @@
+#!/usr/bin/python3 -IB
+"""Reconcile a private keyboard enrollment through Ubuntu Tweaks' root module.
+
+The planner invokes this as the user for preview/check and only via its normal
+privileged install/retire route for system changes. The installed helper runs
+under a dedicated dynamic UID and has no enrollment-file access.
+"""
+
+import fcntl
+import hashlib
+import os
+import pwd
+import re
+import socket
+import stat
+import subprocess
+import sys
+import struct
+import time
+import tomllib
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+
+SOURCE_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SOURCE_DIR.parent.parent))
+
+from ubuntu_tweaks.module_script import Finding, Module, ModuleError, NeedsManual, invoking_account, main, write_file  # noqa: E402
+
+
+NAME = 'stt-hold'
+SOCKET = 'stt-hold.socket'
+SERVICE = 'stt-hold@.service'
+UNIT_DIR = Path('/etc/systemd/system')
+ENABLE_LINK = UNIT_DIR / 'sockets.target.wants' / SOCKET
+HELPER = Path('/opt/stt-hold/stt_hold.py')
+OWNER = Path('/etc/stt-hold.owner')
+HELPER_USER = 'stt-hold-keyboard'
+MARKERS = Path('/etc/stt/hold-modifiers')
+RUNTIME = Path('/run/stt-hold')
+RECONCILE_LOCK = Path('/run/stt-hold-provision.lock')
+RUNTIME_USERS = Path('/run/user')
+STAGED_ENROLLMENT = 'stt-hold-enrollment.toml'
+KEYBOARD_DIR = Path('/dev/input/by-id')
+MARKER = b'stt-hold-v1\n'
+VALID_KEYBOARD = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.+-]{0,199}-event-kbd', re.ASCII)
+VALID_UID = re.compile(r'[1-9][0-9]{0,9}', re.ASCII)
+VALID_SEAT = re.compile(r'seat[0-9]{1,8}', re.ASCII)
+VALID_FINGERPRINT = re.compile(r'[0-9a-f]{64}', re.ASCII)
+LIMIT = 1024
+NETLINK_HEADER = struct.Struct('=IHHII')
+UNIX_DIAG_MESSAGE = struct.Struct('=BBBBIII')
+NETLINK_ATTRIBUTE = struct.Struct('=HH')
+UNIX_DIAG_VFS = struct.Struct('=II')
+UNIX_DIAG_UID = struct.Struct('=I')
+
+
+class ProvisionError(ModuleError):
+    pass
+
+class OwnerUnreadable(ProvisionError):
+    pass
+
+
+class SavedEnrollmentUnreadable(ProvisionError):
+    pass
+
+
+
+@dataclass(frozen=True)
+class Enrollment:
+    seat: str
+    keyboard: str
+    serial_sha256: str
+    pending: bool = True
+    account_sha256: str | None = None
+
+
+def open_private(path, uid, mode, home):
+    if not path.is_absolute() or '..' in path.parts:
+        raise ProvisionError('the desktop account has an unsupported enrollment path')
+    directories = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with ExitStack() as stack:
+        cursor = os.open('/', directories)
+        stack.callback(os.close, cursor)
+        for part in path.parts[1:-1]:
+            cursor = os.open(part, directories, dir_fd=cursor)
+            stack.callback(os.close, cursor)
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=cursor)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            perms = stat.S_IMODE(info.st_mode)
+            private_enough = perms == mode if mode == 0o600 else bool(perms & 0o400) and not perms & ~mode
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or not private_enough:
+                raise ProvisionError(f'enrollment must be a regular file owned by its account with mode {mode:04o}')
+            if home is not None:
+                runtime = os.fstat(cursor)
+                if (
+                    runtime.st_uid != uid or stat.S_IMODE(runtime.st_mode) != 0o700
+                    or info.st_dev != runtime.st_dev or info.st_dev == home.stat().st_dev
+                    or info.st_nlink != 1
+                ):
+                    raise ProvisionError('stage enrollment in the private runtime directory, on a separate filesystem from home')
+            if info.st_size > LIMIT:
+                raise ProvisionError('enrollment exceeds the size limit')
+            data = stream.read(LIMIT + 1)
+    if len(data) > LIMIT:
+        raise ProvisionError('enrollment exceeds the size limit')
+    return data
+
+
+def account_fingerprint(uid):
+    return hashlib.sha256(pwd.getpwuid(uid).pw_name.encode()).hexdigest()
+
+
+def saved_enrollment():
+    return HELPER.with_name('.enrollment.toml')
+
+
+def enrollment_bytes(uid, enrollment):
+    return (
+        f'seat = "{enrollment.seat}"\nkeyboard = "{enrollment.keyboard}"\n'
+        f'serial_sha256 = "{enrollment.serial_sha256}"\naccount_sha256 = "{account_fingerprint(uid)}"\n'
+    ).encode('ascii')
+
+
+def read_enrollment(path, uid, *, home=None, account=None, saved=False):
+    saved = saved or account is not None
+    stored_account = None
+    try:
+        data = tomllib.loads(open_private(path, uid, 0o644 if saved else 0o600, home).decode('ascii'))
+    except FileNotFoundError as error:
+        raise NeedsManual('stage the private keyboard enrollment documented in the CLI spec') from error
+    except PermissionError as error:
+        if saved:
+            raise SavedEnrollmentUnreadable('saved keyboard enrollment is unreadable') from error
+        raise ProvisionError('cannot read private enrollment; check its permissions') from error
+    except (OSError, UnicodeError, RecursionError, tomllib.TOMLDecodeError) as error:
+        raise ProvisionError('cannot read private enrollment; check its directory path and TOML schema') from error
+    if saved:
+        stored_account = data.pop('account_sha256', None)
+        if not isinstance(stored_account, str) or not VALID_FINGERPRINT.fullmatch(stored_account):
+            raise ProvisionError('invalid stored keyboard enrollment account fingerprint')
+        if account is not None and stored_account != account:
+            raise ProvisionError('the stored keyboard enrollment belongs to a different login; retire it before enrolling again')
+    if set(data) != {'seat', 'keyboard', 'serial_sha256'}:
+        raise ProvisionError('enrollment must specify exactly seat, keyboard and serial_sha256')
+    seat, keyboard, fingerprint = data['seat'], data['keyboard'], data['serial_sha256']
+    if not isinstance(seat, str) or not VALID_SEAT.fullmatch(seat):
+        raise ProvisionError('enrollment requires a local seat number such as seat0')
+    if not isinstance(keyboard, str) or not VALID_KEYBOARD.fullmatch(keyboard):
+        raise ProvisionError('enrollment requires one literal supported by-id keyboard basename')
+    if not isinstance(fingerprint, str) or not VALID_FINGERPRINT.fullmatch(fingerprint):
+        raise ProvisionError('enrollment requires the SHA-256 fingerprint of the physical keyboard serial')
+    return Enrollment(seat, keyboard, fingerprint, pending=not saved, account_sha256=stored_account)
+
+
+def render_units(uid, enrollment):
+    if (
+        not 0 < uid < 2**32 - 1 or not VALID_SEAT.fullmatch(enrollment.seat)
+        or not VALID_KEYBOARD.fullmatch(enrollment.keyboard) or not VALID_FINGERPRINT.fullmatch(enrollment.serial_sha256)
+    ):
+        raise ProvisionError('invalid enrollment for unit generation')
+    account = enrollment.account_sha256 or account_fingerprint(uid)
+    socket_unit = f'''[Unit]
+Description=STT modifier hold listener
+
+[Socket]
+ListenStream=/run/stt-hold/{uid}.v1.sock
+Accept=yes
+MaxConnections=1
+SocketUser={uid}
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+'''
+    service_unit = f'''[Unit]
+Description=STT modifier hold connection
+BindsTo=stt-hold.socket
+After=stt-hold.socket
+CollectMode=inactive-or-failed
+ConditionPathExists=/etc/stt/hold-modifiers/{uid}
+
+[Service]
+ExecCondition=/usr/bin/python3 -I -B {HELPER} --dynamic-user {HELPER_USER}
+ExecStart=/usr/bin/python3 -I -B {HELPER} {uid} {enrollment.seat} {enrollment.serial_sha256} {account}
+OpenFile={KEYBOARD_DIR / enrollment.keyboard}:keyboard:read-only
+OpenFile={KEYBOARD_DIR / enrollment.keyboard}:state:read-only
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+DynamicUser=yes
+User={HELPER_USER}
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
+SystemCallArchitectures=native
+UMask=0077
+'''
+    return {SOCKET: socket_unit.encode('ascii'), SERVICE: service_unit.encode('ascii')}
+
+
+def system_command(program, *args):
+    try:
+        return subprocess.run(
+            ['/usr/bin/' + program, *args], capture_output=True, text=True, check=False, timeout=15,
+            env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'},
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ProvisionError(f'{program} could not finish the requested operation') from error
+
+
+def helper_account_available():
+    return not system_command('python3', '-IB', str(SOURCE_DIR / HELPER.name), '--account-free', HELPER_USER).returncode
+
+
+def systemctl(*args):
+    result = system_command('systemctl', '--system', *args)
+    if result.returncode:
+        raise ProvisionError(f'systemctl {args[0]} failed (exit {result.returncode})')
+
+
+def trusted_directory(path, *, create=False):
+    for directory in (*reversed(path.parents), path):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            if not create:
+                raise
+            directory.mkdir(mode=0o755)
+            directory.chmod(0o755)
+            info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ProvisionError('a system directory is not root-owned and non-writable by other users')
+        if not info.st_mode & 0o001:
+            raise ProvisionError('a system directory is not searchable by the enrolled account and helper')
+
+
+def check_keyboard(enrollment):
+    try:
+        trusted_directory(KEYBOARD_DIR)
+        path = KEYBOARD_DIR / enrollment.keyboard
+        link = path.lstat()
+        if not stat.S_ISLNK(link.st_mode) or link.st_uid != 0:
+            raise ProvisionError('enrolled device is not a root-managed stable keyboard link')
+        resolved = path.resolve(strict=True)
+        info = resolved.lstat()
+        if (
+            resolved.parent != KEYBOARD_DIR.parent or not re.fullmatch(r'event[0-9]+', resolved.name)
+            or not stat.S_ISCHR(info.st_mode) or info.st_uid != 0 or os.major(info.st_rdev) != 13
+        ):
+            raise ProvisionError('enrolled link does not resolve to an input event device')
+    except FileNotFoundError as error:
+        raise NeedsManual('connect the enrolled physical keyboard before applying') from error
+    props = system_command('udevadm', 'info', '--query=property', '--name', str(resolved))
+    if props.returncode:
+        raise ProvisionError('udev could not identify the enrolled keyboard')
+    fields = dict(line.split('=', 1) for line in props.stdout.splitlines() if '=' in line)
+    devpath = fields.get('DEVPATH', '')
+    serial = fields.get('ID_SERIAL_SHORT')
+    if (
+        fields.get('ID_INPUT_KEYBOARD') != '1' or fields.get('ID_SEAT', 'seat0') != enrollment.seat
+        or not serial or hashlib.sha256(serial.encode()).hexdigest() != enrollment.serial_sha256
+        or not devpath.startswith('/devices/') or devpath.startswith('/devices/virtual/')
+        or str(path) not in fields.get('DEVLINKS', '').split() or path.resolve() != resolved
+    ):
+        raise ProvisionError('udev did not confirm this physical keyboard on the enrolled seat')
+    sysfs = Path('/sys') / devpath.lstrip('/')
+    try:
+        keys = (sysfs.parent / 'capabilities/key').read_text(encoding='ascii')
+        kernel_serial = (sysfs.parent / 'uniq').read_text(encoding='utf-8').rstrip('\n')
+    except (OSError, UnicodeError) as error:
+        raise ProvisionError('cannot verify enrolled keyboard capabilities') from error
+    if kernel_serial != serial:
+        raise ProvisionError('enrolled device must expose its serial through the kernel input descriptor')
+    if not supports_chord(keys):
+        raise ProvisionError('enrolled device must support ordinary keys, Ctrl and Alt')
+
+
+def supports_chord(words):
+    # The kernel prints the highest native word first, without zero padding.
+    bits = 0
+    width = struct.calcsize('@L') * 8
+    try:
+        for word in words.split():
+            bits = (bits << width) | int(word, 16)
+    except ValueError:
+        return False
+    # SYNC: the inherited FD requires the same A, Ctrl and Alt capabilities.
+    return bool(bits & (1 << 30) and bits & ((1 << 29) | (1 << 97)) and bits & ((1 << 56) | (1 << 100)))
+
+
+@contextmanager
+def reconciliation_lock():
+    trusted_directory(RECONCILE_LOCK.parent)
+    fd = os.open(RECONCILE_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+            raise ProvisionError('reconciliation lock must be a private root-owned file')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ProvisionError('another stt-hold reconciliation is in progress; retry once it exits') from error
+        yield
+    finally:
+        os.close(fd)
+
+
+def matches(path, expected):
+    try:
+        info = path.lstat()
+        return (
+            stat.S_ISREG(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o644
+            and info.st_size == len(expected) and path.read_bytes() == expected
+        )
+    except FileNotFoundError:
+        return False
+
+
+def safe_directories(*paths):
+    try:
+        for path in paths:
+            trusted_directory(path)
+    except (FileNotFoundError, ProvisionError):
+        return False
+    return True
+
+
+def marker_paths():
+    return sorted(path for path in MARKERS.glob('*') if VALID_UID.fullmatch(path.name))
+
+
+def unix_diag_attributes(packet, start, end):
+    while start + NETLINK_ATTRIBUTE.size <= end:
+        size, kind = NETLINK_ATTRIBUTE.unpack_from(packet, start)
+        if size < NETLINK_ATTRIBUTE.size or start + size > end:
+            return
+        yield kind, packet[start + NETLINK_ATTRIBUTE.size : start + size]
+        start += (size + 3) & ~3
+
+
+def listener_credentials_match(client, pid, uid):
+    peer_pid, peer_uid, _ = struct.unpack('=iII', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    return (peer_pid, peer_uid) == (pid, uid)
+
+
+def expected_listener(path, pid=1, uid=0):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(0.1)
+        try:
+            client.connect(os.fspath(path))
+        except (FileNotFoundError, ConnectionRefusedError):
+            return False
+        return listener_credentials_match(client, pid, uid)
+
+def process_has_socket(pid, inode):
+    with os.scandir(f'/proc/{pid}/fd') as descriptors:
+        target = f'socket:[{inode}]'
+        for fd in descriptors:
+            try:
+                if os.readlink(fd.path) == target:
+                    return True
+            except FileNotFoundError:
+                continue
+    return False
+
+
+def listening_socket_path(path, info, listener_uid=0, listener_pid=1, *, require_process=True):
+    # A connect probe would contend for the only STT slot during status checks.
+    # Match both the bound filesystem node and an actual manager descriptor.
+    netlink_sock_diag, sock_diag_by_family, dump_request = 4, 20, 0x301
+    listen_state, show_name_vfs_uid = 10, 0x43
+    request = struct.pack('=BBHIIIII', socket.AF_UNIX, 0, 0, 1 << listen_state, 0, show_name_vfs_uid, 0, 0)
+    dev = os.major(info.st_dev) << 20 | os.minor(info.st_dev)
+    expected = {
+        0: os.fsencode(path) + b'\0',
+        1: UNIX_DIAG_VFS.pack(info.st_ino & 0xffffffff, dev),
+        7: UNIX_DIAG_UID.pack(listener_uid),
+    }
+    deadline = time.monotonic() + 1
+    try:
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, netlink_sock_diag) as diag:
+            diag.settimeout(1)
+            diag.connect((0, 0))
+            diag.send(NETLINK_HEADER.pack(NETLINK_HEADER.size + len(request), sock_diag_by_family, dump_request, 1, 0)
+                      + request)
+            while (remaining := deadline - time.monotonic()) > 0:
+                diag.settimeout(remaining)
+                packet, _, flags, sender = diag.recvmsg(65536)
+                if flags & socket.MSG_TRUNC or sender != (0, 0):
+                    raise OSError('incomplete kernel socket diagnostics')
+                start = 0
+                while start + NETLINK_HEADER.size <= len(packet):
+                    size, kind, reply_flags, seq, _ = NETLINK_HEADER.unpack_from(packet, start)
+                    data = start + NETLINK_HEADER.size
+                    attributes = data + UNIX_DIAG_MESSAGE.size
+                    end = start + size
+                    if seq != 1 or reply_flags & 0x10 or not data <= end <= len(packet):
+                        raise OSError('interrupted kernel socket diagnostics')
+                    if kind == 3 and end >= data + 4 and struct.unpack_from('=i', packet, data)[0] == 0:
+                        return False
+                    if kind != sock_diag_by_family or end < attributes:
+                        raise OSError('invalid kernel socket diagnostics')
+                    family, sock_type, state, _, inode, *_ = UNIX_DIAG_MESSAGE.unpack_from(packet, data)
+                    if (family, sock_type, state) == (socket.AF_UNIX, socket.SOCK_STREAM, listen_state):
+                        values = dict(unix_diag_attributes(packet, attributes, end))
+                        if all(values.get(key) == value for key, value in expected.items()):
+                            return not require_process or process_has_socket(listener_pid, inode)
+                    start += (size + 3) & ~3
+    except OSError as error:
+        raise ProvisionError('could not verify the live listener without connecting') from error
+    raise ProvisionError('timed out verifying the live listener without connecting')
+
+
+def scoped_socket_node(uid, info):
+    return stat.S_ISSOCK(info.st_mode) and info.st_uid == uid and info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600
+
+
+def marker_directory_readable():
+    try:
+        return bool(MARKERS.lstat().st_mode & 0o004)
+    except FileNotFoundError:
+        return False
+
+
+def socket_matches(uid):
+    try:
+        trusted_directory(RUNTIME)
+        path = RUNTIME / f'{uid}.v1.sock'
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return scoped_socket_node(uid, info) and listening_socket_path(path, info, require_process=os.geteuid() == 0)
+
+
+def owner_record():
+    path = OWNER
+    try:
+        info = path.lstat()
+        trusted_directory(path.parent)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or not 2 <= info.st_size <= 11:
+            raise ProvisionError('invalid durable enrollment owner')
+        uid = path.read_text(encoding='ascii').rstrip('\n')
+    except PermissionError as error:
+        raise OwnerUnreadable('durable enrollment owner is unreadable') from error
+    except FileNotFoundError:
+        return None
+    if not VALID_UID.fullmatch(uid):
+        raise ProvisionError('invalid durable enrollment owner')
+    return uid
+
+
+def another_owner(uid):
+    owner = owner_record()
+    return owner is not None and owner != str(uid)
+
+
+def check_enrollment_owner(uid):
+    if another_owner(uid):
+        raise ProvisionError('the existing desktop enrollment must be retired by its owner first')
+
+
+    if any(path.name != str(uid) for path in marker_paths()):
+        raise ProvisionError('conflicting numeric opt-in marker; restore the original ownership state before reconciling')
+
+def require_owned_fragments(uid, enrollment=None):
+    paths = {name: UNIT_DIR / name for name in (SOCKET, SERVICE)}
+    if not any(os.path.lexists(path) for path in paths.values()):
+        return
+    try:
+        durable = read_enrollment(saved_enrollment(), 0, saved=True)
+    except NeedsManual:
+        durable = None
+    for candidate in (durable, enrollment):
+        if candidate is not None:
+            expected = render_units(uid, candidate)
+            if all(
+                not os.path.lexists(path) or matches(path, expected[name])
+                for name, path in paths.items()
+            ):
+                return
+    raise NeedsManual('installed systemd fragments differ from the enrollment; no listener or helper was stopped')
+
+
+def require_owned_runtime_socket(uid, running):
+    node = RUNTIME / f'{uid}.v1.sock'
+    if os.path.lexists(node) and (SOCKET not in running or not socket_matches(uid)):
+        raise NeedsManual('resolve the conflicting runtime socket before modifying the scoped installation')
+
+
+
+def manager_properties(names):
+    result = system_command(
+        'systemctl', '--system', 'show',
+        '--property=Id,Names,FragmentPath,DropInPaths,NeedDaemonReload,LoadState,PropagatesStopTo,BoundBy,ConsistsOf,RequiredBy',
+        *names,
+    )
+    if result.returncode:
+        return {}
+    blocks = [
+        dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+        for block in result.stdout.strip().split('\n\n')
+    ]
+    return {values.get('Id'): values for values in blocks}
+
+
+def managed_unit(name, values, *, instances=(), inactive=False):
+    unit = SOCKET if name == SOCKET else SERVICE
+    return (
+        values.get('FragmentPath') == str(UNIT_DIR / unit)
+        and values.get('DropInPaths') == ''
+        and values.get('Names') == name
+        and values.get('NeedDaemonReload') == 'no'
+        and all(values.get(prop) == '' for prop in ('PropagatesStopTo', 'ConsistsOf', 'RequiredBy'))
+        and values.get('BoundBy') is not None
+        and set(values['BoundBy'].split()) <= (set(instances) if unit == SOCKET else set())
+        and (values.get('LoadState') == 'loaded' or (inactive and values.get('LoadState') == 'bad-setting'))
+    )
+
+
+def instance_overrides_absent():
+    result = system_command('systemctl', '--system', 'show', '--property=UnitPath', '--value')
+    roots = result.stdout.split()
+    if result.returncode or not roots or not all(Path(root).is_absolute() for root in roots):
+        raise ProvisionError('cannot verify systemd unit search paths')
+    for root in roots:
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name != SERVICE and name.startswith('stt-hold@') and name.endswith(('.service', '.service.d')):
+                        return False
+                    if name.endswith(('.service', '.socket')) and name not in {SOCKET, SERVICE} and entry.is_symlink():
+                        if Path(entry.path).resolve(strict=False).name in {SOCKET, SERVICE}:
+                            return False
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise ProvisionError('cannot verify instance-specific systemd overrides') from error
+    return True
+
+
+def manager_uses_units():
+    if not instance_overrides_absent():
+        return False
+    try:
+        running = verified_runtime(True)
+    except ProvisionError:
+        return False
+    names = (SOCKET, 'stt-hold@provision-check.service')
+    units = manager_properties(names)
+    return all(managed_unit(name, units.get(name, {}), instances=running) for name in names)
+
+
+def verified_runtime(owned):
+    result = system_command(
+        'systemctl', '--system', 'list-units', '--all', '--no-legend', '--plain', SOCKET, 'stt-hold@*.service',
+    )
+    if result.returncode:
+        raise ProvisionError('cannot determine listener and helper state; no installed files were removed')
+    names = {SOCKET, 'stt-hold@provision-check.service'}
+    running = []
+    for line in result.stdout.splitlines():
+        columns = line.split()
+        if not columns:
+            continue
+        name = columns[0]
+        if len(columns) < 4 or (name != SOCKET and not re.fullmatch(r'stt-hold@.+\.service', name)):
+            raise ProvisionError('unexpected systemd runtime state; no installed files were removed')
+        names.add(name)
+        if columns[2] not in {'inactive', 'failed'}:
+            running.append(name)
+    units = manager_properties(sorted(names))
+    for name in names:
+        values = units.get(name, {})
+        if name not in running and (
+            values.get('LoadState') == 'not-found' and values.get('FragmentPath') == '' and values.get('DropInPaths') == ''
+        ):
+            continue
+        if not owned or not managed_unit(name, values, instances=running, inactive=name not in running):
+            raise ProvisionError('unowned or unverifiable systemd unit; no listener or helper was stopped')
+    return running
+
+
+def stop_runtime(running):
+    if running:
+        systemctl('stop', *running)
+
+
+def units_current():
+    try:
+        persistent = ENABLE_LINK.is_symlink() and ENABLE_LINK.lstat().st_uid == 0 and ENABLE_LINK.resolve() == UNIT_DIR / SOCKET
+    except FileNotFoundError:
+        return False
+    return (
+        persistent and system_command('systemctl', '--system', 'is-active', '--quiet', SOCKET).returncode == 0
+        and manager_uses_units()
+    )
+
+
+def check_enable_link():
+    if os.path.lexists(ENABLE_LINK) and (
+        not ENABLE_LINK.is_symlink() or ENABLE_LINK.lstat().st_uid != 0 or ENABLE_LINK.resolve() != UNIT_DIR / SOCKET
+    ):
+        raise ProvisionError('conflicting persistent socket enablement; resolve it before applying')
+
+
+def keyboard_finding(enrollment):
+    try:
+        check_keyboard(enrollment)
+    except (NeedsManual, ProvisionError) as error:
+        return Finding(False, 'enrolled keyboard identity and seat', str(error), manual=True)
+    return Finding(True, 'enrolled keyboard identity and seat')
+
+
+class ScopedHold(Module):
+    name = NAME
+
+    def enrollment(self):
+        account = invoking_account(os.environ)
+        if account.uid <= 0:
+            raise ProvisionError('run Ubuntu Tweaks as the enrolled desktop user, not root')
+        saved = None
+        if owner_record() == str(account.uid):
+            try:
+                saved = read_enrollment(saved_enrollment(), 0, account=account_fingerprint(account.uid))
+            except NeedsManual:
+                pass
+        staged = RUNTIME_USERS / str(account.uid) / STAGED_ENROLLMENT
+        try:
+            return account.uid, read_enrollment(staged, account.uid, home=account.home)
+        except NeedsManual:
+            if saved is None:
+                raise
+            return account.uid, saved
+
+    def files(self, uid, enrollment):
+        return {
+            HELPER: (SOURCE_DIR / HELPER.name).read_bytes(),
+            **{UNIT_DIR / name: data for name, data in render_units(uid, enrollment).items()},
+        }
+
+    def findings(self):
+        try:
+            uid, enrollment = self.enrollment()
+        except OwnerUnreadable as error:
+            return [Finding(False, 'readable durable enrollment owner', str(error))]
+        except SavedEnrollmentUnreadable as error:
+            return [Finding(False, 'readable saved keyboard enrollment', str(error))]
+        except (NeedsManual, ProvisionError) as error:
+            return [Finding(False, 'private enrollment', str(error), manual=True)]
+        return self.installation_findings(uid, enrollment)
+
+    def installation_findings(self, uid, enrollment, files=None):
+        keyboard = keyboard_finding(enrollment)
+        if not safe_directories(HELPER.parent, UNIT_DIR, MARKERS, ENABLE_LINK.parent):
+            return [keyboard, Finding(False, 'root-owned, searchable system paths')]
+        if not marker_directory_readable():
+            return [keyboard, Finding(False, 'readable opt-in marker directory')]
+        if files is None:
+            files = self.files(uid, enrollment)
+        identity = helper_account_available()
+        try:
+            label = 'enabled, owner-only UNIX socket' if os.geteuid() == 0 else 'configured owner-only UNIX listener'
+            listener = Finding(units_current() and socket_matches(uid), label)
+        except ProvisionError as error:
+            if os.geteuid() == 0:
+                raise
+            listener = Finding(False, 'enabled, owner-only UNIX socket', str(error), manual=True)
+        return [
+            keyboard,
+            Finding(identity, 'dedicated dynamic helper identity', manual=not identity),
+            Finding(matches(OWNER, f'{uid}\n'.encode('ascii')), 'enrollment owner'),
+            Finding(matches(saved_enrollment(), enrollment_bytes(uid, enrollment)), 'saved keyboard enrollment'),
+            Finding(all(matches(path, data) for path, data in files.items()), 'installed scoped helper and system units'),
+            listener,
+            Finding(marker_paths() == [MARKERS / str(uid)] and matches(MARKERS / str(uid), MARKER), 'root opt-in marker'),
+        ]
+
+    def plan(self):
+        try:
+            _, enrollment = self.enrollment()
+        except (NeedsManual, ProvisionError) as error:
+            return [str(error)]
+        keyboard = keyboard_finding(enrollment)
+        if not keyboard.ok:
+            return [keyboard.line()]
+        return ['Validate the private keyboard enrollment; reconcile the sandboxed helper and owner-only system socket.',
+                'Publish the opt-in marker only after the socket has the expected owner and mode.']
+
+    def apply(self):
+        if os.geteuid():
+            raise ProvisionError('Ubuntu Tweaks must run the installation through its sudo step')
+        with reconciliation_lock():
+            self.reconcile()
+
+    def reconcile(self):
+        uid, enrollment = self.enrollment()
+        check_enrollment_owner(uid)
+        owned = owner_record() is not None
+        if not owned and any(
+            os.path.lexists(path) for path in (
+                HELPER, saved_enrollment(), UNIT_DIR / SOCKET, UNIT_DIR / SERVICE, ENABLE_LINK, MARKERS / str(uid),
+            )
+        ):
+            raise ProvisionError('unowned stt-hold files already exist; reconcile only after an administrator resolves the conflict')
+        if not helper_account_available():
+            if owned and os.path.lexists(MARKERS):
+                trusted_directory(MARKERS)
+                (MARKERS / str(uid)).unlink(missing_ok=True)
+            raise NeedsManual('the reserved keyboard helper account already exists or is unverifiable; resolve it before applying')
+        version = system_command('systemctl', '--system', 'show', '--property=Version', '--value')
+        match = re.match(r'([0-9]+)(?=[.\s-]|$)', version.stdout)
+        if version.returncode or match is None or int(match[1]) < 253:
+            raise ProvisionError('the running systemd manager must be 253 or newer with OpenFile')
+        if ENABLE_LINK.parent.exists() or ENABLE_LINK.parent.is_symlink():
+            trusted_directory(ENABLE_LINK.parent)
+        check_enable_link()
+        if os.path.lexists(MARKERS):
+            trusted_directory(MARKERS)
+            if not marker_directory_readable():
+                raise ProvisionError('opt-in marker directory must be readable by the enrolled account')
+        files = self.files(uid, enrollment)
+        if RUNTIME.exists() or RUNTIME.is_symlink():
+            trusted_directory(RUNTIME)
+        if all(finding.ok for finding in self.installation_findings(uid, enrollment, files)):
+            return
+        if owned:
+            (MARKERS / str(uid)).unlink(missing_ok=True)
+        check_keyboard(enrollment)
+        if not instance_overrides_absent():
+            raise ProvisionError('systemd has conflicting helper instance overrides; no listener or helper was stopped')
+        for directory in (HELPER.parent, UNIT_DIR):
+            if os.path.lexists(directory):
+                trusted_directory(directory)
+        require_owned_fragments(uid, enrollment)
+        running = verified_runtime(owned)
+        require_owned_runtime_socket(uid, running)
+        for directory in (HELPER.parent, UNIT_DIR, MARKERS):
+            trusted_directory(directory, create=True)
+        if not matches(OWNER, f'{uid}\n'.encode('ascii')):
+            trusted_directory(OWNER.parent)
+            write_file(OWNER, f'{uid}\n')
+        (MARKERS / str(uid)).unlink(missing_ok=True)
+        self.require_same_enrollment(uid, enrollment)
+        if not os.path.lexists(saved_enrollment()):
+            write_file(saved_enrollment(), enrollment_bytes(uid, enrollment))
+        stop_runtime(running)
+        for path, data in files.items():
+            if not matches(path, data):
+                write_file(path, data)
+        systemctl('daemon-reload')
+        if not manager_uses_units():
+            raise ProvisionError('systemd has conflicting overrides or stale unit state for the scoped helper')
+        self.require_same_enrollment(uid, enrollment)
+        was_enabled = ENABLE_LINK.is_symlink()
+        try:
+            if not was_enabled:
+                ENABLE_LINK.parent.mkdir(parents=True, exist_ok=True)
+                trusted_directory(ENABLE_LINK.parent)
+                ENABLE_LINK.symlink_to(UNIT_DIR / SOCKET)
+                systemctl('daemon-reload')
+            systemctl('start', SOCKET)
+            if not units_current() or not socket_matches(uid) or not expected_listener(RUNTIME / f'{uid}.v1.sock'):
+                raise ProvisionError('the system socket does not satisfy the enrollment')
+            self.require_same_enrollment(uid, enrollment)
+            durable = enrollment_bytes(uid, enrollment)
+            if not matches(saved_enrollment(), durable):
+                write_file(saved_enrollment(), durable)
+            write_file(MARKERS / str(uid), MARKER)
+        except (NeedsManual, ProvisionError, OSError):
+            try:
+                require_owned_fragments(uid, enrollment)
+                running = verified_runtime(True)
+                require_owned_runtime_socket(uid, running)
+                stop_runtime(running)
+            finally:
+                if not was_enabled and os.path.lexists(ENABLE_LINK):
+                    check_enable_link()
+                    ENABLE_LINK.unlink()
+                    systemctl('daemon-reload')
+            raise
+
+    def require_same_enrollment(self, uid, enrollment):
+        if self.enrollment() != (uid, enrollment):
+            raise ProvisionError('private enrollment changed; inspect it before applying again')
+
+    def retirement_uid(self):
+        owner = owner_record()
+        caller = invoking_account(os.environ).uid
+        return int(owner) if owner is not None and (caller == 0 or str(caller) == owner) else None
+
+    def orphaned_enrollment(self):
+        if owner_record() is not None or not os.path.lexists(MARKERS):
+            return None
+        caller = invoking_account(os.environ).uid
+        if not safe_directories(MARKERS) or (os.path.lexists(MARKERS / str(caller)) if caller else marker_paths()):
+            return 'restore the verified root-owned owner record or have an administrator identify and revoke the orphaned enrollment'
+        return None
+
+    def retired_findings(self):
+        try:
+            uid = self.retirement_uid()
+        except OwnerUnreadable as error:
+            return [Finding(False, 'readable durable enrollment owner', str(error))]
+        if uid is None:
+            if conflict := self.orphaned_enrollment():
+                return [Finding(False, 'missing durable enrollment owner record', conflict, manual=True)]
+            return [Finding(True, 'no installation owned by this desktop account')]
+        installed = (HELPER, saved_enrollment(), UNIT_DIR / SOCKET, UNIT_DIR / SERVICE, ENABLE_LINK)
+        return [Finding(not any(path.exists() or path.is_symlink() for path in installed), 'scoped units and helper absent'),
+                Finding(not (RUNTIME.exists() or RUNTIME.is_symlink()), 'runtime directory absent'),
+                Finding(not marker_paths() and owner_record() is None, 'opt-in and owner records absent')]
+
+    def retire_plan(self):
+        return ['Remove the opt-in marker, stop the owned socket and connections, and remove the scoped files.']
+
+    def retire(self):
+        if os.geteuid():
+            raise ProvisionError('Ubuntu Tweaks must run retirement through its sudo step')
+        with reconciliation_lock():
+            self.remove_installation()
+
+    def remove_installation(self):
+        uid = self.retirement_uid()
+        if uid is None:
+            if conflict := self.orphaned_enrollment():
+                raise NeedsManual(conflict)
+            return
+        if MARKERS.exists() or MARKERS.is_symlink():
+            trusted_directory(MARKERS)
+        (MARKERS / str(uid)).unlink(missing_ok=True)
+        for directory in (HELPER.parent, UNIT_DIR, ENABLE_LINK.parent, RUNTIME):
+            if directory.exists() or directory.is_symlink():
+                trusted_directory(directory)
+        check_enable_link()
+        if not instance_overrides_absent():
+            raise NeedsManual('systemd has conflicting helper instance overrides; no listener or helper was stopped')
+        require_owned_fragments(uid)
+        running = verified_runtime(True)
+        require_owned_runtime_socket(uid, running)
+        stop_runtime(running)
+        if RUNTIME.exists():
+            node = RUNTIME / f'{uid}.v1.sock'
+            if os.path.lexists(node):
+                raise NeedsManual('resolve the conflicting runtime socket before removing the enrollment owner record')
+            if not any(RUNTIME.iterdir()):
+                RUNTIME.rmdir()
+        for path in (ENABLE_LINK, UNIT_DIR / SOCKET, UNIT_DIR / SERVICE, HELPER, saved_enrollment()):
+            path.unlink(missing_ok=True)
+        systemctl('daemon-reload')
+        OWNER.unlink(missing_ok=True)
+        if HELPER.parent.is_dir() and not any(HELPER.parent.iterdir()):
+            HELPER.parent.rmdir()
+        if MARKERS.is_dir() and not any(MARKERS.iterdir()):
+            MARKERS.rmdir()
+
+
+if __name__ == '__main__':
+    sys.exit(main(ScopedHold(), sys.argv[1:], out=sys.stdout, err=sys.stderr))
