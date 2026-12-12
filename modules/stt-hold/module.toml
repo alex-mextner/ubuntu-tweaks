@@ -1,0 +1,20 @@
+description = "Opt-in Ctrl+Alt hold for STT on an enrolled physical keyboard and unlocked local Wayland seat"
+enabled = false
+manual = "stage the keyboard selection in the private runtime directory described in the CLI specification and connect the device"
+
+[source]
+kind = "system"
+install = "provision install"
+check = "provision check"
+preview = "provision plan"
+retire = "provision retire"
+retire_check = "provision retire-check"
+retire_preview = "provision retire-plan"
+
+[deps]
+apt = ["libudev1", "python3-gi"]
+
+[[coverage]]
+match = ["etc:/etc/systemd/system/stt-hold.socket", "etc:/etc/systemd/system/stt-hold@.service", "etc:/opt/stt-hold"]
+class = "tracked"
+reason = "the stt-hold module reconciles the system socket, scoped helper, saved enrollment, and per-user opt-in marker"

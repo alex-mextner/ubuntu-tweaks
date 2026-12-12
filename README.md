@@ -101,6 +101,30 @@ module per step, in this `order`: `base-tools` 10, `zsh` 11, `clipboard` 20, `gi
 100 (+ tmux, omp, ctmux) (spec: *Init pipeline*; switch one off with
 `[modules.<name>] enabled = false` in `machine.toml`).
 
+`stt-hold` is off by default and enables the Ctrl+Alt hold gesture through explicit private keyboard enrollment.
+
+#### STT modifier hold setup
+
+The [modifier protocol and security contract](docs/specs/ubuntu-tweak-cli.md#stt-modifier-hold) applies
+to the local, unlocked Wayland gesture.
+
+For first setup or a keyboard change, put a desktop-account-owned regular file at
+`/run/user/$(id -u)/stt-hold-enrollment.toml`, mode `0600`, with `seat = "seat0"`,
+`keyboard = "<exact by-id basename>"` and `serial_sha256`. Stage this file in the account's
+private runtime filesystem, not in the home directory or dotfiles profile.
+Compute the fingerprint from the chosen device's udev `ID_SERIAL_SHORT` value without a trailing newline:
+`udevadm info -q property -n "$keyboard_path" | sed -n 's/^ID_SERIAL_SHORT=//p' | tr -d '\n' | sha256sum`.
+The device's kernel input `uniq` serial must match the udev value exactly; a keyboard that exposes
+only a normalized or different serial is not supported.
+The systemd unit exposes the selected path, seat and fingerprint as local machine metadata.
+Do not publish the staged selection or generated unit.
+Enable `[modules.stt-hold]` with `enabled = true` in the private machine profile and preview
+`ubuntu-tweak --only stt-hold apply --dry-run`. The owner runs `ubuntu-tweak --only stt-hold apply --commit`
+to reconcile the files and start the system socket. Apply saves the selection outside your home, in a
+root-owned local enrollment bound to your login. After a successful apply, remove the staged file; a
+later apply uses the saved selection without requiring staging again. Set `enabled = false` and
+reconcile to revoke the opt-in and remove its listener, helper, and saved enrollment.
+
 **Your dotfiles repository comes first.** `dotfiles` clones it right after `git` and `gh`, and the plan links its
 shell rc files (`.zprofile`, `.zshrc`, `.profile` at the repository root) into `$HOME`; a real file already there is
 backed up first, and a name your profile's `files/` links wins. `shell-rc` only creates a minimal `~/.zprofile` /
