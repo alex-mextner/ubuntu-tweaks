@@ -322,7 +322,7 @@ class AnisetteUrlTests(PrepareCase):
 class CredentialTests(PrepareCase):
     """A URL may carry user info or a token: it must reach neither a command line nor the output."""
 
-    SECRET_URL = "https://alice:s3cret@anisette.example/v1?token=abc"
+    SECRET_URL = "https://alice:s3cret@anisette.example/v1?token=abc"  # topology-ok
 
     def run_prepare(self, probes):
         runner = FakeRunner(probes=probes, unit_env=f'"PASSWORDS_APP_ANISETTE_URL={self.SECRET_URL}"')
@@ -363,9 +363,9 @@ class CredentialTests(PrepareCase):
 class ScrubTests(PrepareCase):
     def test_a_normalised_url_in_an_error_is_scrubbed_too(self) -> None:
         # the installed client strips the trailing slash before it quotes the URL
-        url = "https://alice:s3cret@anisette.example/v1/?token=abc"
+        url = "https://alice:s3cret@anisette.example/v1/?token=abc"  # topology-ok
         failure = (
-            "AnisetteError: Could not get anisette data from https://alice:s3cret@anisette.example/v1?token=abc: x"
+            "AnisetteError: Could not get anisette data from https://alice:s3cret@anisette.example/v1?token=abc: x"  # topology-ok
         )
         runner = FakeRunner(probes=[failure], unit_env=f'"PASSWORDS_APP_ANISETTE_URL={url}"')
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -375,8 +375,8 @@ class ScrubTests(PrepareCase):
         self.assertIn("https://anisette.example/v1", out.getvalue())
 
     def test_dollar_signs_in_systemds_escaping_come_back_unchanged(self) -> None:
-        runner = FakeRunner(unit_env='"PASSWORDS_APP_ANISETTE_URL=https://u:pa\\$ss@anisette.example/v1?t=a\\$b"')
-        self.assertEqual(finish.daemon_anisette_url(runner), "https://u:pa$ss@anisette.example/v1?t=a$b")
+        runner = FakeRunner(unit_env='"PASSWORDS_APP_ANISETTE_URL=https://u:pa\\$ss@anisette.example/v1?t=a\\$b"')  # topology-ok
+        self.assertEqual(finish.daemon_anisette_url(runner), "https://u:pa$ss@anisette.example/v1?t=a$b")  # topology-ok
 
     def test_the_second_probe_uses_the_url_the_restarted_daemon_has(self) -> None:
         class Switching(FakeRunner):

@@ -471,7 +471,7 @@ u1 = "Ubuntu One"
 [keys."org.gnome.DejaDup.Google"]
 "folder" = { ru = "Резервные копии на Google Drive: папка." }
 
-[keys."org.gnome.DejaDup.Local"]
+[keys."org.gnome.DejaDup.Local"]  # topology-ok
 "folder" = { ru = "Резервные копии на этом компьютере: папка назначения." }
 
 [keys."org.gnome.evolution-data-server"]

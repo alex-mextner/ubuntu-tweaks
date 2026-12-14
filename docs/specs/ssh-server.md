@@ -37,7 +37,7 @@ already there**: a machine's own `sshd_config.d` is its business (this machine's
 default (port 22, every address, `Include` of the drop-in directory), so with no configuration the
 module writes none; it installs the package and enables and starts the service.
 
-*The boot failure it fixes.* With `ListenAddress 100.74.26.95` and Port 2223 in a drop-in, sshd
+*The boot failure it fixes.* With `ListenAddress 100.64.0.20` and Port 2223 in a drop-in, sshd
 starts before `tailscaled` has created the address, exits 255 (`Cannot assign requested address`) and
 `ssh.service` stays failed, because the unit says `RestartPreventExitStatus=255`. The fix is a
 systemd drop-in, not a change to sshd:

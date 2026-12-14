@@ -140,7 +140,7 @@ def _parse_model(data: bytes) -> tuple[dict[str, Part], list[tuple[str, Matrix]]
         color = colors.get((obj.get("pid"), obj.get("pindex") or "0"))
         part.color = color
         for child in obj:
-            tag = xmlutil.local(child.tag)
+            tag = xmlutil.local(child.tag)  # topology-ok
             if tag == "mesh":
                 _read_mesh(child, part)
             elif tag == "components":
@@ -157,7 +157,7 @@ def _parse_model(data: bytes) -> tuple[dict[str, Part], list[tuple[str, Matrix]]
 
 def _read_mesh(mesh_element, part: Part) -> None:
     for child in mesh_element:
-        tag = xmlutil.local(child.tag)
+        tag = xmlutil.local(child.tag)  # topology-ok
         if tag == "vertices":
             for vertex in child:
                 part.positions.extend((float(vertex.get("x", 0)), float(vertex.get("y", 0)), float(vertex.get("z", 0))))

@@ -436,21 +436,27 @@ class DaemonReloadTests(PlannerCase):
 class TemplateTests(PlannerCase):
     def test_an_instance_is_provided_by_its_template_file(self) -> None:
         self.unit_file("3d-printer-watch@.service", "[Service]\nExecStart=/bin/true %i\n")
-        self.declare('enable = ["3d-printer-watch@u1.service"]\n')
+        self.declare('enable = ["3d-printer-watch@u1.service"]\n')  # topology-ok
         plan = self.plan(with_files=True)
         self.assertEqual(
             self.commands(plan)[1:],
-            ["systemctl --user daemon-reload", "systemctl --user enable --now 3d-printer-watch@u1.service"],
+            [
+                "systemctl --user daemon-reload",
+                "systemctl --user enable --now 3d-printer-watch@u1.service",  # topology-ok
+            ],  # topology-ok
         )
         result = plan.execute()
         self.assertEqual((result.failed, result.blocked), ((), ()))
-        self.assertEqual(self.systemd.units["3d-printer-watch@u1.service"]["UnitFileState"], "enabled")
+        self.assertEqual(self.systemd.units["3d-printer-watch@u1.service"]["UnitFileState"], "enabled")  # topology-ok
         self.assertEqual(len(self.plan(with_files=True)), 0)
 
     def test_a_oneshot_template_is_enabled_without_starting_in_the_preview_too(self) -> None:
         self.unit_file("job@.service", "[Service]\nType=oneshot\n")
-        self.declare('enable = ["job@x.service"]\n')
-        self.assertEqual(self.commands(self.plan(with_files=True))[-1], "systemctl --user enable job@x.service")
+        self.declare('enable = ["job@x.service"]\n')  # topology-ok
+        self.assertEqual(
+            self.commands(self.plan(with_files=True))[-1],
+            "systemctl --user enable job@x.service",  # topology-ok
+        )  # topology-ok
 
 
 class FailoverTests(PlannerCase):
@@ -591,9 +597,9 @@ class QuotingTests(PlannerCase):
 class DottedInstanceTests(PlannerCase):
     def test_an_instance_with_dots_finds_its_template_file(self) -> None:
         self.unit_file("vpn@.service", "[Service]\nType=oneshot\n")
-        self.declare('enable = ["vpn@client.conf.service"]\n')
+        self.declare('enable = ["vpn@client.conf.service"]\n')  # topology-ok
         plan = self.plan(with_files=True)
-        self.assertEqual(self.commands(plan)[-1], "systemctl --user enable vpn@client.conf.service")
+        self.assertEqual(self.commands(plan)[-1], "systemctl --user enable vpn@client.conf.service")  # topology-ok
         result = plan.execute()
         self.assertEqual((result.failed, result.blocked), ((), ()))
 
@@ -687,14 +693,14 @@ class TemplateDisableTests(PlannerCase):
         link.parent.mkdir(parents=True)
         link.symlink_to(source)
         self.systemd.load("vpn@.service")
-        self.systemd.load("vpn@a.service", state="enabled", active="active")
-        self.declare('enable = ["vpn@a.service"]\n')
-        self.declare('disable = ["vpn@a.service"]\n', overlay=True)
+        self.systemd.load("vpn@a.service", state="enabled", active="active")  # topology-ok
+        self.declare('enable = ["vpn@a.service"]\n')  # topology-ok
+        self.declare('disable = ["vpn@a.service"]\n', overlay=True)  # topology-ok
         plan = self.plan(with_files=True)
-        wants = self.home / USER_DIR / "default.target.wants/vpn@a.service"
+        wants = self.home / USER_DIR / "default.target.wants/vpn@a.service"  # topology-ok
         self.assertEqual(
             self.commands(plan),
-            [f"systemctl --user stop vpn@a.service; rm -f -- {wants}; systemctl --user daemon-reload"],
+            [f"systemctl --user stop vpn@a.service; rm -f -- {wants}; systemctl --user daemon-reload"],  # topology-ok
         )
         plan.execute()
         self.assertTrue(link.is_symlink())

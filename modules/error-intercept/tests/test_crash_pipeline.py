@@ -144,8 +144,8 @@ class SanitizeTest(Case):
     def test_credentials_inside_urls_are_masked(self):
         for url in (
             "redis://default:dbpass123@127.0.0.1:6379",
-            "postgresql://app:s3cret%40x@db.local/prod",
-            "https://ghtoken123@github.com/org/repo.git",
+            "postgresql://app:s3cret%40x@db.example.com/prod",
+            "https://ghtoken123@github.com/org/repo.git",  # topology-ok
         ):
             masked = mask(f"run {url} now")
             for leak in ("dbpass123", "s3cret", "ghtoken123"):

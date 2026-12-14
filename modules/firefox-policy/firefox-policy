@@ -40,14 +40,14 @@ from ubuntu_tweaks.module_script import (  # noqa: E402
 )
 from ubuntu_tweaks.process import Process  # noqa: E402
 
-EXTENSION_ID = "passwords-app@alex-mextner.github.io"
+EXTENSION_ID = "passwords-app@alex-mextner.github.io"  # topology-ok
 POLICIES = "etc/firefox/policies/policies.json"
 EXTENSIONS_DIR = "etc/firefox/extensions"
 SNAP_PLUG = "firefox:etc-firefox"
-HELPER_ID = "credentialsd-helper@iinuwa.xyz"
+HELPER_ID = "credentialsd-helper@iinuwa.xyz"  # topology-ok
 HELPER_URL = (
     "https://github.com/linux-credentials/credentialsd/releases/download/v0.3.1/"
-    "credentialsd-helper@iinuwa.xyz-0.2.0.xpi"
+    "credentialsd-helper@iinuwa.xyz-0.2.0.xpi"  # topology-ok
 )
 OPTIONS = {"credentialsd_helper"}
 STAGED_XPI = "passwords-app.xpi"  # written by the firefox module

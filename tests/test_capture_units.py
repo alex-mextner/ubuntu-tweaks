@@ -80,10 +80,10 @@ class ProposalTests(UnitCaptureCase):
         write(self.home() / USER / "watch@.service", "[Unit]\nDescription=Watcher %i\n")
         wants = self.home() / USER / "default.target.wants"
         wants.mkdir(parents=True)
-        (wants / "watch@u1.service").symlink_to(self.home() / USER / "watch@.service")
+        (wants / "watch@u1.service").symlink_to(self.home() / USER / "watch@.service")  # topology-ok
         plan, _rules = make_plan(self)
         assert plan.units is not None
-        self.assertEqual([(i.name, i.reason) for i in plan.units], [("watch@u1.service", "Watcher %i")])
+        self.assertEqual([(i.name, i.reason) for i in plan.units], [("watch@u1.service", "Watcher %i")])  # topology-ok
 
     def test_what_units_toml_already_holds_is_equal_and_what_it_disables_is_left_out(self) -> None:
         self.enable("a.service")

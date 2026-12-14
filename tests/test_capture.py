@@ -107,7 +107,7 @@ def seeded_backend() -> FakeBackend:
     backend.set_user("org.gnome.desktop.interface", None, "show-battery-percentage", "true")
     backend.set_user("org.gnome.desktop.background", None, "picture-uri", "'file:///home/me/Pictures/wall.jpg'")
     backend.set_user("org.gnome.settings-daemon.plugins.power", None, "sleep-inactive-ac-timeout", "3600")
-    backend.set_user("org.gnome.shell", None, "enabled-extensions", "['ding@rastersoft.com']")
+    backend.set_user("org.gnome.shell", None, "enabled-extensions", "['ding@rastersoft.com']")  # topology-ok
     backend.set_user("org.gnome.shell", None, "app-picker-layout", "'x'")
     backend.set_user("org.gnome.Ptyxis", None, "window-size", "(100, 200)")
     backend.set_user("org.example.App", None, "contact", "'someone@example.com'")
@@ -208,10 +208,10 @@ class SecretScanTests(unittest.TestCase):
             "api-token": FAKE_TOKEN,
             "jwt": "eyJ" + "hbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0" + "." + "abcdefghijk",
             "email": "me@example.com",
-            "url-credentials": "https://user:hunter2@host.example/x",
+            "url-credentials": "https://user:hunter2@host.example/x",  # topology-ok
             "hex-run": "d" * 40,
             "base64-run": "Ab3" * 15,
-            "lan-ip": "192.168.1.20",
+            "lan-ip": "192.168.1.20",  # topology-ok
         }
         for kind, sample in samples.items():
             self.assertIn(kind, self.kinds(sample), kind)
@@ -233,7 +233,7 @@ class SecretScanTests(unittest.TestCase):
         self.assertEqual(scan_text("Exec=/opt/MyApp2/bin/Launcher/run/x/y/z-app-startup\n"), ())
 
     def test_lan_ip_is_an_identity_flag_and_public_ip_is_clean(self) -> None:
-        self.assertEqual({f.cls for f in scan_value("10.0.0.5")}, {"identity"})
+        self.assertEqual({f.cls for f in scan_value("10.0.0.5")}, {"identity"})  # topology-ok
         self.assertEqual(scan_value("8.8.8.8"), ())
 
     def test_findings_never_carry_the_matched_text(self) -> None:
@@ -243,10 +243,12 @@ class SecretScanTests(unittest.TestCase):
         self.assertEqual([f.line for f in scan_text("a\nb = me@example.com")], [2])
 
     def test_extension_uuids_are_exempt_only_for_listed_keys(self) -> None:
-        text = "enabled-extensions=['ding@rastersoft.com']"
+        text = "enabled-extensions=['ding@rastersoft.com']"  # topology-ok
         self.assertEqual(scan_text(text, exempt_email_keys=["enabled-extensions"]), ())
         self.assertEqual({f.kind for f in scan_text(text)}, {"email"})
-        self.assertTrue(scan_text("other=['ding@rastersoft.com']", exempt_email_keys=["enabled-extensions"]))
+        self.assertTrue(
+            scan_text("other=['ding@rastersoft.com']", exempt_email_keys=["enabled-extensions"])  # topology-ok
+        )  # topology-ok
 
     def test_key_names_lists_names_not_values(self) -> None:
         names = key_names(
@@ -618,7 +620,7 @@ class FilesScanTests(TempDirCase):
         write(home / ".config/monitors.xml", "<monitors/>\n")
         write(
             home / ".config/glib-2.0/settings/keyfile",
-            "[org/gnome/shell]\nenabled-extensions=['ding@rastersoft.com']\n",
+            "[org/gnome/shell]\nenabled-extensions=['ding@rastersoft.com']\n",  # topology-ok
         )
         write(home / ".config/autostart/a.desktop", "[Desktop Entry]\nName=A\n")
         write(home / ".config/htop/htoprc", "color_scheme=0\n")

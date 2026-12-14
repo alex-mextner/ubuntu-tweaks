@@ -282,3 +282,12 @@ Everything is a setting: open the extension's *Settings* in the Extensions app.
 gnome-extensions disable <uuid>
 rm -r ~/.local/share/gnome-shell/extensions/<uuid>
 ```
+
+## Private-topology check
+
+`scripts/check-private-topology.sh` (run in CI by `.github/workflows/private-topology.yml`) fails when a tracked file
+contains a private or tailnet IP address, a `*.local` or tailnet host name, a MAC address or an e-mail address. Real
+machine names go in an untracked local denylist, `~/.config/private-topology/denylist.txt` (one regular expression per
+line), which the script picks up automatically. Use placeholders (`<server-lan-ip>`, `<tailnet-host>`) in docs and
+tests; a line that is generic on purpose carries a `topology-ok` marker, a whole file with such content is listed in
+`.private-topology-allow` with a comment that says why.

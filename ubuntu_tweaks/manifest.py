@@ -319,7 +319,7 @@ def _profile_source(source: Source, directory: Path, reader: _Reader) -> Source:
     to the module, so its path is made absolute (the engine resolves relative ones against its own checkout)."""
     if source.kind is SourceKind.SUBMODULE:
         raise reader.fail("a profile module cannot be a git submodule of the engine; use kind local or system")
-    if source.kind is SourceKind.LOCAL and source.path is not None:
+    if source.kind is SourceKind.LOCAL and source.path is not None:  # topology-ok
         return replace(source, path=str(directory / source.path))
     return source
 
@@ -333,7 +333,7 @@ def _parse_source(reader: _Reader) -> Source:
     except ValueError:
         valid = ", ".join(kind.value for kind in SourceKind)
         raise reader.fail(f"unknown source kind {kind_text!r}; valid kinds: {valid}") from None
-    if kind in (SourceKind.SUBMODULE, SourceKind.LOCAL):
+    if kind in (SourceKind.SUBMODULE, SourceKind.LOCAL):  # topology-ok
         reader.only("kind", "path")
         path = reader.required_string("path")
         _relative_path(reader, path, "path")
@@ -371,7 +371,7 @@ def _parse_extension(reader: _Reader, kind: SourceKind) -> ExtensionSpec:
     spec = ExtensionSpec(
         enable=reader.strings("enable"), conflicts=reader.strings("conflicts"), retire=reader.strings("retire")
     )
-    if spec.enable and kind in (SourceKind.SUBMODULE, SourceKind.LOCAL):
+    if spec.enable and kind in (SourceKind.SUBMODULE, SourceKind.LOCAL):  # topology-ok
         raise reader.fail("'enable' is for builtin modules; a submodule or local module's uuid is its metadata.json's")
     for uuid in (*spec.enable, *spec.conflicts, *spec.retire):
         if "/" in uuid or uuid in {".", ".."}:
@@ -611,7 +611,7 @@ def parse_manifest(name: str, text: str, directory: Path, origin: Origin = "engi
         source = _profile_source(source, directory, root)
 
     extension_reader = root.sub("extension")
-    has_code = source.kind in (SourceKind.SUBMODULE, SourceKind.LOCAL)
+    has_code = source.kind in (SourceKind.SUBMODULE, SourceKind.LOCAL)  # topology-ok
     if extension_reader is not None and not has_code and source.kind is not SourceKind.BUILTIN:
         raise root.fail(f"[extension] is only for submodule, local and builtin modules, not {source.kind.value}")
     settings = tuple(_parse_settings(item, source.kind) for item in root.array("settings"))

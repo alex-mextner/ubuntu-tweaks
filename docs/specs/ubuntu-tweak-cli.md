@@ -11,7 +11,7 @@ as any behavior change.
    субмодули думаю и сделай ubuntu-tweak init (cli) и другие команды чтобы все легко было
    установить на новой системе, настроить, обновить на существующией. напимер сюда же док,
    я его переименовал в hyperdock, обзор приложений и окон текущего приложения и тд.
-   возможно стоит сделать реконциляцию как в http://git.hyperide.ai/ultrabricks/rig-cli»
+   возможно стоит сделать реконциляцию как в <git-host>/ultrabricks/rig-cli»
 2. «Обзор приложений это встроенная функция убунту, а окна вроде начаты в omp сессии про
    док, надо поставить задачу потом все поселить под зонтиком» — the app grid is GNOME's
    own; the per-app window overview is hyperdock's `AppSpread`
@@ -38,7 +38,7 @@ as any behavior change.
    подобная концепция, кажется packages называется» — answered by `capture --dry-run` with a
    SUMMARY block, the changed-only rule and the `auto` skip class, reasons as comments, and
    *bundles* (see *Settings bundles*).
-9. «открой мне на ubuntu-pc на ultra по ssh tailscale в наглядном виде все настройки с пояснениями на
+9. «открой мне на <host-1> на ultra по ssh tailscale в наглядном виде все настройки с пояснениями на
    русском и значений. и доделай все. и настрой чтобы ubuntu-tweaks так же устанавливал и включел ssh
    сервер при инициализации и док и синхронизацию паролей. и rig опционально и .files, и rig должен все
    по возможности активировать и настройки rig должне переноситься (я начинал это делать, проверь по
@@ -65,7 +65,7 @@ as any behavior change.
     *Optional modules: rig, dotfiles*.
 12. «а еще нужно чтобы ставились эти твики для файрфокса: - https://github.com/alex-mextner/firefox-passkey-qr — установщик passkey-qr. Перед каждым шагом он спрашивает
    подтверждение. Если Bluetooth на ПК нет, а HA найден, он сам ставит мост. Если Bluetooth есть, этот шаг пропускается.» — the `firefox-passkey-qr` module (see *Service modules*).
-13. «когда все доделаешь начни применение на ubuntu-pc, попутно доработай все что пойдет не так чтобы когда я буду новые свои машины настривать все прошло как по маслу в одну команду» — `init` is one command on a fresh machine (`scripts/bootstrap.sh`), its manual leftovers are printed at the end (see *Init pipeline*, *Manual steps*); the apply on `ubuntu-pc` follows the integrated release.
+13. «когда все доделаешь начни применение на <host-1>, попутно доработай все что пойдет не так чтобы когда я буду новые свои машины настривать все прошло как по маслу в одну команду» — `init` is one command on a fresh machine (`scripts/bootstrap.sh`), its manual leftovers are printed at the end (see *Init pipeline*, *Manual steps*); the apply on `<host-1>` follows the integrated release.
 14. «Важно, Ubuntu-tweaks это OSS проект а не мой личный приватный. Он не должен Хардкодить мои ник имя ссылки,
     .files и тп. Он должен искать через gh .files или dotfiles и сам устанавливать
 
@@ -2503,7 +2503,7 @@ too); one table per disk, named by you:
 
 ```toml
 [modules.disks.mounts.mac-backups]
-uuid = "fcbf521d-af6b-463d-9959-d25f686b3379"   # exactly one of uuid | label | partuuid (blkid / lsblk -f)
+uuid = "00000000-0000-4000-8000-0000000000a1"   # exactly one of uuid | label | partuuid (blkid / lsblk -f)
 fstype = "apfs"                                  # ext2/3/4 xfs btrfs f2fs exfat vfat ntfs hfsplus udf iso9660 apfs
 description = "MacBook backups (USB, APFS)"      # the comment above the fstab line
 # optional, with their defaults:
@@ -2535,7 +2535,7 @@ Facts, in the order `status` prints them (per disk unless noted):
    failure (the entry is `nofail`, so the machine boots without it);
 3. the managed block of `/etc/fstab`: `# BEGIN ubuntu-tweaks disks` ... `# END ubuntu-tweaks disks`, **text-equal to the generated
    block, comments included** (a changed `description`, `options` or driver is drift and is rewritten; a hand-edited comment
-   inside the block too), e.g. `/dev/disk/by-uuid/fcbf521d-... /mnt/mac-backups fuse.apfs-fuse
+   inside the block too), e.g. `/dev/disk/by-uuid/00000000-... /mnt/mac-backups fuse.apfs-fuse
    ro,allow_other,uid=1000,gid=1000,nosuid,nodev,nofail,x-systemd.automount,x-systemd.device-timeout=10s 0 0`; the block lists
    no disk the profile does not declare (a removed declaration removes its line, and the block when it was the last); no other
    line of the file uses the same device or mount point (a `manual` fact naming the line numbers);
@@ -2589,7 +2589,7 @@ Apple's volumes: nothing here needs to change them, and a write bug would destro
 invalid config (`apfs-fuse cannot write`). A FileVault-encrypted volume is detected with `apfsutil` (`FileVault: Yes`) and
 ends as `needs manual` (exit 10) after the entry is written: the module never stores or asks for a password.
 
-`apfs-fuse` shows the volume root as the directory `root` (and a `private-dir`): the `backups` volume of `ubuntu-pc` is
+`apfs-fuse` shows the volume root as the directory `root` (and a `private-dir`): the `backups` volume of `<host-1>` is
 `/mnt/mac-backups/root/...`; the kernel module shows the volume root itself.
 
 **Capture.** The `disk` adapter of the coverage scanner (`ubuntu_tweaks/adapters/disks.py`) lists the block devices that
@@ -2750,7 +2750,7 @@ with the apt pin and a copy of the snap profile, optionally removing the snap, (
 (4) `credentialsd` and a patched `xdg-desktop-portal` built from source into `/usr/local`, (5) the
 native-messaging link and the Mozilla-signed `credentialsd-helper` add-on. **Step 3 is the installer's own
 logic**: a local adapter (`/sys/class/bluetooth/hci*`) or an existing virtual one → nothing to do; none but a
-reachable Home Assistant (`$HA_URL`, `homeassistant.local`, tailscale peers on :8123) → it installs
+reachable Home Assistant (`$HA_URL`, the Home Assistant mDNS name, tailscale peers on :8123) → it installs
 `ha-ble-vhci` as a user service with `/dev/vhci` access; neither → it asks for a USB dongle. The module
 never decides this. Verified by running the real installer's `--dry-run --yes install` here: with the
 machine's `hci0` the step prints `local adapter(s) found: hci0 - nothing to do`; with an empty
@@ -2762,7 +2762,7 @@ machine's `hci0` the step prints `local adapter(s) found: hci0 - nothing to do`;
   ```toml
   [modules.firefox-passkey-qr]
   enabled = true
-  # ha_url = "http://100.x.y.z:8123"   # only when the lookup (homeassistant.local, tailscale peers) must not be used
+  # ha_url = "http://100.x.y.z:8123"   # only when the lookup (the Home Assistant mDNS name, tailscale peers) must not be used
   # remove_snap = true                  # also remove the Firefox snap once the deb works (default: keep it)
   ```
 
@@ -2772,7 +2772,7 @@ machine's `hci0` the step prints `local adapter(s) found: hci0 - nothing to do`;
   ```
 
   The installer's package, build and install steps were run on a stock Ubuntu 26.04.1 root in an unprivileged
-  `bwrap` (no systemd session); the session-bound steps were verified on `ubuntu-pc`.
+  `bwrap` (no systemd session); the session-bound steps were verified on `<host-1>`.
 - *Preview*: the module's `plan` is the installer's `--dry-run` output (every command, `sudo` marked, the
   token never printed), indented under the action.
 - *Run*: only through the installer's own bypass: `passkey-qr --yes [--remove-snap] install`

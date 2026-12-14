@@ -1,0 +1,15 @@
+# Range-classification vectors: the CGNAT and ULA prefixes tailscale uses, RFC 1918 and public examples. No address of a real host.
+modules/ssh-server/tests/test_ssh_server.py
+# The module spec names the two fixed tailscale address ranges it matches.
+docs/specs/ssh-server.md
+# GNOME Shell extension uuids, systemd template-instance names and Firefox extension ids are written name@domain
+# but are identifiers, not mailboxes; these files quote them as fixtures, expected output or documentation.
+README.md
+docs/specs/mac-dock.md
+docs/specs/memguard.md
+docs/specs/ubuntu-tweak-cli.md
+tests/golden/*.txt
+tests/test_manifest.py
+modules/firefox-policy/tests/test_firefox_policy.py
+# Vendored upstream extension (GPL-2.0-or-later): carries its public author's copyright line and uuid unchanged.
+gnome-extensions/allowlockedremotedesktop@kamens.us/**

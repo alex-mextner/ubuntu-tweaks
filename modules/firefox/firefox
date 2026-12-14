@@ -44,7 +44,7 @@ from ubuntu_tweaks.module_script import (  # noqa: E402
 from ubuntu_tweaks.process import Process  # noqa: E402
 
 DEFAULT_CHECKOUT = "~/dev/passwords-app"
-EXTENSION_ID = "passwords-app@alex-mextner.github.io"
+EXTENSION_ID = "passwords-app@alex-mextner.github.io"  # topology-ok
 ISSUER_PURPOSE = "amo-jwt-issuer"
 SECRET_PURPOSE = "amo-jwt-secret"
 API_KEY_ENV = "WEB_EXT_API_KEY"

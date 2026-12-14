@@ -951,7 +951,7 @@ class PackagesCaptureSourceTests(AdapterCase):
     def test_a_credential_in_the_receipt_url_is_never_proposed(self) -> None:
         self.tool(
             "acme",
-            '[tool]\nrequirements = [{ name = "acme", git = "https://user:ghp_secret@github.com/acme/cli.git" }]\n',
+            '[tool]\nrequirements = [{ name = "acme", git = "https://user:ghp_secret@github.com/acme/cli.git" }]\n',  # topology-ok
         )
         self.tool(
             "ssh-tool", '[tool]\nrequirements = [{ name = "ssh-tool", git = "ssh://git@github.com/acme/cli.git" }]\n'
@@ -963,7 +963,8 @@ class PackagesCaptureSourceTests(AdapterCase):
 
     def test_a_token_as_the_user_of_an_https_url_or_in_its_query_is_never_proposed(self) -> None:
         self.tool(
-            "tok", '[tool]\nrequirements = [{ name = "tok", git = "https://ghp_abc123@github.com/acme/cli.git" }]\n'
+            "tok",
+            '[tool]\nrequirements = [{ name = "tok", git = "https://ghp_abc123@github.com/acme/cli.git" }]\n',  # topology-ok
         )
         self.tool("private", '[tool]\nrequirements = [{ name = "private", git = "https://h/x.git?token=s3cret" }]\n')
         self.tool("wheel", '[tool]\nrequirements = [{ name = "wheel", url = "https://host/pkg.whl?token=abc" }]\n')
@@ -1045,14 +1046,14 @@ class UnitsTests(AdapterCase):
 class ExtensionsTests(AdapterCase):
     def test_enabled_extensions_are_items_with_where_their_code_lives(self) -> None:
         backend = FakeBackend([SHELL])
-        backend.set_user(SHELL.id, None, "enabled-extensions", "['mine@me', 'ubuntu-dock@ubuntu.com']")
+        backend.set_user(SHELL.id, None, "enabled-extensions", "['mine@me', 'ubuntu-dock@ubuntu.com']")  # topology-ok
         write(self.home / ".local/share/gnome-shell/extensions/mine@me/metadata.json", "{}")
         self.machine(backend=backend)
         self.assertEqual(
             [(item.id, item.detail) for item in extensions.discover(self.ctx)],
             [
                 ("extension:mine@me", "enabled, user-installed"),
-                ("extension:ubuntu-dock@ubuntu.com", "enabled, system"),
+                ("extension:ubuntu-dock@ubuntu.com", "enabled, system"),  # topology-ok
             ],
         )
 

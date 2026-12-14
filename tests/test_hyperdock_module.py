@@ -30,7 +30,7 @@ from gi.repository import GLib  # noqa: E402  (ubuntu_tweaks.settings has pinned
 SCHEMA = "org.gnome.shell.extensions.hyperdock"
 DIRECTORY = "/org/gnome/shell/extensions/hyperdock/"
 OLD_DIRECTORY = "/org/gnome/shell/extensions/dash2dock-lite/"
-OLD_UUID = "dash2dock-lite@icedman.github.com"
+OLD_UUID = "dash2dock-lite@icedman.github.com"  # topology-ok
 
 
 def key_type(text: str) -> str:
@@ -85,7 +85,12 @@ class HyperdockModuleTests(TempDirCase):
         self.assertEqual(seed.target.full, DIRECTORY + "folder-stacks")
 
     def test_the_migration_drops_the_old_uuid_from_enabled_extensions(self) -> None:
-        self.backend.set_user("org.gnome.shell", None, "enabled-extensions", f"['{OLD_UUID}', 'ding@rastersoft.com']")
+        self.backend.set_user(
+            "org.gnome.shell",
+            None,
+            "enabled-extensions",
+            f"['{OLD_UUID}', 'ding@rastersoft.com']",  # topology-ok
+        )  # topology-ok
         process = FakeProcess({("dconf", "dump", OLD_DIRECTORY): CommandResult(0, "")})
 
         (action,) = migrations.build(

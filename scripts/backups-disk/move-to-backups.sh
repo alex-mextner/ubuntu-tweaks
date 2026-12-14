@@ -2,7 +2,7 @@
 # move-to-backups.sh — move cold bulk data from /home/ultra to the USB disk "backups"
 # and keep every ORIGINAL path working through a bind mount (never a symlink).
 #
-# Disk: 1 TB ext4, UUID b93572e7-27ab-4390-be44-bb1089d013d7, label "backups" (/dev/sda1),
+# Disk: 1 TB ext4, UUID given in BACKUPS_UUID (see blkid), label "backups" (/dev/sda1),
 # mounted by an /etc/fstab line at /run/media/ultra/backups (the path Ubuntu/GNOME uses).
 # Data lands in /run/media/ultra/backups/home-ultra/<relative path>.
 #
@@ -111,7 +111,7 @@
 # Items (tier|relative path under /home/ultra|approx MB). Keep entries non-nested.
 set -euo pipefail
 
-UUID="b93572e7-27ab-4390-be44-bb1089d013d7"
+UUID="${BACKUPS_UUID:?set BACKUPS_UUID to the UUID of the "backups" disk (blkid)}"
 MNT="/run/media/ultra/backups"
 DEST="$MNT/home-ultra"
 HOME_DIR="/home/ultra"
@@ -875,7 +875,7 @@ group_blockers() {
 # Distinct kinds of group $1, comma separated.
 group_kinds() { tr ',' '\n' <<<"${G_KINDS[$1]#,}" | sort -u | paste -sd,; }
 
-# One line for group $1, e.g. "3d-printer-watch@k1se.service «описание»: pid 8247,10979 (cwd,mmap) в xp/3d-cli";
+# One line for group $1, e.g. "3d-printer-watch@k1se.service «описание»: pid 8247,10979 (cwd,mmap) в xp/3d-cli";  # topology-ok
 # the path is shown relative to $HOME (the repo and the subpath that is really held).
 print_group() {
   local key=$1 pids kinds rel np extra

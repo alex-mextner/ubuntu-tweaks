@@ -10,6 +10,11 @@ every original path working through bind mounts (fstab, `nofail`). Reference for
 | `relocate-chihuahua.sh` | one-off (already run): moved two projects on the disk under `xp/garage-band/projects`. Sources `move-to-backups.sh` for its helpers. |
 | `test-move-to-backups.sh` | stub tests (no root, no mounts, no signals; run by `scripts/ci.sh`): `.cache` holder rule, follow-up rsync passes, watchdog guard, and the hardening of #231: private log file, destination symlink refusal, checked fstab append, docker ancestor mounts, secret redaction, bash-quoted restart commands, exit status, writable shared mmap holders. |
 
+## Disk UUID
+
+`move-to-backups.sh` takes the UUID of the "backups" disk from `BACKUPS_UUID` (see `blkid`) and stops when it is unset;
+pass it through sudo: `sudo BACKUPS_UUID=<disk-uuid> <home>/move-to-backups.sh prep`.
+
 ## Log file and exit status
 
 `move-to-backups.sh <phase>` tees everything it prints into a fresh file made with `mktemp` (O_EXCL, mode 0600, owner

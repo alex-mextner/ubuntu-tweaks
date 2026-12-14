@@ -71,7 +71,8 @@ class MaskSecretsTests(unittest.TestCase):
 
     def test_url_credentials_keep_the_scheme_and_host(self) -> None:
         self.assertEqual(
-            mask_secrets("clone https://bob:hunter2@github.com/x/y.git"), "clone https://***@github.com/x/y.git"
+            mask_secrets("clone https://bob:hunter2@github.com/x/y.git"),  # topology-ok
+            "clone https://***@github.com/x/y.git",  # topology-ok
         )
 
     def test_a_pem_block_is_masked_across_lines(self) -> None:
@@ -80,7 +81,7 @@ class MaskSecretsTests(unittest.TestCase):
         self.assertEqual(mask_secrets(text), "before\n***\n***\n***\nafter")
 
     def test_what_is_not_a_secret_stays(self) -> None:
-        text = "me@example.com 192.168.1.20 4b825dc642cb6eb9a060e54bf8d69288fbee4904 /home/a/Pictures/b/c/d.png"
+        text = "me@example.com 192.168.1.20 4b825dc642cb6eb9a060e54bf8d69288fbee4904 /home/a/Pictures/b/c/d.png"  # topology-ok
 
         self.assertEqual(mask_secrets(text), text)
 
@@ -172,7 +173,7 @@ class SessionTextTests(LogCase):
     def test_secrets_are_masked_in_the_log_only(self) -> None:
         def command() -> int:
             print(f"token {TOKEN}")
-            print("pull https://bob:hunter2@host.example/x.git", file=sys.stderr)
+            print("pull https://bob:hunter2@host.example/x.git", file=sys.stderr)  # topology-ok
             return 0
 
         _, out, err, log = self.logged(command)

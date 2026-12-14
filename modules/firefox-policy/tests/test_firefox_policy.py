@@ -100,7 +100,7 @@ class Base(unittest.TestCase):
         self.xpi_bytes = signed_zip()
         self.xpi.write_bytes(self.xpi_bytes)
         self.policy = self.root / "etc/firefox/policies/policies.json"
-        self.installed = self.root / "etc/firefox/extensions/passwords-app@alex-mextner.github.io.xpi"
+        self.installed = self.root / "etc/firefox/extensions/passwords-app@alex-mextner.github.io.xpi"  # topology-ok
 
     def module(self, machine=None, options=None, *, is_root=True):
         return fp.FirefoxPolicy(

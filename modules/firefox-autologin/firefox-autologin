@@ -39,7 +39,7 @@ from ubuntu_tweaks.module_script import (  # noqa: E402
     write_file,
 )
 
-EXTENSION_ID = "passwords-app@alex-mextner.github.io"
+EXTENSION_ID = "passwords-app@alex-mextner.github.io"  # topology-ok
 DEFAULT_URL = "https://accounts.firefox.com/signin"
 DEFAULT_WAIT_SECONDS = 90
 MARKER = "firefox-signin-opened"

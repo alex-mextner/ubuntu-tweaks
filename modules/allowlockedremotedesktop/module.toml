@@ -4,4 +4,4 @@ order = 91
 
 [source]
 kind = "local"
-path = "gnome-extensions/allowlockedremotedesktop@kamens.us"
+path = "gnome-extensions/allowlockedremotedesktop@kamens.us"  # topology-ok

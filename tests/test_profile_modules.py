@@ -92,7 +92,7 @@ class ProfileModuleTests(TempDirCase):
         write(self.profile.modules_dir / "ext/module.toml", '[source]\nkind = "local"\npath = "code"\n')
         (found,) = self.context().manifests()
         self.assertEqual(found.source.path, str(self.profile.modules_dir / "ext/code"))
-        self.assertIs(found.source.kind, SourceKind.LOCAL)
+        self.assertIs(found.source.kind, SourceKind.LOCAL)  # topology-ok
 
     def test_the_profile_can_switch_its_own_module_off_like_any_other(self) -> None:
         self.mine("tool")

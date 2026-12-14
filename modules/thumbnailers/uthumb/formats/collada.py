@@ -29,7 +29,7 @@ def load(path: str) -> Mesh:
     placed = False
     for scene in scenes:
         for node in scene:
-            if xmlutil.local(node.tag) == "node":
+            if xmlutil.local(node.tag) == "node":  # topology-ok
                 placed |= _node(node, IDENTITY, geometries, mesh, 0)
     if not placed:  # no scene: draw every geometry where it is
         for positions, faces in geometries.values():
@@ -43,7 +43,7 @@ def _node(node, parent: Matrix, geometries: dict, mesh: Mesh, depth: int) -> boo
     matrix = parent
     placed = False
     for child in node:
-        tag = xmlutil.local(child.tag)
+        tag = xmlutil.local(child.tag)  # topology-ok
         if tag in TRANSFORMS:
             matrix = multiply(matrix, _transform(tag, xmlutil.floats(child.text)))
         elif tag == "instance_geometry":
@@ -83,10 +83,10 @@ def _geometry(geometry) -> tuple[list[float], list[int]]:
     positions: list[float] = []
     faces: list[int] = []
     for primitive in geometry.iter():
-        tag = xmlutil.local(primitive.tag)
+        tag = xmlutil.local(primitive.tag)  # topology-ok
         if tag not in {"triangles", "polylist", "polygons"}:
             continue
-        inputs = [entry for entry in primitive if xmlutil.local(entry.tag) == "input"]
+        inputs = [entry for entry in primitive if xmlutil.local(entry.tag) == "input"]  # topology-ok
         vertex_input = next((entry for entry in inputs if entry.get("semantic") == "VERTEX"), None)
         if vertex_input is None:
             continue
@@ -106,11 +106,11 @@ def _geometry(geometry) -> tuple[list[float], list[int]]:
 
 def _faces(primitive, tag: str, stride: int, offset: int, base: int) -> list[int]:
     if tag == "triangles":
-        indices = xmlutil.ints(next((p.text for p in primitive if xmlutil.local(p.tag) == "p"), ""))
+        indices = xmlutil.ints(next((p.text for p in primitive if xmlutil.local(p.tag) == "p"), ""))  # topology-ok
         return [base + indices[i] for i in range(offset, len(indices), stride)]
     if tag == "polylist":
-        counts = xmlutil.ints(next((p.text for p in primitive if xmlutil.local(p.tag) == "vcount"), ""))
-        indices = xmlutil.ints(next((p.text for p in primitive if xmlutil.local(p.tag) == "p"), ""))
+        counts = xmlutil.ints(next((p.text for p in primitive if xmlutil.local(p.tag) == "vcount"), ""))  # topology-ok
+        indices = xmlutil.ints(next((p.text for p in primitive if xmlutil.local(p.tag) == "p"), ""))  # topology-ok
         corners = [indices[i] for i in range(offset, len(indices), stride)]
         out: list[int] = []
         cursor = 0
@@ -120,7 +120,7 @@ def _faces(primitive, tag: str, stride: int, offset: int, base: int) -> list[int
         return out
     out = []
     for polygon in primitive:
-        if xmlutil.local(polygon.tag) == "p":
+        if xmlutil.local(polygon.tag) == "p":  # topology-ok
             indices = xmlutil.ints(polygon.text)  # parsed once per polygon
             out.extend(triangulate_polygons([base + c for c in indices[offset::stride]] + [-1]))
     return out

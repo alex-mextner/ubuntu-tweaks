@@ -312,7 +312,7 @@ def fake_plan() -> tuple[list[Action], list[Action]]:
 
 
 HEADER = ["ubuntu-tweak status", "  machine  home (no overlay: shared profile only)", "  profile  ~/.files/ubuntu"]
-EXTRAS = ["extension ding@rastersoft.com is enabled but no module declares it"]
+EXTRAS = ["extension ding@rastersoft.com is enabled but no module declares it"]  # topology-ok
 WARNINGS = ["git: name and email not set in profile.toml: git config user.name and user.email stays as it is"]
 
 

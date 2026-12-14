@@ -6,8 +6,8 @@ kind = "submodule"
 path = "gnome-extensions/hyperdock"
 
 [extension]
-conflicts = ["ubuntu-dock@ubuntu.com"]
-retire = ["compiz-alike-magic-lamp-effect@hermes83.github.com"]
+conflicts = ["ubuntu-dock@ubuntu.com"]  # topology-ok
+retire = ["compiz-alike-magic-lamp-effect@hermes83.github.com"]  # topology-ok
 
 [[settings]]
 file = "dock.ini"
@@ -19,7 +19,7 @@ key = "folder-stacks"
 provider = "screenshots-stack"
 
 [[migrations]]
-from_uuid = "dash2dock-lite@icedman.github.com"
+from_uuid = "dash2dock-lite@icedman.github.com"  # topology-ok
 from_path = "/org/gnome/shell/extensions/dash2dock-lite/"
 
 # GNOME Shell on Wayland loads extension code only at login: the one re-login after the first apply. Nothing to run, so

@@ -81,7 +81,9 @@ class ParseTests(unittest.TestCase):
         )
         self.assertEqual(
             manifest.extension,
-            ExtensionSpec(("ubuntu-dock@ubuntu.com",), ("compiz-alike-magic-lamp-effect@hermes83.github.com",)),
+            ExtensionSpec(
+                ("ubuntu-dock@ubuntu.com",), ("compiz-alike-magic-lamp-effect@hermes83.github.com",)
+            ),  # topology-ok
         )
         self.assertEqual(
             manifest.settings,
@@ -93,7 +95,9 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(manifest.seeds, (Seed("folder-stacks", "screenshots-stack"),))
         self.assertEqual(
             manifest.migrations,
-            (Migration("dash2dock-lite@icedman.github.com", "/org/gnome/shell/extensions/dash2dock-lite/"),),
+            (
+                Migration("dash2dock-lite@icedman.github.com", "/org/gnome/shell/extensions/dash2dock-lite/"),
+            ),  # topology-ok
         )
         self.assertEqual(manifest.deps, Deps(("gir1.2-gtk-4.0",)))
 
@@ -120,7 +124,9 @@ class ParseTests(unittest.TestCase):
 
     def test_minimal_local_and_builtin(self) -> None:
         local = parse('[source]\nkind = "local"\npath = "gnome-extensions/english-in-overview@ubuntu-tweaks"\n')
-        self.assertEqual((local.source.kind, local.description, local.extension), (SourceKind.LOCAL, "", None))
+        self.assertEqual(
+            (local.source.kind, local.description, local.extension), (SourceKind.LOCAL, "", None)
+        )  # topology-ok
         builtin = parse(
             '[source]\nkind = "builtin"\n[[settings]]\nfile = "k.ini"\nschema = "org.gnome.desktop.interface"\n'
         )

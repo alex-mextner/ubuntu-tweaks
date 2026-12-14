@@ -136,7 +136,7 @@ class SchemaFacts:
 
 def extension_dir(ctx: Context, manifest: Manifest) -> Path | None:
     path = manifest.source.path
-    if manifest.source.kind not in (SourceKind.SUBMODULE, SourceKind.LOCAL) or path is None:
+    if manifest.source.kind not in (SourceKind.SUBMODULE, SourceKind.LOCAL) or path is None:  # topology-ok
         return None
     return ctx.repo_root / path
 

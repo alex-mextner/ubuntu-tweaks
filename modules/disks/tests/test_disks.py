@@ -44,15 +44,15 @@ def load_script():
 
 disks = load_script()
 
-APFS_UUID = "fcbf521d-af6b-463d-9959-d25f686b3379"
+APFS_UUID = "00000000-0000-4000-8000-0000000000a1"
 NTFS_UUID = "0C64C2AC64C2983A"
-STOCK_FSTAB = "# /etc/fstab: static file system information.\nUUID=dd8ff67b / ext4 errors=remount-ro 0 1\nUUID=DCB1-9A1E /boot/efi vfat umask=0077 0 1\n"
+STOCK_FSTAB = "# /etc/fstab: static file system information.\nUUID=00000000 / ext4 errors=remount-ro 0 1\nUUID=0E0E-0E0E /boot/efi vfat umask=0077 0 1\n"
 APFS_ENTRY = (
     f"/dev/disk/by-uuid/{APFS_UUID} /mnt/mac-backups fuse.apfs-fuse "
     "ro,allow_other,uid=1000,gid=1000,nosuid,nodev,nofail,x-systemd.automount,x-systemd.device-timeout=10s 0 0"
 )
 APFSUTIL_PLAIN = (
-    "Volume 0 E7613EA4-185F-471C-B090-972113929391\n---\nName: backups\nFileVault:          No\nSnapshots:\n"
+    "Volume 0 00000000-0000-4000-8000-0000000000E1\n---\nName: backups\nFileVault:          No\nSnapshots:\n"
 )
 APFSUTIL_VAULT = APFSUTIL_PLAIN.replace("FileVault:          No", "FileVault:          Yes")
 MOUNTS = {"mounts": {"mac-backups": {"uuid": APFS_UUID, "fstype": "apfs"}}}

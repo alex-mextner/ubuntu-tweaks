@@ -35,7 +35,7 @@ Public API:
   own, then unioned; duplicates collapse); ``load_units() -> Units`` (``units.toml``: lists union, an overlay
   ``disable`` removes a shared ``enable``, scalars of the overlay replace) and ``unit_reasons()`` (the trailing
   comment of each name); paths ``units_toml`` / ``overlay_units_toml``.
-  ``unit_template(name)`` (``foo@.service`` of the instance ``foo@x.service``) and ``USER_UNIT_DIR``
+  ``unit_template(name)`` (``foo@.service`` of the instance ``foo@<instance>.service``) and ``USER_UNIT_DIR``
   (``.config/systemd/user``).
 - ``Config`` (frozen): ``data`` (the merged tree; treat as read-only), ``origins`` (leaf path ->
   ``Layer``); ``table(*path)``, ``get(*path, default=None)``, ``origin(*path)``,
@@ -333,7 +333,7 @@ _UNIT_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9:_.\\@-]*(?:" + "|".join(map(re.
 
 
 def unit_template(name: str) -> str:
-    """``foo@.service`` for the instance ``foo@bar.baz.service``: systemd splits at the first ``@`` and the unit
+    """``foo@.service`` for the instance ``foo@<bar.baz>.service``: systemd splits at the first ``@`` and the unit
     type is the last dotted part. The name itself when it is no instance."""
     return re.sub(r"^([^@]*)@.*(\.[^.]+)$", r"\1@\2", name)
 
@@ -344,10 +344,12 @@ def _unit_names(table: Mapping[str, TomlValue], key: str, where: str) -> tuple[s
         if _UNIT_NAME.fullmatch(name) is None:
             raise ConfigError(
                 f"{where}: {name!r} is not a unit name (a bare name ending in .service, .timer, .socket, .path or "
-                ".target: no slash, no leading dash; template instances are foo@instance.service)"
+                ".target: no slash, no leading dash; template instances are foo@instance.service)"  # topology-ok
             )
         if "@." in name:
-            raise ConfigError(f"{where}: {name!r} is a template; name an instance such as foo@instance.service")
+            raise ConfigError(
+                f"{where}: {name!r} is a template; name an instance such as foo@instance.service"  # topology-ok
+            )  # topology-ok
     return names
 
 

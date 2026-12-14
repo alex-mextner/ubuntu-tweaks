@@ -40,8 +40,14 @@ class ParseTests(ProfileUnitsCase):
 
     def test_template_instances_are_names(self) -> None:
         profile = self.profile()
-        write(profile.units_toml, 'enable = ["3d-printer-watch@u1.service", "app@my\\\\x2dinst.service"]\n')
-        self.assertEqual(profile.load_units().enable, ("3d-printer-watch@u1.service", "app@my\\x2dinst.service"))
+        write(
+            profile.units_toml,
+            'enable = ["3d-printer-watch@u1.service", "app@my\\\\x2dinst.service"]\n',  # topology-ok
+        )  # topology-ok
+        self.assertEqual(
+            profile.load_units().enable,
+            ("3d-printer-watch@u1.service", "app@my\\x2dinst.service"),  # topology-ok
+        )  # topology-ok
 
 
 class MergeTests(ProfileUnitsCase):
@@ -117,23 +123,23 @@ class ValidationTests(ProfileUnitsCase):
 class TemplateNameTests(unittest.TestCase):
     def test_an_instance_maps_to_its_template_whatever_dots_the_instance_has(self) -> None:
         for name, template in (
-            ("foo@bar.service", "foo@.service"),
-            ("vpn@client.conf.service", "vpn@.service"),
-            ("ssh-tunnel@10.0.0.1.service", "ssh-tunnel@.service"),
-            ("foo@bar.timer", "foo@.timer"),
+            ("foo@bar.service", "foo@.service"),  # topology-ok
+            ("vpn@client.conf.service", "vpn@.service"),  # topology-ok
+            ("ssh-tunnel@192.0.2.1.service", "ssh-tunnel@.service"),  # topology-ok
+            ("foo@bar.timer", "foo@.timer"),  # topology-ok
             ("plain.service", "plain.service"),
             ("foo@.service", "foo@.service"),
         ):
             self.assertEqual(unit_template(name), template, name)
 
     def test_the_template_is_cut_at_the_first_at_sign(self) -> None:
-        self.assertEqual(unit_template("ssh-tunnel@user@host.service"), "ssh-tunnel@.service")
+        self.assertEqual(unit_template("ssh-tunnel@user@host.service"), "ssh-tunnel@.service")  # topology-ok
 
     def test_a_dotted_instance_is_a_valid_name(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             profile = Profile(Path(directory), "home")
-            write(profile.units_toml, 'enable = ["vpn@client.conf.service"]\n')
-            self.assertEqual(profile.load_units().enable, ("vpn@client.conf.service",))
+            write(profile.units_toml, 'enable = ["vpn@client.conf.service"]\n')  # topology-ok
+            self.assertEqual(profile.load_units().enable, ("vpn@client.conf.service",))  # topology-ok
 
 
 class ReasonTests(ProfileUnitsCase):
