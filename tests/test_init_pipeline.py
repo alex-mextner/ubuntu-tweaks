@@ -80,7 +80,7 @@ class EmptyMachine(TempDirCase):
         self.repo = self.tmp / "repo"
         for name in PIPELINE_MODULES:
             shutil.copytree(REPO_ROOT / "modules" / name, self.repo / "modules" / name)
-        local = "gnome-extensions/allowlockedremotedesktop@kamens.us"  # a local module's code is part of the repo
+        local = "gnome-extensions/allowlockedremotedesktop@kamens.us"  # a local module's code is part of the repo  # topology-ok
         shutil.copytree(REPO_ROOT / local, self.repo / local)
         (self.repo / "bin").mkdir()
         self.home = self.tmp / "home"

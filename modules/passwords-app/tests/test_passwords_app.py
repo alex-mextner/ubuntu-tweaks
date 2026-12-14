@@ -84,7 +84,7 @@ class FakeMachine(Process):
             return CommandResult(0 if self.active else 3, "active\n" if self.active else "inactive\n", "")
         if argv[0] == "busctl" and "list" in argv:
             return CommandResult(
-                0, f"{pw.BUS_NAME}  123 passwords-appd alice :1.99 user@1000.service -\n" if self.active else "", ""
+                0, f"{pw.BUS_NAME}  123 passwords-appd alice :1.99 user@1000.service -\n" if self.active else "", ""  # topology-ok
             )
         if argv[0] == "busctl" and "introspect" in argv:
             return CommandResult(0 if self.active else 1, "", "")
@@ -194,7 +194,7 @@ class Check(Base):
             "[]",
             '"x"',
             "null",
-            json.dumps({"path": 3, "allowed_extensions": "passwords-app@alex-mextner.github.io"}),
+            json.dumps({"path": 3, "allowed_extensions": "passwords-app@alex-mextner.github.io"}),  # topology-ok
         ):
             host.write_text(text)
             self.assertTrue(self.module(machine)._host_manifest_problem(), text)

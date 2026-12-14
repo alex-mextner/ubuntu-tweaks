@@ -455,7 +455,7 @@ class SshRunnerTests(unittest.TestCase):
                 ssh_module.ssh_runner(target)
         with self.assertRaises(ConfigError):
             ssh_module.ssh_runner("host", ["ProxyCommand"])
-        self.assertEqual(ssh_module.target_host("alice@100.1.2.3"), "100.1.2.3")
+        self.assertEqual(ssh_module.target_host("alice@203.0.113.3"), "203.0.113.3")
 
 
 class CommandTests(unittest.TestCase):

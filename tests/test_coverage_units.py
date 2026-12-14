@@ -28,19 +28,22 @@ class UnitsTomlOwnershipTests(AdapterCase):
         self.assertEqual(units.owned(self.ctx), {"unit:only-here.service": "units.toml"})
 
     def test_an_instance_owns_its_template(self) -> None:
-        write(self.profile_root / "units.toml", 'enable = ["3d-printer-watch@u1.service"]\n')
+        write(self.profile_root / "units.toml", 'enable = ["3d-printer-watch@u1.service"]\n')  # topology-ok
         self.machine()
         self.assertEqual(
             units.owned(self.ctx),
-            {"unit:3d-printer-watch@u1.service": "units.toml", "unit:3d-printer-watch@.service": "units.toml"},
+            {
+                "unit:3d-printer-watch@u1.service": "units.toml",  # topology-ok
+                "unit:3d-printer-watch@.service": "units.toml",
+            },  # topology-ok
         )
 
     def test_an_instance_with_dots_owns_its_template(self) -> None:
-        write(self.profile_root / "units.toml", 'enable = ["vpn@client.conf.service"]\n')
+        write(self.profile_root / "units.toml", 'enable = ["vpn@client.conf.service"]\n')  # topology-ok
         self.machine()
         self.assertEqual(
             units.owned(self.ctx),
-            {"unit:vpn@client.conf.service": "units.toml", "unit:vpn@.service": "units.toml"},
+            {"unit:vpn@client.conf.service": "units.toml", "unit:vpn@.service": "units.toml"},  # topology-ok
         )
 
     def test_a_template_file_of_the_profile_is_owned_as_before(self) -> None:

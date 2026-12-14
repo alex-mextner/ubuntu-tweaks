@@ -13,4 +13,4 @@ kind = "builtin"
 apt = ["gnome-shell-extension-gsconnect", "python3-nautilus", "sshfs"]
 
 [extension]
-enable = ["gsconnect@andyholmes.github.io"]
+enable = ["gsconnect@andyholmes.github.io"]  # topology-ok

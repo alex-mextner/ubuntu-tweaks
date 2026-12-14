@@ -240,7 +240,7 @@ class LocateTests(TempDirCase):
         write(self.home / "dotfiles/ubuntu/profile.toml")
         process = FakeProcess()
         location = self.locate(process)
-        self.assertEqual((location.root, location.source), (self.home / "dotfiles/ubuntu", Source.LOCAL))
+        self.assertEqual((location.root, location.source), (self.home / "dotfiles/ubuntu", Source.LOCAL))  # topology-ok
         self.assertEqual(process.queries, [])
         self.assertFalse(self.cache.exists())
 

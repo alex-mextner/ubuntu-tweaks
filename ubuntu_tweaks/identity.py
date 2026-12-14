@@ -495,7 +495,7 @@ def locate(
         return _planned(RepoRef(override), home, source, runner, state, **where)
     local = _local_profile(home, state, checkout_dir, profile_path)
     if local is not None:
-        return Location(local[1], local[0], None, Source.LOCAL)
+        return Location(local[1], local[0], None, Source.LOCAL)  # topology-ok
     account = _gh_account(home, env)
     discovery = None if refresh else _cached(state, clock, account)
     from_cache = discovery is not None

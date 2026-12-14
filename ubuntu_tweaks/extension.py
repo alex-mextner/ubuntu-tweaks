@@ -97,14 +97,14 @@ def extension_modules(ctx: Context, *, enabled_only: bool = True) -> list[Extens
     config = ctx.profile.load_config(module_defaults(manifests))
     found: list[ExtensionModule] = []
     for manifest in manifests:
-        if manifest.source.kind not in (SourceKind.SUBMODULE, SourceKind.LOCAL):
+        if manifest.source.kind not in (SourceKind.SUBMODULE, SourceKind.LOCAL):  # topology-ok
             continue
         enabled = config.module_enabled(manifest.name)
         if enabled_only and not enabled:
             continue
         assert manifest.source.path is not None  # the manifest parser requires it for these kinds
         module = ExtensionModule(manifest, ctx.repo_root / manifest.source.path)
-        if enabled and manifest.source.kind is SourceKind.LOCAL:
+        if enabled and manifest.source.kind is SourceKind.LOCAL:  # topology-ok
             module.require_metadata()
         found.append(module)
     return found

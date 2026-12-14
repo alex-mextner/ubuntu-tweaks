@@ -201,7 +201,7 @@ def owned(ctx: Context) -> Mapping[str, str]:
     extension_modules = sorted(
         manifest.name
         for manifest in ctx.manifests()
-        if manifest.source.kind in (SourceKind.SUBMODULE, SourceKind.LOCAL)
+        if manifest.source.kind in (SourceKind.SUBMODULE, SourceKind.LOCAL)  # topology-ok
     )
     if extension_modules:
         found.setdefault(item_id(".local/share/gnome-shell"), "module " + ", ".join(extension_modules))

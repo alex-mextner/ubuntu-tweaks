@@ -162,7 +162,7 @@ class = "excluded"
 reason = "systemd user units Ubuntu/GNOME ship and enable by default"
 
 [[coverage]]
-match = ["extension:ubuntu-appindicators@ubuntu.com", "extension:ubuntu-dock@ubuntu.com", "extension:ding@rastersoft.com", "extension:tiling-assistant@ubuntu.com"]
+match = ["extension:ubuntu-appindicators@ubuntu.com", "extension:ubuntu-dock@ubuntu.com", "extension:ding@rastersoft.com", "extension:tiling-assistant@ubuntu.com"]  # topology-ok
 class = "excluded"
 reason = "GNOME extension Ubuntu enables by default (the ubuntu-session defaults)"
 

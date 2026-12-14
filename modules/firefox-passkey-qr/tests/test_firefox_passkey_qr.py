@@ -257,10 +257,10 @@ class Install(Base):
         self.stub()
         self.process.keyring["ha-token"] = SENTINEL
         before = os.environ.get("HA_TOKEN")
-        self.module({"ha_url": "http://100.64.0.7:8123"}).apply()
+        self.module({"ha_url": "http://203.0.113.10:8123"}).apply()
         entry = self.log()[-1]
         self.assertTrue(entry["has_token"])
-        self.assertEqual(entry["ha_url"], "http://100.64.0.7:8123")
+        self.assertEqual(entry["ha_url"], "http://203.0.113.10:8123")
         self.assertEqual(os.environ.get("HA_TOKEN"), before)
         for path in self.home.rglob("*"):
             if path.is_file():
@@ -389,7 +389,7 @@ class Options(Base):
             {"nope": 1},
             {"repo": "git@github.com:x/y"},
             {"checkout": "relative"},
-            {"ha_url": "homeassistant.local"},
+            {"ha_url": "ha.example.com"},
             {"remove_snap": "yes"},
             {"checkout": ""},
         ):

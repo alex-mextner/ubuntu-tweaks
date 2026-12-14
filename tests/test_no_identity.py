@@ -5,6 +5,7 @@ identifier of a tool the project integrates, a verbatim user request). An entry 
 hit is stale and fails too, so the list can only shrink or be argued for. ``LICENSE`` is exempt.
 """
 
+import os
 import re
 import subprocess
 import unittest
@@ -14,7 +15,20 @@ from ubuntu_tweaks.context import REPO_ROOT
 
 ALLOWLIST = Path(__file__).with_name("identity_allowlist.txt")
 EXEMPT = {"LICENSE", "tests/identity_allowlist.txt", "tests/test_no_identity.py"}
-IDENTIFIERS = re.compile(r"alex-mextner|mextner|\bultra\b|hyperide|65\.21\.40\.51|ubuntu-pc|invntrm", re.IGNORECASE)
+AUTHOR_HANDLES = r"alex-mextner|mextner|\bultra\b|invntrm"
+
+
+def local_denylist() -> list[str]:
+    """Machine names and addresses of the author, one regular expression per line of an untracked local file."""
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    path = Path(os.environ.get("PRIVATE_TOPOLOGY_DENYLIST") or config_home / "private-topology/denylist.txt")
+    if not path.is_file():
+        return []
+    lines = (line.strip() for line in path.read_text(encoding="utf-8").splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+IDENTIFIERS = re.compile("|".join([AUTHOR_HANDLES, *local_denylist()]), re.IGNORECASE)
 
 
 def tracked_files() -> list[str]:

@@ -7,6 +7,7 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SCRIPT=${MOVE_SCRIPT:-$HERE/move-to-backups.sh}
+export BACKUPS_UUID=${BACKUPS_UUID:-00000000-0000-4000-8000-0000000000b1}
 # shellcheck source=/dev/null
 source "$SCRIPT"
 set +e   # tests inspect return codes themselves

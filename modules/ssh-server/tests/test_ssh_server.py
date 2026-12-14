@@ -43,8 +43,8 @@ ssh = load_script()
 
 MOSHI = """\
 Port 2223
-ListenAddress 100.74.26.95
-ListenAddress fd7a:115c:a1e0::1233:1a5f
+ListenAddress 100.64.0.20
+ListenAddress fd7a:115c:a1e0::20
 PubkeyAuthentication yes
 PasswordAuthentication yes
 KbdInteractiveAuthentication yes
@@ -171,7 +171,7 @@ class ConfigParsing(unittest.TestCase):
         self.assertEqual(ssh.parse_listen_address("10.0.0.1"), ("10.0.0.1", None))
         self.assertEqual(ssh.parse_listen_address("10.0.0.1:2200"), ("10.0.0.1", 2200))
         self.assertEqual(ssh.parse_listen_address("[fd7a::1]:2200"), ("fd7a::1", 2200))
-        self.assertEqual(ssh.parse_listen_address("fd7a:115c:a1e0::1233:1a5f"), ("fd7a:115c:a1e0::1233:1a5f", None))
+        self.assertEqual(ssh.parse_listen_address("fd7a:115c:a1e0::20"), ("fd7a:115c:a1e0::20", None))
 
     def test_keyword_forms(self):
         self.assertEqual(ssh._split_keyword("Port 22"), ("port", "22"))
@@ -187,7 +187,7 @@ class ConfigParsing(unittest.TestCase):
             (root / "etc/ssh/sshd_config.d/99-moshi-tailscale.conf").write_text(MOSHI)
             settings = ssh.read_sshd_settings(root)
         self.assertEqual(settings.ports, (2223, 22))  # the Include comes first, then the main file's Port
-        self.assertEqual(settings.listen[0], ("100.74.26.95", None))
+        self.assertEqual(settings.listen[0], ("100.64.0.20", None))
         self.assertTrue(settings.includes_dropins)
 
     def test_default_port_and_no_include(self):
@@ -210,17 +210,17 @@ class ConfigParsing(unittest.TestCase):
     def test_listener_matching(self):
         listeners = ssh.parse_listeners(
             "LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\nLISTEN 0 128 [::]:22 [::]:*\n"
-            "LISTEN 0 128 100.74.26.95:2223 0.0.0.0:*\nLISTEN 0 128 [fd7a:115c:a1e0::1233:1a5f]:2224 [::]:*\n"
+            "LISTEN 0 128 100.64.0.20:2223 0.0.0.0:*\nLISTEN 0 128 [fd7a:115c:a1e0::20]:2224 [::]:*\n"
         )
         self.assertTrue(ssh.is_listening((None, 22), listeners))
-        self.assertTrue(ssh.is_listening(("100.74.26.95", 2223), listeners))
-        self.assertFalse(ssh.is_listening(("100.74.26.95", 2224), listeners))
-        self.assertTrue(ssh.is_listening(("fd7a:115c:a1e0:0::1233:1a5f", 2224), listeners))
+        self.assertTrue(ssh.is_listening(("100.64.0.20", 2223), listeners))
+        self.assertFalse(ssh.is_listening(("100.64.0.20", 2224), listeners))
+        self.assertTrue(ssh.is_listening(("fd7a:115c:a1e0:0::20", 2224), listeners))
         self.assertFalse(ssh.is_listening((None, 2225), listeners))
         self.assertTrue(ssh.is_listening(("10.9.9.9", 22), listeners))  # a wildcard socket covers any address
 
     def test_tailscale_addresses(self):
-        for host in ("100.74.26.95", "100.64.0.1", "fd7a:115c:a1e0::1233:1a5f"):
+        for host in ("100.64.0.20", "100.64.0.1", "fd7a:115c:a1e0::20"):
             self.assertTrue(ssh.is_tailscale_address(host), host)
         for host in ("192.168.1.2", "100.128.0.1", "fd00::1", "example.com"):
             self.assertFalse(ssh.is_tailscale_address(host), host)
@@ -233,8 +233,8 @@ class Check(Base):
         self.assertTrue(findings["package openssh-server"])
         self.assertFalse(findings[f"/{ssh.UNIT_DROPIN} (After=tailscaled.service)"])
         self.assertFalse(findings["ssh.service active"])
-        self.assertFalse(findings["sshd listening on 100.74.26.95:2223"])
-        self.assertFalse(findings["sshd listening on [fd7a:115c:a1e0::1233:1a5f]:2223"])
+        self.assertFalse(findings["sshd listening on 100.64.0.20:2223"])
+        self.assertFalse(findings["sshd listening on [fd7a:115c:a1e0::20]:2223"])
 
     def test_check_never_mutates(self):
         machine = self.tailscale_box()
@@ -270,16 +270,16 @@ class Check(Base):
     def test_the_real_ss_output_of_this_machine_satisfies_the_listener_facts(self):
         machine = self.tailscale_box(active=True)
         machine.ss_output = (
-            "LISTEN 0 128 100.74.26.95:2223 0.0.0.0:*\n"
-            "LISTEN 0 128 [fd7a:115c:a1e0::1233:1a5f]:2223 [::]:*\n"
+            "LISTEN 0 128 100.64.0.20:2223 0.0.0.0:*\n"
+            "LISTEN 0 128 [fd7a:115c:a1e0::20]:2223 [::]:*\n"
             "LISTEN 0 4096 127.0.0.54:53 0.0.0.0:*\n"
         )
         findings = {f.subject: f.ok for f in self.module(machine).findings()}
-        self.assertTrue(findings["sshd listening on 100.74.26.95:2223"])
-        self.assertTrue(findings["sshd listening on [fd7a:115c:a1e0::1233:1a5f]:2223"])
+        self.assertTrue(findings["sshd listening on 100.64.0.20:2223"])
+        self.assertTrue(findings["sshd listening on [fd7a:115c:a1e0::20]:2223"])
         machine.ss_output = "LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n"  # sshd on the default port is not the configured one
         findings = {f.subject: f.ok for f in self.module(machine).findings()}
-        self.assertFalse(findings["sshd listening on 100.74.26.95:2223"])
+        self.assertFalse(findings["sshd listening on 100.64.0.20:2223"])
 
     def test_a_drop_in_the_checker_cannot_read_is_a_failure_not_an_absence(self):
         machine = self.tailscale_box()
@@ -293,13 +293,13 @@ class Check(Base):
 
     def test_a_wildcard_of_the_other_family_does_not_cover_a_named_address(self):
         listeners = ssh.parse_listeners("LISTEN 0 128 0.0.0.0:2223 0.0.0.0:*\n")
-        self.assertFalse(ssh.is_listening(("fd7a:115c:a1e0::1233:1a5f", 2223), listeners))
-        self.assertTrue(ssh.is_listening(("100.74.26.95", 2223), listeners))
+        self.assertFalse(ssh.is_listening(("fd7a:115c:a1e0::20", 2223), listeners))
+        self.assertTrue(ssh.is_listening(("100.64.0.20", 2223), listeners))
         # sshd sets IPV6_V6ONLY: a `::` socket never serves a v4 address, but a `*` one does
         self.assertFalse(
-            ssh.is_listening(("100.74.26.95", 2223), ssh.parse_listeners("LISTEN 0 128 [::]:2223 [::]:*\n"))
+            ssh.is_listening(("100.64.0.20", 2223), ssh.parse_listeners("LISTEN 0 128 [::]:2223 [::]:*\n"))
         )
-        self.assertTrue(ssh.is_listening(("100.74.26.95", 2223), ssh.parse_listeners("LISTEN 0 128 *:2223 *:*\n")))
+        self.assertTrue(ssh.is_listening(("100.64.0.20", 2223), ssh.parse_listeners("LISTEN 0 128 *:2223 *:*\n")))
 
     def test_a_hostname_listen_address_is_matched_by_port(self):
         self.write("etc/ssh/sshd_config", STOCK_CONFIG + "ListenAddress localhost\n")

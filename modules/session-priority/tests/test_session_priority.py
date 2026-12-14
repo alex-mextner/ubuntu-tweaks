@@ -21,7 +21,7 @@ from ubuntu_tweaks.manifest import load_manifest  # noqa: E402
 from ubuntu_tweaks.module_script import main  # noqa: E402
 from ubuntu_tweaks.process import CommandError, CommandResult, Process  # noqa: E402
 
-SHELL = "org.gnome.Shell@ubuntu.service"
+SHELL = "org.gnome.Shell@ubuntu.service"  # topology-ok
 
 
 class FakeSystemd(Process):

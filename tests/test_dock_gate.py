@@ -15,7 +15,7 @@ except ImportError as error:  # pragma: no cover - PyGObject is a distro package
     raise unittest.SkipTest(f"PyGObject unavailable: {error}") from error
 
 UUID = "hyper@example"
-CONFLICT = "ubuntu-dock@ubuntu.com"
+CONFLICT = "ubuntu-dock@ubuntu.com"  # topology-ok
 
 
 class Shell(FakeProcess):
@@ -52,7 +52,7 @@ class DockGateTests(Scenario):
         return action
 
     def test_the_dock_is_not_disabled_while_the_shell_has_not_loaded_the_replacement(self) -> None:
-        plan = self.plan(Shell(known=["ding@rastersoft.com", CONFLICT]))
+        plan = self.plan(Shell(known=["ding@rastersoft.com", CONFLICT]))  # topology-ok
         action = self.disable(plan)
         self.assertIn("waits until the shell has loaded hyper", action.describe())
         result = plan.execute()

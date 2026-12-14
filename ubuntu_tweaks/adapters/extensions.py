@@ -44,7 +44,10 @@ def discover(ctx: Context) -> Iterable[Item]:
 def owned(ctx: Context) -> Mapping[str, str]:
     found: dict[str, str] = {}
     for manifest in ctx.manifests():
-        if manifest.source.kind not in (SourceKind.SUBMODULE, SourceKind.LOCAL) or manifest.source.path is None:
+        if (
+            manifest.source.kind not in (SourceKind.SUBMODULE, SourceKind.LOCAL)  # topology-ok
+            or manifest.source.path is None
+        ):
             continue
         try:
             metadata = ExtensionModule(manifest, ctx.repo_root / manifest.source.path).metadata()

@@ -19,9 +19,9 @@ from ubuntu_tweaks.coverage import Coverage, Item, Layer, Rule, Rules, classify
 from ubuntu_tweaks.process import CommandResult, FakeProcess
 from ubuntu_tweaks.profile import Profile
 
-MAC_UUID = "fcbf521d-af6b-463d-9959-d25f686b3379"
+MAC_UUID = "00000000-0000-4000-8000-0000000000a1"
 WINDOWS_UUID = "0C64C2AC64C2983A"
-ROOT_UUID = "dd8ff67b-27dc-4179-a3ef-35c1363d9ee6"
+ROOT_UUID = "00000000-0000-4000-8000-0000000000d1"
 CARD_UUID = "1234-ABCD"
 
 
@@ -47,7 +47,7 @@ def lsblk(*extra):
                     parttypename="EFI System", fstype="vfat", size="200M", hotplug=True, pkname="sda",
                 ),
                 node(
-                    "sda2", "part", uuid=MAC_UUID, partuuid="ef1d7f6b-712f-4bd8-bc2a-fb8891e13509",
+                    "sda2", "part", uuid=MAC_UUID, partuuid="00000000-0000-4000-8000-0000000000c1",
                     parttypename="Apple APFS", fstype="apfs", size="931.3G", hotplug=True, pkname="sda",
                 ),
             ],
@@ -56,7 +56,7 @@ def lsblk(*extra):
             "nvme0n1", "disk", tran="nvme", size="476.9G",
             children=[
                 node(
-                    "nvme0n1p1", "part", uuid="DCB1-9A1E", parttypename="EFI System", fstype="vfat", size="200M",
+                    "nvme0n1p1", "part", uuid="0E0E-0E0E", parttypename="EFI System", fstype="vfat", size="200M",
                     mountpoints=["/boot/efi"], tran="nvme", pkname="nvme0n1",
                 ),
                 node(
@@ -64,7 +64,7 @@ def lsblk(*extra):
                     size="16M", tran="nvme", pkname="nvme0n1",
                 ),
                 node(
-                    "nvme0n1p3", "part", uuid=WINDOWS_UUID, partuuid="9ac11f37-b383-4ff1-967c-df987ac5d5da",
+                    "nvme0n1p3", "part", uuid=WINDOWS_UUID, partuuid="00000000-0000-4000-8000-0000000000f1",
                     label="Windows 11", partlabel="Basic data partition", parttypename="Microsoft basic data",
                     fstype="ntfs", size="92.7G", tran="nvme", pkname="nvme0n1",
                 ),
@@ -90,7 +90,7 @@ def lsblk(*extra):
 
 FSTAB = f"""# /etc/fstab
 /dev/disk/by-uuid/{ROOT_UUID} / ext4 defaults 0 1
-/dev/disk/by-uuid/DCB1-9A1E /boot/efi vfat defaults 0 1
+/dev/disk/by-uuid/0E0E-0E0E /boot/efi vfat defaults 0 1
 /swap2.img\tnone\tswap\tsw\t0\t0
 tmpfs /tmp tmpfs defaults 0 0
 nas:/export /mnt/nas nfs defaults 0 0
@@ -154,7 +154,7 @@ class DiscoverTests(DiskCase):
                 "disk:loops": "loop",
                 "disk:uuid:67E3-17ED": "efi",
                 f"disk:uuid:{MAC_UUID}": "filesystem",
-                "disk:uuid:DCB1-9A1E": "system",
+                "disk:uuid:0E0E-0E0E": "system",
                 f"disk:uuid:{WINDOWS_UUID}": "filesystem",
                 f"disk:uuid:{ROOT_UUID}": "system",
                 "disk:uuid:5b1c0000-0000-4000-8000-000000000001": "swap",
@@ -238,7 +238,7 @@ class ClassifyTests(DiskCase):
         self.assertIn("EFI System Partition", got["disk:uuid:67E3-17ED"][1])
         self.assertEqual(got[f"disk:uuid:{ROOT_UUID}"][0], Coverage.EXCLUDED)
         self.assertIn("mounted at /,", got[f"disk:uuid:{ROOT_UUID}"][1])
-        self.assertIn("mounted at /boot/efi", got["disk:uuid:DCB1-9A1E"][1])
+        self.assertIn("mounted at /boot/efi", got["disk:uuid:0E0E-0E0E"][1])
 
     def test_data_disks_and_network_mounts_are_untracked_until_declared(self) -> None:
         self.machine(lsblk())
@@ -346,7 +346,7 @@ class CaptureTests(DiskCase):
         proposal = self.propose(f"disk:uuid:{MAC_UUID}")[0]
         table = tomllib.loads(proposal.text)["modules"]["disks"]
         self.assertEqual(
-            table["mounts"]["apfs-fcbf521d"],
+            table["mounts"]["apfs-00000000"],
             {
                 "uuid": MAC_UUID,
                 "fstype": "apfs",
@@ -356,7 +356,7 @@ class CaptureTests(DiskCase):
         )
         spec = lib.parse_disks(table, home="/home/alice", user="alice")[0]
         self.assertTrue(spec.read_only)
-        self.assertEqual(spec.mountpoint, "/mnt/apfs-fcbf521d")
+        self.assertEqual(spec.mountpoint, "/mnt/apfs-00000000")
 
     def test_a_filesystem_linux_writes_safely_gets_no_read_only_line(self) -> None:
         text = self.propose(f"disk:uuid:{CARD_UUID}")[0].text

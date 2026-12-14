@@ -7,7 +7,7 @@ from ubuntu_tweaks.errors import ConfigError
 
 HOME = "/home/alice"
 USER = "alice"
-UUID = "fcbf521d-af6b-463d-9959-d25f686b3379"
+UUID = "00000000-0000-4000-8000-0000000000a1"
 
 
 def one(**table):

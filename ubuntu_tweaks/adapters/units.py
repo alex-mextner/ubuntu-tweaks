@@ -8,7 +8,7 @@ Assumptions:
   ``systemctl --user list-unit-files --state=enabled`` reports. ``detail`` says which of the two holds (``enabled``,
   ``user unit file``). Without a user systemd (``systemctl`` missing, no session bus) only the directory is read.
 - ``owned``: every name in ``units.toml`` (``enable`` and ``disable``, shared and machine overlay; an instance such
-  as ``foo@x.service`` also owns its template ``foo@.service``, the one ``list-unit-files`` reports), units whose
+  as ``foo@<instance>.service`` also owns its template ``foo@.service``, the one ``list-unit-files`` reports), units whose
   file or drop-in the profile's ``files/`` declares (``.config/systemd/user/...``) and units that are symlinks into
   the profile, the dotfiles checkout or the engine checkout.
 - ``*.wants`` / ``*.requires`` directories are enablement symlinks, not units: never items.
