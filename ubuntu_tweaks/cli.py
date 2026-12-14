@@ -15,7 +15,8 @@ here, so a command must not define options of those names.
 Public API:
 
 - ``main(argv=None) -> int``: ``_run`` inside the session log (``sessionlog.run_logged``: every run of every
-  command is logged, usage errors and ``--help`` included): parse, build the ``Context``, run the handler and
+  command is logged, usage errors and ``--help`` included): parse, put the user's tool directories on ``PATH``
+  (``tool_path``), build the ``Context``, run the handler and
   return its exit code. ``UbuntuTweakError`` becomes its ``exit_code`` with the message on stderr; a missing
   ``gi`` module becomes a one-line "sudo apt install python3-gi" message with exit 1; any other
   exception prints a traceback and returns ``ExitCode.INTERNAL``. ``--dry-run`` (a global flag) turns the
@@ -39,6 +40,7 @@ from ubuntu_tweaks.discovery import discover
 from ubuntu_tweaks.errors import ConfigError, ExitCode, UbuntuTweakError
 from ubuntu_tweaks.identity import REPO_ENV
 from ubuntu_tweaks.profile import PROFILE_ENV, Profile
+from ubuntu_tweaks.tool_path import add_user_tool_dirs
 
 DRY_RUN_NOTE = "dry run: nothing was changed"
 
@@ -157,6 +159,7 @@ def _run(argv: Sequence[str]) -> int:
         sessionlog.set_command(args.command)
         ui.configure(color=args.color or "auto", plain=bool(args.plain), lang=args.lang)
         _refuse_dry_run_commit(args)
+        add_user_tool_dirs(os.environ, Path.home())  # the unit of autoheal starts before the session PATH arrives
         checkout = stable_checkout(REPO_ROOT, os.environ)
         if not checkout.is_stable:
             print(warning_line(checkout.root, checkout.running), file=sys.stderr)
