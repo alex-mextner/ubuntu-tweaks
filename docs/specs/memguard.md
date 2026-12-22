@@ -325,6 +325,13 @@ files. Installed by `modules/hang-capture/install.sh` (root, idempotent):
 ### Swap hygiene
 
 - `/etc/sysctl.d/92-memguard.conf`: `vm.swappiness=10`, `vm.vfs_cache_pressure=100`.
+- **Compressed swap** (`modules/memguard/enable-compression.py`, one command run with sudo;
+  `--dry-run` needs no root): installs this module with the profile's `[modules.memguard.swap]`
+  (refused without `heavy_locks` and `heavy_gate`), applies the sysctl, installs
+  `systemd-zram-generator` and starts `/dev/zram0` (min(RAM / 2, 24 GiB), zstd, priority 100, above
+  the swap file). Replaced files are copied to `/var/backups/memguard-compression/<time>/` first.
+  A zram device in use is never torn down; a changed size applies after a reboot. swap-drain treats
+  zram like any swap device. `ubuntu-tweak apply` does not manage the zram package or its config.
 - **swap-drain** (HYP-1706): `modules/memguard/swap-drain` → `/usr/local/sbin/swap-drain`,
   run as the root oneshot `swap-drain.service`; shared code (config, readers, decision, state
   file) in `memguard_swap.py` → `/usr/local/lib/memguard/`. Linux never swaps pages back in on
