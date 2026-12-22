@@ -336,7 +336,7 @@ files. Installed by `modules/hang-capture/install.sh` (root, idempotent):
   every key with its default); every skip logs the failing condition:
   - `min_used`: SwapUsed ≥ `drain_min_used_gb` (4) or SwapFree < `drain_below_free_pct` (50 %).
   - `headroom`: MemAvailable − SwapUsed(device) ≥ max(`drain_headroom_gb` 8 GB,
-    `drain_headroom_pct` 20 % of MemTotal), per device, re-checked before each device.
+    `drain_headroom_pct` 5 % of MemTotal), per device, re-checked before each device.
   - `psi`: memory `some avg60` < 5 and `full avg10` < 1. `fall`: MemAvailable not falling
     faster than 1 GB/min, sampled over `fall_window_s` (15 s) by the oneshot itself.
   - `cooldown`: `drain_cooldown_min` (20) since the last drain finished, done or aborted.

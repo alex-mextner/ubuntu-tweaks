@@ -47,7 +47,8 @@ DEFAULTS = {
     "drain_min_used_gb": 4.0,  # drain when SwapUsed >= this ...
     "drain_below_free_pct": 50.0,  # ... or SwapFree below this % of SwapTotal
     "drain_headroom_gb": 8.0,  # MemAvailable - SwapUsed(device) must stay >= the larger of
-    "drain_headroom_pct": 20.0,  # these two (GB, % of MemTotal)
+    "drain_headroom_pct": 5.0,  # these two (GB, % of MemTotal): a 20 % gate was unsatisfiable
+                                # on a box whose full swap is ~= 20 % of RAM (763 skips, 0 drains)
     "psi_some_avg60_max": 5.0,  # /proc/pressure/memory some avg60 must be below
     "psi_full_avg10_max": 1.0,  # ... and full avg10 below
     "fall_gb_per_min_max": 1.0,  # MemAvailable must not be falling faster than this

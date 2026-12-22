@@ -94,6 +94,7 @@ files=(
   "memguard.toml:/etc/memguard/memguard.toml:644"
   "swap-drain.service:/etc/systemd/system/swap-drain.service:644"
   "swap-drain.timer:/etc/systemd/system/swap-drain.timer:644"
+  "92-memguard.sysctl.conf:/etc/sysctl.d/92-memguard.conf:644"
   "50-memguard-swap-drain.rules:/etc/polkit-1/rules.d/50-memguard-swap-drain.rules:644"
 )
 
@@ -184,5 +185,5 @@ echo "=== memguard status ==="
 echo "swap-drain.timer: $(systemctl is-enabled swap-drain.timer) $(systemctl is-active swap-drain.timer)," \
      "next $(systemctl show -p NextElapseUSecRealtime --value swap-drain.timer)"
 echo "decision now (as $user, executes nothing):"
-runuser -u "$user" -- /usr/local/bin/memguard swap-drain --dry-run || true
+/usr/sbin/runuser -u "$user" -- /usr/local/bin/memguard swap-drain --dry-run || true
 echo "verify: journalctl -t swap-drain --since -20min"

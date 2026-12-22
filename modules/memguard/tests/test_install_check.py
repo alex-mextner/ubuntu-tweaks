@@ -19,6 +19,7 @@ FILES = [
     ("memguard.toml", "etc/memguard/memguard.toml", 0o644),
     ("swap-drain.service", "etc/systemd/system/swap-drain.service", 0o644),
     ("swap-drain.timer", "etc/systemd/system/swap-drain.timer", 0o644),
+    ("92-memguard.sysctl.conf", "etc/sysctl.d/92-memguard.conf", 0o644),
     ("50-memguard-swap-drain.rules", "etc/polkit-1/rules.d/50-memguard-swap-drain.rules", 0o644),
 ]
 USER = "alice"
