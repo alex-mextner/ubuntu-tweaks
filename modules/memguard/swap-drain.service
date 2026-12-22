@@ -8,9 +8,6 @@ Documentation=file:///usr/local/lib/memguard/memguard_swap.py
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -u /usr/local/sbin/swap-drain
-# Explicit PATH incl. /usr/sbin and /sbin: swapoff/swapon and runuser (heavy scan) live in
-# /usr/sbin on util-linux >= 2.41, and systemd's default PATH may lack both.
-Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # skipped (10), already in progress (11) and aborted by the watchdog (12) are normal outcomes
 SuccessExitStatus=10 11 12
 SyslogIdentifier=swap-drain

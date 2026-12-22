@@ -183,11 +183,17 @@ class Sources:
 
 # ----------------------------------------------------------------------------- decision
 def headroom_kb(cfg, mem_total_kb):
-    return max(cfg["drain_headroom_gb"] * GB_KB, cfg["drain_headroom_pct"] / 100 * mem_total_kb)
+    # never below the watchdog's floor: a drain admitted under it would only be aborted
+    return max(cfg["drain_headroom_gb"] * GB_KB, cfg["drain_headroom_pct"] / 100 * mem_total_kb,
+               abort_floor_kb(cfg, mem_total_kb))
 
 
 def abort_floor_kb(cfg, mem_total_kb):
     return max(cfg["abort_avail_gb"] * GB_KB, cfg["abort_avail_pct"] / 100 * mem_total_kb)
+
+
+def is_zram(name):
+    return name.startswith("/dev/zram")
 
 
 def mb(kb):
@@ -213,7 +219,12 @@ def drainable(snap, cfg):
             f"{free_pct:.0f}% >= {cfg['drain_below_free_pct']:g}%",
         )
     need = headroom_kb(cfg, snap.mem_total_kb)
-    devices = sorted((d for d in snap.devices if d.used_kb > 0), key=lambda d: d.used_kb, reverse=True)
+    # zram is never drained: its pages are already in RAM, and `swapoff` makes systemd stop the
+    # generator's setup unit (BindsTo=dev-zramN.swap), which resets the device before `swapon`
+    devices = sorted((d for d in snap.devices if d.used_kb > 0 and not is_zram(d.name)),
+                     key=lambda d: d.used_kb, reverse=True)
+    if not devices and any(d.used_kb > 0 for d in snap.devices):
+        return None, ("zram", "only zram holds swapped pages; it is never drained")
     fits = [d for d in devices if snap.avail_kb - d.used_kb >= need]
     if not fits:
         biggest = devices[0].used_kb if devices else used

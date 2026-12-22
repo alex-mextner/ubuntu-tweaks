@@ -325,13 +325,15 @@ files. Installed by `modules/hang-capture/install.sh` (root, idempotent):
 ### Swap hygiene
 
 - `/etc/sysctl.d/92-memguard.conf`: `vm.swappiness=10`, `vm.vfs_cache_pressure=100`.
-- **Compressed swap** (`modules/memguard/enable-compression.py`, one command run with sudo;
-  `--dry-run` needs no root): installs this module with the profile's `[modules.memguard.swap]`
-  (refused without `heavy_locks` and `heavy_gate`), applies the sysctl, installs
-  `systemd-zram-generator` and starts `/dev/zram0` (min(RAM / 2, 24 GiB), zstd, priority 100, above
-  the swap file). Replaced files are copied to `/var/backups/memguard-compression/<time>/` first.
-  A zram device in use is never torn down; a changed size applies after a reboot. swap-drain treats
-  zram like any swap device. `ubuntu-tweak apply` does not manage the zram package or its config.
+- **Compressed swap**: `[modules.memguard] zram = true` makes install.sh keep
+  `/etc/systemd/zram-generator.conf`, the `systemd-zram-generator` package and `/dev/zram0`
+  (min(RAM / 2, 24 GiB), zstd, priority 100, above the swap file); `ubuntu-tweak apply` reconciles
+  them, `--check` also reports a live `vm.swappiness` that differs. A zram device in use is never
+  torn down; a changed size applies after a reboot. swap-drain never drains zram.
+  `modules/memguard/enable-compression.py` is the one command for a first install (sudo;
+  `--dry-run` needs no root): it turns `zram` on, refuses a profile without `heavy_locks` and
+  `heavy_gate`, copies replaced files to `/var/backups/memguard-compression/<time>/`, runs
+  install.sh and prints before/after.
 - **swap-drain** (HYP-1706): `modules/memguard/swap-drain` → `/usr/local/sbin/swap-drain`,
   run as the root oneshot `swap-drain.service`; shared code (config, readers, decision, state
   file) in `memguard_swap.py` → `/usr/local/lib/memguard/`. Linux never swaps pages back in on
@@ -479,7 +481,7 @@ Tests run both installers against a fake root and never as root:
 
 - `install.sh` of memguard accepts `MEMGUARD_ROOT=DIR` for a **staged install** too (no root
   needed, writes the files and `etc/memguard/installed.sha256` under `DIR`, never calls
-  `systemctl` or `runuser`). `modules/memguard/tests/test_install_check.py` checks the seven files and
+  `systemctl` or `runuser`). `modules/memguard/tests/test_install_check.py` checks the eight files and
   modes, the stamp lines (mode, sha256 of the rendered file, path), idempotency, drift repair, and
   that `--check` exits 0 afterwards, also with `/etc/polkit-1/rules.d` unreadable (the stamp vouches).
 - `apple-hid-battery/install.sh` runs under `APPLE_HID_ROOT` / `APPLE_HID_KVER` with stub
@@ -500,10 +502,10 @@ kernel headers and Secure Boot off for the HID module; never the workstation) ca
 
 Manual checklist, as root in the disposable machine, from a checkout of this repo:
 
-- [ ] `sudo modules/memguard/install.sh` exits 0 and prints `installed` for the seven files plus
+- [ ] `sudo modules/memguard/install.sh` exits 0 and prints `installed` for the eight files plus
       `installed /etc/memguard/installed.sha256`.
 - [ ] `ls -l /etc/memguard/installed.sha256 /usr/local/sbin/swap-drain` shows `root root`;
-      `cat /etc/memguard/installed.sha256` has seven `mode sha256 path` lines.
+      `cat /etc/memguard/installed.sha256` has eight `mode sha256 path` lines.
 - [ ] `modules/memguard/install.sh --check` as an unprivileged user exits 0
       (`memguard: nothing to change`); `echo $?` prints 0.
 - [ ] `sudo modules/memguard/install.sh` again prints `memguard: nothing to change`.

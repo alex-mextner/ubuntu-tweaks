@@ -683,7 +683,7 @@ units, so `install` writes the files, reloads and restarts nothing (the shell ca
 `systemctl show`, so a value written behind systemd's back is drift. A live value that differs while the file is right is drift that one `install` (a reload) fixes; one that survives the reload (another drop-in,
 a runtime `set-property`) makes `install` stop with `needs manual`. The coverage rule claims the two units, so a hand-written extra drop-in in those directories is also shown as tracked. An
 unreachable user manager (no session bus) is an unmet fact (exit 3) for `check` and `needs manual` (run the reload in the desktop session) for `install`, never a pass. Swap draining stays with `memguard` (swap-drain);
-swappiness and zram are not changed without measurements. A tracker (localsearch) scope module was dropped: the schema's
+swappiness and zram are set by the memguard module (docs/specs/memguard.md § Swap hygiene). A tracker (localsearch) scope module was dropped: the schema's
 `ignored-directories-with-content` (`.git`) already skips repository trees, and the indexer already runs at nice 19 and the idle I/O class.
 Tests: `modules/session-priority/tests`.
 

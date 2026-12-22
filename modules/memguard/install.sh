@@ -18,6 +18,8 @@
 # UBUNTU_TWEAK_MODULE_CONFIG (set by ubuntu-tweak from `[modules.memguard]` of the profile) may carry
 # {"swap": {"<key>": value, ...}}: those keys replace the repo copy's in the rendered memguard.toml, in the
 # install and in --check alike (modules/memguard/memguard_options.py). A bad option exits 1 before any write.
+# {"zram": true} also installs zram-generator.conf, the systemd-zram-generator package and starts /dev/zram0.
+# The live vm.swappiness, the package and the zram swap count as drift too (real root only).
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -98,6 +100,15 @@ files=(
   "50-memguard-swap-drain.rules:/etc/polkit-1/rules.d/50-memguard-swap-drain.rules:644"
 )
 
+zram=$(python3 -B "$here/memguard_options.py" --zram)
+if [ "$zram" = 1 ]; then
+  files+=("zram-generator.conf:/etc/systemd/zram-generator.conf:644")
+  if [ -z "$root" ] && { [ -e /etc/default/zramswap ] || [ -e /usr/lib/systemd/system/zram-config.service ]; }; then
+    echo "memguard: another zram tool is installed (zram-tools or zram-config): remove it first" >&2
+    exit 1
+  fi
+fi
+
 render=$(mktemp -d)
 trap 'rm -rf "$render"' EXIT
 changed=()
@@ -148,7 +159,28 @@ if [ "$timer_on" != enabled ]; then
   echo "* swap-drain.timer (${timer_on:-not-found}): systemctl enable --now"
 fi
 
-if [ "${#changed[@]}" = 0 ] && [ "$enable_timer" = 0 ] && [ "$pending" = 0 ]; then
+sysctl_off=0
+zram_package=0
+zram_off=0
+if [ -z "$root" ]; then
+  wanted=$(sed -n 's/^vm\.swappiness *= *//p' "$here/92-memguard.sysctl.conf")
+  if [ "$(cat /proc/sys/vm/swappiness)" != "$wanted" ]; then
+    sysctl_off=1
+    echo "* vm.swappiness is $(cat /proc/sys/vm/swappiness), not $wanted: sysctl -p /etc/sysctl.d/92-memguard.conf"
+  fi
+  if [ "$zram" = 1 ]; then
+    if [ ! -x /usr/lib/systemd/system-generators/zram-generator ]; then
+      zram_package=1
+      echo "* systemd-zram-generator: apt-get install"
+    fi
+    if ! grep -q '^/dev/zram0 ' /proc/swaps; then
+      zram_off=1
+      echo "* /dev/zram0 swap is off: systemctl start dev-zram0.swap"
+    fi
+  fi
+fi
+
+if [ "${#changed[@]}$enable_timer$pending$sysctl_off$zram_package$zram_off" = 000000 ]; then
   echo "memguard: nothing to change"
   [ "$dry" = 1 ] && exit 0
 elif [ "$dry" = 1 ]; then
@@ -164,6 +196,9 @@ for entry in "${changed[@]}"; do
   echo "installed $dst"
   case "$dst" in *.service|*.timer) reload=1 ;; esac
   case "$dst" in *.timer) restart_timer=1 ;; esac
+  case "$dst" in */zram-generator.conf)
+    [ -n "$root" ] || [ "$zram_off" = 1 ] || echo "zram0 is in use: the new configuration applies after a reboot" ;;
+  esac
 done
 # The polkit rules directory is unreadable for the desktop user, so `--check` cannot compare that
 # file; it trusts this stamp (mode, sha256, path per file) written by the last root install.
@@ -180,6 +215,17 @@ fi
 systemctl enable --now swap-drain.timer >/dev/null 2>&1
 # a rewritten timer (e.g. the old hourly one) keeps its old schedule until restarted
 [ "$restart_timer" = 1 ] && systemctl restart swap-drain.timer
+if [ "$sysctl_off" = 1 ]; then sysctl -q -p /etc/sysctl.d/92-memguard.conf; fi
+# after the configuration file: the package's daemon-reload then generates the units from ours
+if [ "$zram_package" = 1 ]; then
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-remove \
+    --no-install-recommends systemd-zram-generator
+fi
+if [ "$zram_off" = 1 ]; then
+  modprobe zram
+  systemctl daemon-reload
+  systemctl start dev-zram0.swap
+fi
 
 echo "=== memguard status ==="
 echo "swap-drain.timer: $(systemctl is-enabled swap-drain.timer) $(systemctl is-active swap-drain.timer)," \

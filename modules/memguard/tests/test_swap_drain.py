@@ -146,10 +146,28 @@ class DryRunDecisions(Case):
         # 3 GB used of a 4 GB swap: under drain_min_used_gb but SwapFree 25 % < 50 %
         self.put("meminfo", meminfo(30000, 3072, swap_total_kb=4 * 1024 * 1024))
         self.put("psi", psi())
-        self.put("swaps", "Filename Type Size Used Priority\n/dev/zram0 partition 4194304 3145728 100\n")
+        self.put("swaps", "Filename Type Size Used Priority\n/dev/sdb2 partition 4194304 3145728 -2\n")
         r = self.run_drain()
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn("would drain /dev/zram0", r.stdout)
+        self.assertIn("would drain /dev/sdb2", r.stdout)
+
+    def test_zram_is_never_drained(self):
+        self.fixtures(avail_mb=27974, used_mb=8000)
+        zram = "/dev/zram0 partition 25165824 12582912 100\n"
+        self.put("meminfo", meminfo(27974, 20288, swap_total_kb=SWAP_KB + 25165824))
+        self.put("swaps", swaps(8000) + zram)
+        r = self.run_drain()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("would drain /swap_new.img", r.stdout)
+        self.assertNotIn("zram", r.stdout)
+        self.put("swaps", swaps(0) + zram)
+        r = self.run_drain()
+        self.assertEqual(r.returncode, 10, r.stdout)
+        self.assertIn("skip zram", r.stdout)
+
+    def test_headroom_never_falls_below_the_abort_floor(self):
+        cfg, total = ms.DEFAULTS, 128 * ms.GB_KB
+        self.assertGreaterEqual(ms.headroom_kb(cfg, total), ms.abort_floor_kb(cfg, total))
 
     def test_insufficient_headroom_skips(self):
         self.fixtures(avail_mb=20 * 1024, used_mb=15 * 1024)

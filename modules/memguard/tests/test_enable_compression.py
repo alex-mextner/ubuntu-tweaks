@@ -1,6 +1,7 @@
 """enable-compression.py: the refusals that protect the machine, and what gets backed up."""
 
 import importlib.util
+import json
 import os
 import shutil
 import sys
@@ -31,20 +32,37 @@ class EnableCompression(unittest.TestCase):
         (self.tmp / "profile.toml").write_text(text)
         return self.tmp
 
-    def test_profile_options_reach_the_installer_as_apply_renders_them(self):
-        raw = ec.module_config(self.profile(HEAVY))
-        self.assertIn('"heavy_locks":["/tmp/x.lock"]', raw)
+    def test_the_installer_gets_the_profile_options_with_zram_on(self):
+        options = json.loads(ec.module_config(self.profile(HEAVY), self.tmp))
+        self.assertEqual((options["zram"], options["swap"]["heavy_locks"]), (True, ["/tmp/x.lock"]))
 
-    def test_refuses_a_profile_without_the_heavy_run_protection(self):
-        for text in ("[modules.memguard]\nenabled = true\n", '[modules.memguard.swap]\nheavy_gate = "auto"\n'):
-            with self.assertRaisesRegex(ec.Stop, "heavy_locks"):
-                ec.module_config(self.profile(text))
+    def test_refuses_a_disabled_module_or_one_without_the_heavy_run_protection(self):
+        for text, why in (
+            ("[modules.memguard]\nenabled = true\n", "heavy_locks"),
+            ('[modules.memguard.swap]\nheavy_gate = "auto"\n', "heavy_locks"),
+            ("[modules.memguard]\nenabled = false\n" + HEAVY, "disables"),
+        ):
+            with self.assertRaisesRegex(ec.Stop, why):
+                ec.module_config(self.profile(text), self.tmp)
 
     def test_real_run_without_root_stops_before_any_command(self):
         with mock.patch.object(os, "geteuid", return_value=1000), mock.patch.object(ec, "run") as run:
             with self.assertRaisesRegex(ec.Stop, "sudo"):
-                ec.apply(self.profile(HEAVY), dry_run=False)
+                ec.apply(self.profile(HEAVY), self.tmp, dry_run=False)
         run.assert_not_called()
+
+    def test_an_oom_killer_that_stopped_is_a_failure_one_never_installed_is_not(self):
+        ok = {
+            "swappiness": "10",
+            "zram": "24576 MiB, zstd, priority 100",
+            "heavy-run guard": "ok: locks x",
+            "swap-drain.timer": "active",
+            "earlyoom.service": "inactive",
+            "systemd-oomd.service": "active",
+        }
+        self.assertEqual(ec.failures(ok, ok, "10"), [])
+        after = {**ok, "systemd-oomd.service": "failed", "zram": "4096 MiB, lzo-rle, priority 5"}
+        self.assertEqual(len(ec.failures(ok, after, "10")), 2)
 
     def test_kernel_without_zram_is_refused(self):
         with self.assertRaisesRegex(ec.Stop, "no zram support"):
