@@ -6,7 +6,7 @@
 # --- drain conditions: swap-drain runs only when all hold; each skip logs the failing one ---
 drain_min_used_gb = 4.0          # SwapUsed >= this ...
 drain_below_free_pct = 50.0      # ... or SwapFree below this % of SwapTotal
-drain_headroom_gb = 8.0          # MemAvailable - SwapUsed(device) >= max(this GB,
+drain_headroom_gb = 8.0          # MemAvailable - SwapUsed(device) >= max(this GB, abort floor + 2 GB,
 drain_headroom_pct = 5.0         #   this % of MemTotal): RAM keeps headroom after the pages return
                                  #   (20 % was unsatisfiable on a box whose full swap is ~= 20 % of RAM)
 psi_some_avg60_max = 5.0         # /proc/pressure/memory some avg60 below this

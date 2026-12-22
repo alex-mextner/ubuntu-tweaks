@@ -6,11 +6,11 @@
 
 Steps, in order; the first failure stops the run:
 
-1. checks: root, the kernel ships zram, the module is not disabled and the profile's `[modules.memguard.swap]`
-   keeps the heavy-run protection (heavy_locks and heavy_gate). The profile is found and read as
+1. checks: root, the kernel ships zram, the profile enables the module with `zram = true`, and its
+   `[modules.memguard.swap]` keeps the heavy-run protection (heavy_locks and heavy_gate). The profile is found and read as
    `ubuntu-tweak apply` does, so a later apply renders the same files;
 2. back up every installed file the run replaces into /var/backups/memguard-compression/<time>/;
-3. install.sh with `zram = true`: the diff of every change, the files, the sysctl, the
+3. install.sh: the diff of every change, the files, the sysctl, the
    systemd-zram-generator package and the /dev/zram0 swap;
 4. check the result and print before/after; exit 1 when a protection is not active.
 
@@ -76,7 +76,7 @@ def check_kernel(modules: Path, control: Path) -> None:
 
 
 def module_config(profile_dir: Path | None, home: Path) -> str:
-    """The JSON `ubuntu-tweak apply` hands to memguard's installer for this machine, with `zram` on."""
+    """The JSON `ubuntu-tweak apply` hands to memguard's installer for this machine."""
     sys.path.insert(0, str(REPO))
     from ubuntu_tweaks import identity  # noqa: PLC0415 - needs REPO on sys.path
     from ubuntu_tweaks.errors import UbuntuTweakError  # noqa: PLC0415
@@ -100,7 +100,12 @@ def module_config(profile_dir: Path | None, home: Path) -> str:
             f"the profile {profile.root} sets no [modules.memguard.swap] {', '.join(missing)}: installing without "
             "it would let a drain start during a heavy run. Nothing was changed."
         )
-    return json.dumps({**options, "zram": True}, sort_keys=True)
+    if options.get("zram") is not True:
+        raise Stop(
+            f"the profile does not declare compressed swap. Add to {profile.machine_toml}:\n"
+            "[modules.memguard]\nzram = true\nNothing was changed."
+        )
+    return json.dumps(options, sort_keys=True)
 
 
 def replaced_by_install(preview: str) -> list[Path]:

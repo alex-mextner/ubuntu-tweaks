@@ -158,6 +158,12 @@ class Install(unittest.TestCase):
         with open(conf) as f:
             self.assertIn("compression-algorithm = zstd", f.read())
         self.assertEqual(self.run_install("--check", options={"zram": True}).returncode, 0)
+        self.assertEqual(self.run_install(options={"swap": {}}).returncode, 0)  # unset: left as it is
+        with open(conf) as f:
+            self.assertIn("[zram0]", f.read())
+        self.assertEqual(self.run_install(options={"zram": False}).returncode, 0)
+        with open(conf) as f:
+            self.assertNotIn("[zram0]", f.read())
         r = self.run_install(options={"zram": "yes"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("zram must be true or false", r.stderr)

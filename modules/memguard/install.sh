@@ -18,7 +18,8 @@
 # UBUNTU_TWEAK_MODULE_CONFIG (set by ubuntu-tweak from `[modules.memguard]` of the profile) may carry
 # {"swap": {"<key>": value, ...}}: those keys replace the repo copy's in the rendered memguard.toml, in the
 # install and in --check alike (modules/memguard/memguard_options.py). A bad option exits 1 before any write.
-# {"zram": true} also installs zram-generator.conf, the systemd-zram-generator package and starts /dev/zram0.
+# {"zram": true} also installs zram-generator.conf, the systemd-zram-generator package and starts /dev/zram0;
+# {"zram": false} replaces a zram-generator.conf this module wrote with one that creates no device.
 # The live vm.swappiness, the package and the zram swap count as drift too (real root only).
 set -euo pipefail
 
@@ -103,10 +104,14 @@ files=(
 zram=$(python3 -B "$here/memguard_options.py" --zram)
 if [ "$zram" = 1 ]; then
   files+=("zram-generator.conf:/etc/systemd/zram-generator.conf:644")
-  if [ -z "$root" ] && { [ -e /etc/default/zramswap ] || [ -e /usr/lib/systemd/system/zram-config.service ]; }; then
+  # the units, not /etc/default/zramswap: that conffile stays behind after `apt remove zram-tools`
+  if [ -z "$root" ] && { [ -e /usr/lib/systemd/system/zramswap.service ] ||
+    [ -e /usr/lib/systemd/system/zram-config.service ]; }; then
     echo "memguard: another zram tool is installed (zram-tools or zram-config): remove it first" >&2
     exit 1
   fi
+elif [ "$zram" = 0 ] && grep -qs '^# installed by ubuntu-tweaks/memguard' "$root/etc/systemd/zram-generator.conf"; then
+  files+=("zram-generator-off.conf:/etc/systemd/zram-generator.conf:644")
 fi
 
 render=$(mktemp -d)
@@ -197,7 +202,7 @@ for entry in "${changed[@]}"; do
   case "$dst" in *.service|*.timer) reload=1 ;; esac
   case "$dst" in *.timer) restart_timer=1 ;; esac
   case "$dst" in */zram-generator.conf)
-    [ -n "$root" ] || [ "$zram_off" = 1 ] || echo "zram0 is in use: the new configuration applies after a reboot" ;;
+    [ -n "$root" ] || [ "$zram_off" = 1 ] || echo "a running zram0 stays: the new configuration applies after a reboot" ;;
   esac
 done
 # The polkit rules directory is unreadable for the desktop user, so `--check` cannot compare that
@@ -218,8 +223,10 @@ systemctl enable --now swap-drain.timer >/dev/null 2>&1
 if [ "$sysctl_off" = 1 ]; then sysctl -q -p /etc/sysctl.d/92-memguard.conf; fi
 # after the configuration file: the package's daemon-reload then generates the units from ours
 if [ "$zram_package" = 1 ]; then
-  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-remove \
-    --no-install-recommends systemd-zram-generator
+  # no prompt and no terminal on stdin: under sudo-rs apt-get otherwise stops on SIGTTOU (spec: ubuntu-tweak-cli.md)
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 APT_LISTCHANGES_FRONTEND=none \
+    apt-get -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+    install -y --no-remove --no-install-recommends systemd-zram-generator </dev/null
 fi
 if [ "$zram_off" = 1 ]; then
   modprobe zram

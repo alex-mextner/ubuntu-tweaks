@@ -160,14 +160,16 @@ class DryRunDecisions(Case):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("would drain /swap_new.img", r.stdout)
         self.assertNotIn("zram", r.stdout)
-        self.put("swaps", swaps(0) + zram)
+        # a full zram and a small disk leftover: neither trigger fires on zram's account
+        self.put("meminfo", meminfo(27974, 12338, swap_total_kb=SWAP_KB + 25165824))
+        self.put("swaps", swaps(50) + zram)
         r = self.run_drain()
         self.assertEqual(r.returncode, 10, r.stdout)
-        self.assertIn("skip zram", r.stdout)
+        self.assertIn("skip min_used", r.stdout)
 
     def test_headroom_never_falls_below_the_abort_floor(self):
         cfg, total = ms.DEFAULTS, 128 * ms.GB_KB
-        self.assertGreaterEqual(ms.headroom_kb(cfg, total), ms.abort_floor_kb(cfg, total))
+        self.assertGreaterEqual(ms.headroom_kb(cfg, total), ms.abort_floor_kb(cfg, total) + 2 * ms.GB_KB)
 
     def test_insufficient_headroom_skips(self):
         self.fixtures(avail_mb=20 * 1024, used_mb=15 * 1024)

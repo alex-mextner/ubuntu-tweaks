@@ -10,7 +10,7 @@ the comment after it; a key the file does not know, a value of the wrong type or
 desktop user itself) is refused before anything is written.
 
     memguard_options.py < memguard.toml      # prints the file with the options applied
-    memguard_options.py --zram               # prints 1 when `zram = true`, else 0
+    memguard_options.py --zram               # prints 1 / 0 for `zram = true` / `false`, nothing when unset
 
 Public API: ``apply(options, text) -> str``, ``OptionsError``.
 """
@@ -132,7 +132,8 @@ def main(env: Mapping[str, str], argv: list[str]) -> int:
         return 1
     try:
         if argv == ["--zram"]:
-            print(int(zram_enabled(options)))
+            # "" = the profile says nothing: install.sh then leaves zram as it is
+            print(int(zram_enabled(options)) if "zram" in options else "")
             return 0
         text = apply(options, sys.stdin.buffer.read().decode("utf-8"))
         sys.stdout.buffer.write(text.encode("utf-8"))

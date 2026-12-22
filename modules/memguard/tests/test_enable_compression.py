@@ -16,7 +16,9 @@ spec = importlib.util.spec_from_file_location("enable_compression", SCRIPT)
 ec = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ec)
 
-HEAVY = """[modules.memguard.swap]
+HEAVY = """[modules.memguard]
+zram = true
+[modules.memguard.swap]
 heavy_locks = ["/tmp/x.lock"]
 heavy_gate = "auto"
 heavy_hook = "~/hook.json"
@@ -32,7 +34,7 @@ class EnableCompression(unittest.TestCase):
         (self.tmp / "profile.toml").write_text(text)
         return self.tmp
 
-    def test_the_installer_gets_the_profile_options_with_zram_on(self):
+    def test_the_installer_gets_the_profile_options(self):
         options = json.loads(ec.module_config(self.profile(HEAVY), self.tmp))
         self.assertEqual((options["zram"], options["swap"]["heavy_locks"]), (True, ["/tmp/x.lock"]))
 
@@ -40,7 +42,8 @@ class EnableCompression(unittest.TestCase):
         for text, why in (
             ("[modules.memguard]\nenabled = true\n", "heavy_locks"),
             ('[modules.memguard.swap]\nheavy_gate = "auto"\n', "heavy_locks"),
-            ("[modules.memguard]\nenabled = false\n" + HEAVY, "disables"),
+            (HEAVY.replace("zram = true", "enabled = false"), "disables"),
+            (HEAVY.replace("zram = true", ""), "zram = true"),
         ):
             with self.assertRaisesRegex(ec.Stop, why):
                 ec.module_config(self.profile(text), self.tmp)

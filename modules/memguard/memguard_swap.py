@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 
 MB_KB = 1024  # kB per MiB
 GB_KB = 1024 * 1024  # kB per GiB
+ABORT_MARGIN_GB = 2.0      # drain headroom above the watchdog's abort floor
 
 CONFIG_PATH = "/etc/memguard/memguard.toml"
 STATE_DIR = "/run/memguard"
@@ -183,9 +184,9 @@ class Sources:
 
 # ----------------------------------------------------------------------------- decision
 def headroom_kb(cfg, mem_total_kb):
-    # never below the watchdog's floor: a drain admitted under it would only be aborted
+    # a margin above the watchdog's floor: a drain that ends on the floor would only be aborted
     return max(cfg["drain_headroom_gb"] * GB_KB, cfg["drain_headroom_pct"] / 100 * mem_total_kb,
-               abort_floor_kb(cfg, mem_total_kb))
+               abort_floor_kb(cfg, mem_total_kb) + ABORT_MARGIN_GB * GB_KB)
 
 
 def abort_floor_kb(cfg, mem_total_kb):
@@ -210,8 +211,12 @@ def describe(snap):
 
 def drainable(snap, cfg):
     """Devices whose pages RAM can take now (most used first), or a (reason, detail) skip."""
-    used = snap.swap_used_kb
-    free_pct = snap.swap_free_kb * 100 / snap.swap_total_kb if snap.swap_total_kb else 100.0
+    # zram is never drained and counts in no trigger: its pages are already in RAM, and `swapoff` makes systemd
+    # stop the generator's setup unit (BindsTo=dev-zramN.swap), which resets the device before `swapon`
+    zram = [d for d in snap.devices if is_zram(d.name)]
+    total = snap.swap_total_kb - sum(d.size_kb for d in zram)
+    used = max(snap.swap_used_kb - sum(d.used_kb for d in zram), 0)
+    free_pct = max(total - used, 0) * 100 / total if total > 0 else 100.0
     if used < cfg["drain_min_used_gb"] * GB_KB and free_pct >= cfg["drain_below_free_pct"]:
         return None, (
             "min_used",
@@ -219,12 +224,8 @@ def drainable(snap, cfg):
             f"{free_pct:.0f}% >= {cfg['drain_below_free_pct']:g}%",
         )
     need = headroom_kb(cfg, snap.mem_total_kb)
-    # zram is never drained: its pages are already in RAM, and `swapoff` makes systemd stop the
-    # generator's setup unit (BindsTo=dev-zramN.swap), which resets the device before `swapon`
-    devices = sorted((d for d in snap.devices if d.used_kb > 0 and not is_zram(d.name)),
+    devices = sorted((d for d in snap.devices if d.used_kb > 0 and d not in zram),
                      key=lambda d: d.used_kb, reverse=True)
-    if not devices and any(d.used_kb > 0 for d in snap.devices):
-        return None, ("zram", "only zram holds swapped pages; it is never drained")
     fits = [d for d in devices if snap.avail_kb - d.used_kb >= need]
     if not fits:
         biggest = devices[0].used_kb if devices else used
