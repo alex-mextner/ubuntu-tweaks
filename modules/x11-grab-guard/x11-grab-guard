@@ -1,0 +1,41 @@
+#!/usr/bin/python3 -B
+"""x11-grab-guard module: agent processes cannot start a program that takes the owner's pointer.
+
+    x11-grab-guard check     exit 0 satisfied, 3 unsatisfied (read-only)
+    x11-grab-guard status    the same facts, one line each
+    x11-grab-guard plan      what install would change
+    x11-grab-guard install   as the desktop user: the shim in ~/.local/bin, one per grabber present
+    x11-grab-guard retire-check | retire-plan | retire
+                             while the module is disabled: none of its shims is left
+
+Spec: docs/specs/ubuntu-tweak-cli.md, *X11 grab guard*.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from x11_grab_guard_lib import X11GrabGuard  # noqa: E402
+
+from ubuntu_tweaks.module_script import ModuleError, invoking_account, main  # noqa: E402
+
+
+def build() -> X11GrabGuard:
+    if os.geteuid() == 0:
+        raise ModuleError("x11-grab-guard installs into the desktop user's home: run it as that user, not as root")
+    return X11GrabGuard(invoking_account(os.environ).home)
+
+
+if __name__ == "__main__":
+    try:
+        module = build()
+    except ModuleError as error:
+        sys.stderr.write(f"x11-grab-guard: {error}\n")
+        sys.exit(1)
+    sys.exit(main(module, sys.argv[1:], out=sys.stdout, err=sys.stderr))
