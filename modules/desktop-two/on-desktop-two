@@ -69,6 +69,7 @@ class Window:
     pid: int | None
     startup_id: str | None
     desktop: int | None  # None: the window manager has not said yet
+    leader_id: str | None = None  # the startup id on its client leader, where GTK keeps that of the last launch
 
 
 # ---- the X11 side ----
@@ -217,19 +218,25 @@ class X11:
         value = self._property(self._root, "_NET_CLIENT_LIST")
         return value if isinstance(value, list) else []
 
+    def _text(self, window: int, name: str) -> str | None:
+        value = self._property(window, name)
+        return value.rstrip(b"\0").decode(errors="replace") if isinstance(value, bytes) else None
+
     def window(self, ident: int) -> Window:
         """A window that is gone reads as one with no desktop."""
         classes = self._property(ident, "WM_CLASS")
-        startup_id = self._property(ident, "_NET_STARTUP_ID")
+        leader = self._number(ident, "WM_CLIENT_LEADER")
         return Window(
             ident,
             tuple(part.decode(errors="replace") for part in classes.split(b"\0") if part)
             if isinstance(classes, bytes)
             else (),
             self._res.pid(self._display, ident) or self._number(ident, "_NET_WM_PID"),
-            startup_id.rstrip(b"\0").decode(errors="replace") if isinstance(startup_id, bytes) else None,
+            self._text(ident, "_NET_STARTUP_ID"),
             self._number(ident, "_NET_WM_DESKTOP"),  # set by mutter for every client; None: not yet, or gone
+            self._text(leader, "_NET_STARTUP_ID") if leader else None,
         )
+
 
     def desktops(self) -> int:
         return self._number(self._root, "_NET_NUMBER_OF_DESKTOPS") or 0
@@ -457,7 +464,11 @@ class Placer:
         a single instance opens the owner's later windows in the process we started."""
         if window.startup_id == self._startup_id or self._marker in window.classes:
             return True
-        return window.startup_id is None and window.pid is not None and self._owns(window.pid)
+        if window.startup_id is not None or window.pid is None or not self._owns(window.pid):
+            return False
+        # The leader names the last launch its process was asked for: the first window of a program a launcher gave its
+        # own id is ours all the same, a later one under another id is the owner's.
+        return not self.ours or window.leader_id in (None, self._startup_id)
 
     def _report(self, ident: int, how: str) -> None:
         self._log(f"on-desktop-two: window {ident:#x} on workspace {TARGET + 1} ({how})")

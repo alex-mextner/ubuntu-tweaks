@@ -134,14 +134,32 @@ class Shim(unittest.TestCase):
             ("xprop", ["-d", ":0"]),
             ("xkill", ["-d", ":0"]),
             ("maim", ["-sx", ":0"]),
+            ("scrot", ["--disp=:0", "-s"]),
+            ("scrot", ["--di", ":0", "-s"]),
+            ("scrot", ["-uD", ":0", "-s"]),
+            ("maim", ["-sx:0"]),
+            ("slop", ["--xdisp=:0"]),
         )
         for name, arguments in owners:
             for display in ("", ":99"):
                 done = self.run_shim(name, arguments, AGENT="1", DISPLAY=display)
                 self.assertEqual(done.returncode, 126, (name, arguments, display))
-        for name, arguments in (("xprop", ["-display", ":99"]), ("maim", ["-x:99", "-s"])):
+        for name, arguments in (
+            ("xprop", ["-display", ":99"]),
+            ("maim", ["-x:99", "-s"]),
+            ("scrot", ["-s", "-F/tmp/Diagram.png"]),  # the D belongs to a file name, not to -D
+            ("scrot", ["-s", "--", "-D:0"]),
+        ):
+            done = self.run_shim(name, arguments, AGENT="1", DISPLAY=":99")
+            self.assertEqual(done.returncode, 0, (name, arguments, done.stderr))
+        on_the_owners_display = (
+            ("scrot", ["-s", "-Fshot-D:99.png"]),
+            ("xwininfo", ["-display", "", "-tree"]),  # an empty name opens $DISPLAY
+            ("scrot", ["--display=", "-s"]),
+        )
+        for name, arguments in on_the_owners_display:
             done = self.run_shim(name, arguments, AGENT="1", DISPLAY=":0")
-            self.assertEqual(done.returncode, 0, (name, done.stderr))
+            self.assertEqual(done.returncode, 126, (name, arguments))
 
     def test_python_read_by_a_shell_never_reaches_the_real_import(self):
         script = self.root / "server-run"

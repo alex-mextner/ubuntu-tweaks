@@ -46,6 +46,17 @@ run_real() {
 [ -n "${AGENT:-}${CLAUDECODE:-}${OMPCODE:-}${CODEX_THREAD_ID:-}${CODEX_SANDBOX:-}${CODEX_SANDBOX_NETWORK_DISABLED:-}${OPENCODE:-}${RIG_AGENT_ID:-}" ] ||
     run_real "$@"
 
+# What is left of an option group after its leading letters from $2, the ones that take no value.
+past_flags() {
+    rest=${1#-}
+    while :; do
+        case $rest in
+            [$2]*) rest=${rest#?} ;;
+            *) break ;;
+        esac
+    done
+}
+
 # Whether the program would run on a private display: its own display option wins over DISPLAY.
 # xvfb-run starts at :99; a login session's X server is :0, :1, ...
 private_display() {
@@ -58,15 +69,25 @@ private_display() {
             continue
         fi
         case $name:$argument in
-            scrot:-D | scrot:--display | maim:--xdisplay | slop:--xdisplay | *:-display) wanted=yes ;;
+            *:--) break ;;
+            scrot:--di*=* | maim:--xd*=* | slop:--xd*=*) target=${argument#*=} ;;
+            scrot:--di* | maim:--xd* | slop:--xd* | *:-display) wanted=yes ;;
             xprop:-d | xwininfo:-d | xwd:-d | xkill:-d*) wanted=yes ;;
-            scrot:--display=* | maim:--xdisplay=* | slop:--xdisplay=*) target=${argument#*=} ;;
-            scrot:-D?*) target=${argument#*-D} ;;
-            maim:-x?* | slop:-x?*) target=${argument#*-x} ;;
-            maim:--* | slop:--*) ;;
-            maim:-*x | slop:-*x) wanted=yes ;; # `-x`, or a group ending in it: `-sx`
+            scrot:--* | maim:--* | slop:--*) ;;
+            scrot:-* | maim:-* | slop:-*)
+                # `-D:0`, `-uD :0`, `-sx:0`: the letter counts only where no option before it takes the rest
+                case $name in
+                    scrot) past_flags "$argument" bcfhimopuvz && letter=D ;;
+                    *) past_flags "$argument" hvsuknloq && letter=x ;;
+                esac
+                case $rest in
+                    "$letter") wanted=yes ;;
+                    "$letter"?*) target=${rest#?} ;;
+                esac
+                ;;
         esac
     done
+    [ -n "$target" ] || target=${DISPLAY:-} # Xlib opens $DISPLAY for an empty name
     case $target in
         '' | :[2-9][0-9] | :[2-9][0-9].* | :[1-9][0-9][0-9]*) return 0 ;;
     esac

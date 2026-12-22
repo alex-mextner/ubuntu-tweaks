@@ -9,7 +9,8 @@ For a process an agent harness started (`AGENT`, `CLAUDECODE`, `OMPCODE`, `CODEX
 click: `import` without `-window`, `xprop`/`xwininfo`/`xwd` without `-root`/`-id`/`-name`, `xkill` without `-id`,
 `xdotool selectwindow`, `slop`, `scrot -s`, `maim -s`, and `gnome-screenshot -a/-i`. Everything else, every process
 without an agent marker, and a private display (`DISPLAY=:20` or higher, or none; the program's own display option,
-`-display`, `scrot -D` or `maim -x`, wins over `DISPLAY`; not for `gnome-screenshot`) get the
+`-display`, `scrot -D` or `maim -x`, abbreviated or in a group, wins over `DISPLAY`, and an empty name there means
+`$DISPLAY`; not for `gnome-screenshot`) get the
 next program of that name on PATH with the same arguments. A program started by absolute path, or found on a PATH that
 puts another directory before `~/.local/bin`, is not seen; the text gate `x11-grab-gate` in agent-tools covers command
 lines. A shim whose program was removed is removed by the next apply, and switching the module off

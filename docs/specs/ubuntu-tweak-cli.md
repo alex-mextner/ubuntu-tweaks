@@ -427,7 +427,7 @@ that is absolute or contains `..` are invalid config (exit 2).
     (`retire <module>: <command>`, through sudo only for `root = true`, scope = the module name, so `--only`
     selects it): satisfied once `retire_check` exits 0, so a second `apply` has nothing to do, and a piece that
     comes back (a timer enabled again, a file written again) is drift. An enabled module never runs its
-    retirement; a disabled one without it stays only skipped. `audio-health` declares one.
+    retirement; a disabled one without it stays only skipped. `audio-health` and `x11-grab-guard` declare one.
     A `system` module may also set `root = false`, `preview` and `repo` (the default git URL of the tool it
     installs, handed to the installer as the option `repo`: *Author-published tool modules*), read
     `UBUNTU_TWEAK_MODULE_CONFIG` and exit 10 from its installer; see *Init pipeline*.

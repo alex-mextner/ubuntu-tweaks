@@ -24,6 +24,15 @@ window appeared. Name the real Chrome binary: `~/.local/bin/google-chrome` is he
 workspace; when it is the one in view the window appears there. A window on a secondary monitor with
 `workspaces-only-on-primary` is on every workspace and is reported as not placed.
 
+Known limits:
+
+- The announcement is stamped ahead of time so that it outlives a slow start. A window that ends up in view anyway (the
+  owner switched to workspace 2 meanwhile, or it lands on a second monitor) can then take the focus.
+- With `--once` the announcement ends with the first window: a splash screen's main window may open on the workspace in
+  view. Leave out `--once` for such an application.
+- On a signal or a timeout every process that inherited the application's environment is ended, a browser it opened
+  included.
+
 Exit status: the application's; 2 usage, 3 no usable X display or no second workspace, 4 no window within `--timeout`
 (60 s), 5 a window could not be placed, 127 no such program. Tests: `modules/desktop-two/tests` (a fake X server with
 mutter 50.1's rules).

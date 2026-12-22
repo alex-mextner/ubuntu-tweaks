@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import time
+import types
 import unittest
 from pathlib import Path
 
@@ -97,7 +98,7 @@ class FakeX:
     def at(self, delay, callback):
         self.scheduled.append((self.clock() + delay, callback))
 
-    def map(self, classes=("app", "App"), pid=None, startup_id=None, sticky=False, ident=None):
+    def map(self, classes=("app", "App"), pid=None, startup_id=None, sticky=False, ident=None, leader_id=None):
         self.ids += 1
         ident = ident or 0x100 + self.ids  # X gives a new client the ids of a closed one
         desktop = self.now_on
@@ -114,7 +115,7 @@ class FakeX:
         if sticky:
             self.sticky.add(ident)
             desktop = tool.ALL_DESKTOPS
-        self.windows[ident] = tool.Window(ident, classes, pid, startup_id, desktop)
+        self.windows[ident] = tool.Window(ident, classes, pid, startup_id, desktop, leader_id)
         return ident
 
     def close(self, ident):
@@ -349,6 +350,34 @@ class Failures(unittest.TestCase):
         self.assertEqual(world.x.windows[owners[0]].desktop, 0)
         self.assertNotIn(owners[0], [ident for ident, _ in world.x.requests])
 
+    def test_the_launch_named_on_the_client_leader_only_counts_after_the_first_window(self):
+        world = World()
+        later = []
+
+        def app(argv, env):
+            # the first window of a program a launcher gave its own id; then one the owner asked that instance for
+            world.x.at(1, lambda: world.x.map(("gimp", "Gimp"), Child.pid, leader_id="gtk-launch-1"))
+            world.x.at(5, lambda: later.append(world.x.map(("gimp", "Gimp"), Child.pid, leader_id="gnome-shell-2")))
+            world.x.at(9, lambda: setattr(world.child, "returncode", 0))
+            world.x.at(9, lambda: [world.x.close(ident) for ident in list(world.x.windows)])
+
+        world.app = app
+        self.assertEqual(world.run("--", "thing"), 0, world.lines)
+        self.assertEqual(len(world.x.requests), 1)
+        self.assertNotEqual(world.x.requests[0][0], later[0])
+
+    def test_a_leader_naming_our_launch_does_not_make_a_foreign_process_ours(self):
+        world = World()
+        owner = []
+
+        def app(argv, env):
+            marker = env["DESKTOP_STARTUP_ID"]
+            world.x.at(1, lambda: owner.append(world.x.map(("gedit", "Gedit"), 999, leader_id=marker)))
+
+        world.app = app
+        self.assertEqual(world.run("--once", "--timeout", "5", "--", "thing"), 4, world.lines)
+        self.assertEqual(world.x.requests, [])
+
     def test_a_process_that_is_not_ours_is_never_signalled_though_its_window_is_placed(self):
         world = World()
 
@@ -509,6 +538,21 @@ class Wire(unittest.TestCase):
             self.assertEqual({len(chunk) for chunk in chunks}, {20})
             self.assertEqual(b"".join(chunks).split(b"\0", 1)[0].decode(), message)
             self.assertIn(b"\0", b"".join(chunks))
+
+
+class Reading(unittest.TestCase):
+    def test_the_client_leaders_startup_id_is_read_apart_from_the_windows_own(self):
+        # GTK writes the id of the last launch on WM_CLIENT_LEADER only
+        x = tool.X11.__new__(tool.X11)
+        properties = {
+            (1, "WM_CLIENT_LEADER"): [2],
+            (2, "_NET_STARTUP_ID"): b"gnome-shell-1",
+            (1, "_NET_WM_DESKTOP"): [0],
+        }
+        x._property = lambda window, name: properties.get((window, name))
+        x._res, x._display = types.SimpleNamespace(pid=lambda display, window: 42), None
+        window = x.window(1)
+        self.assertEqual((window.startup_id, window.leader_id), (None, "gnome-shell-1"))
 
 
 if __name__ == "__main__":
