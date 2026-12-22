@@ -148,6 +148,26 @@ class Install(unittest.TestCase):
             self.assertIn("nope", result.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.root, "etc")))
 
+    def test_zram_adds_its_configuration_to_the_install_and_the_check(self):
+        conf = os.path.join(self.root, "etc/systemd/zram-generator.conf")
+        self.assertEqual(self.run_install(options={"swap": {}}).returncode, 0)
+        self.assertFalse(os.path.exists(conf))
+        r = self.run_install("--check", options={"zram": True})
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(self.run_install(options={"zram": True}).returncode, 0)
+        with open(conf) as f:
+            self.assertIn("compression-algorithm = zstd", f.read())
+        self.assertEqual(self.run_install("--check", options={"zram": True}).returncode, 0)
+        self.assertEqual(self.run_install(options={"swap": {}}).returncode, 0)  # unset: left as it is
+        with open(conf) as f:
+            self.assertIn("[zram0]", f.read())
+        self.assertEqual(self.run_install(options={"zram": False}).returncode, 0)
+        with open(conf) as f:
+            self.assertNotIn("[zram0]", f.read())
+        r = self.run_install(options={"zram": "yes"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("zram must be true or false", r.stderr)
+
     def test_invalid_json_fails(self):
         env = dict(os.environ, MEMGUARD_USER=USER, MEMGUARD_ROOT=self.root, UBUNTU_TWEAK_MODULE_CONFIG="{x")
         result = subprocess.run([INSTALL, "--check"], env=env, capture_output=True, text=True, timeout=60)

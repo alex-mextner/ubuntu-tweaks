@@ -3,12 +3,14 @@
 
 Used by install.sh, in both the install and `--check`, so the installed file and the comparison are rendered by
 the same code. The engine hands the profile's `[modules.memguard]` table to the installer as JSON in
-UBUNTU_TWEAK_MODULE_CONFIG (spec: docs/specs/ubuntu-tweak-cli.md, *Service modules*); the only key is `swap`, a table
+UBUNTU_TWEAK_MODULE_CONFIG (spec: docs/specs/ubuntu-tweak-cli.md, *Service modules*). Keys: `zram` (a boolean, see
+``zram_enabled``) and `swap`, a table
 of `[swap]` keys of memguard.toml (docs/specs/memguard.md). Each value replaces the assignment of that key and keeps
 the comment after it; a key the file does not know, a value of the wrong type or `user` (the installer resolves the
 desktop user itself) is refused before anything is written.
 
     memguard_options.py < memguard.toml      # prints the file with the options applied
+    memguard_options.py --zram               # prints 1 / 0 for `zram = true` / `false`, nothing when unset
 
 Public API: ``apply(options, text) -> str``, ``OptionsError``.
 """
@@ -73,12 +75,21 @@ def _toml_string(key: str, value: str) -> str:
     return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
+def zram_enabled(options: Mapping[str, object]) -> bool:
+    """`[modules.memguard] zram`: install and keep compressed swap (read by install.sh, not by memguard.toml)."""
+    value = options.get("zram", False)
+    if not isinstance(value, bool):
+        raise OptionsError(f"[modules.memguard] zram must be true or false, got {value!r}")
+    return value
+
+
 def apply(options: Mapping[str, object], text: str) -> str:
     if not isinstance(options, Mapping):
         raise OptionsError("[modules.memguard] must be a table")
-    unknown = sorted(set(options) - {"swap"})
+    unknown = sorted(set(options) - {"swap", "zram"})
     if unknown:
-        raise OptionsError(f"[modules.memguard] unknown option(s): {', '.join(unknown)} (the table is `swap`)")
+        raise OptionsError(f"[modules.memguard] unknown option(s): {', '.join(unknown)} (known: `swap`, `zram`)")
+    zram_enabled(options)
     swap = options.get("swap", {})
     if not isinstance(swap, Mapping):
         raise OptionsError("[modules.memguard.swap] must be a table")
@@ -112,7 +123,7 @@ def _validate_as_memguard_does(text: str) -> None:
             raise OptionsError(str(error).replace(handle.name, "memguard.toml")) from error
 
 
-def main(env: Mapping[str, str]) -> int:
+def main(env: Mapping[str, str], argv: list[str]) -> int:
     raw = env.get(CONFIG_ENV, "")
     try:
         options = json.loads(raw) if raw.strip() else {}
@@ -120,6 +131,10 @@ def main(env: Mapping[str, str]) -> int:
         sys.stderr.write(f"memguard: {CONFIG_ENV} is not valid JSON: {error}\n")
         return 1
     try:
+        if argv == ["--zram"]:
+            # "" = the profile says nothing: install.sh then leaves zram as it is
+            print(int(zram_enabled(options)) if "zram" in options else "")
+            return 0
         text = apply(options, sys.stdin.buffer.read().decode("utf-8"))
         sys.stdout.buffer.write(text.encode("utf-8"))
     except OptionsError as error:
@@ -129,4 +144,4 @@ def main(env: Mapping[str, str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(os.environ))
+    sys.exit(main(os.environ, sys.argv[1:]))

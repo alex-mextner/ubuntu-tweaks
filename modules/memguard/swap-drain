@@ -31,6 +31,8 @@ SWAPON_TRIES, SWAPON_RETRY_S = 5, 2.0   # a failed swapon is retried: a device l
 # unit's TimeoutStopSec=90, so systemd never kills the drain mid-recovery with swap left off.
 SWAPON_TIMEOUT_S = 8
 STOP = []                  # set by SIGTERM (systemctl stop swap-drain): abort like the watchdog
+RUNUSER = "/usr/sbin/runuser"  # absolute: the scan's env PATH below has no /usr/sbin, and subprocess
+                               # looks a bare name up in that PATH (-> FileNotFoundError)
 
 # Runs as the desktop user (never as root: the gate is a user-writable file) and prints the
 # gate's own live-runner scan, so the drain uses the same runner list and limit as the gate.
@@ -90,7 +92,7 @@ def heavy_runners(cfg):
         return None
     argv = [sys.executable, "-c", HEAVY_SCAN, gate]
     if os.geteuid() == 0:
-        argv = ["runuser", "-u", cfg["user"], "--"] + argv
+        argv = [RUNUSER, "-u", cfg["user"], "--"] + argv
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": user_home(cfg["user"]), "LC_ALL": "C.UTF-8"}
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=20, env=env)

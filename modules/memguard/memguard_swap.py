@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 
 MB_KB = 1024  # kB per MiB
 GB_KB = 1024 * 1024  # kB per GiB
+ABORT_MARGIN_GB = 2.0      # drain headroom above the watchdog's abort floor
 
 CONFIG_PATH = "/etc/memguard/memguard.toml"
 STATE_DIR = "/run/memguard"
@@ -47,7 +48,8 @@ DEFAULTS = {
     "drain_min_used_gb": 4.0,  # drain when SwapUsed >= this ...
     "drain_below_free_pct": 50.0,  # ... or SwapFree below this % of SwapTotal
     "drain_headroom_gb": 8.0,  # MemAvailable - SwapUsed(device) must stay >= the larger of
-    "drain_headroom_pct": 20.0,  # these two (GB, % of MemTotal)
+    "drain_headroom_pct": 5.0,  # these two (GB, % of MemTotal): a 20 % gate was unsatisfiable
+                                # on a box whose full swap is ~= 20 % of RAM (763 skips, 0 drains)
     "psi_some_avg60_max": 5.0,  # /proc/pressure/memory some avg60 must be below
     "psi_full_avg10_max": 1.0,  # ... and full avg10 below
     "fall_gb_per_min_max": 1.0,  # MemAvailable must not be falling faster than this
@@ -182,11 +184,17 @@ class Sources:
 
 # ----------------------------------------------------------------------------- decision
 def headroom_kb(cfg, mem_total_kb):
-    return max(cfg["drain_headroom_gb"] * GB_KB, cfg["drain_headroom_pct"] / 100 * mem_total_kb)
+    # a margin above the watchdog's floor: a drain that ends on the floor would only be aborted
+    return max(cfg["drain_headroom_gb"] * GB_KB, cfg["drain_headroom_pct"] / 100 * mem_total_kb,
+               abort_floor_kb(cfg, mem_total_kb) + ABORT_MARGIN_GB * GB_KB)
 
 
 def abort_floor_kb(cfg, mem_total_kb):
     return max(cfg["abort_avail_gb"] * GB_KB, cfg["abort_avail_pct"] / 100 * mem_total_kb)
+
+
+def is_zram(name):
+    return name.startswith("/dev/zram")
 
 
 def mb(kb):
@@ -203,8 +211,12 @@ def describe(snap):
 
 def drainable(snap, cfg):
     """Devices whose pages RAM can take now (most used first), or a (reason, detail) skip."""
-    used = snap.swap_used_kb
-    free_pct = snap.swap_free_kb * 100 / snap.swap_total_kb if snap.swap_total_kb else 100.0
+    # zram is never drained and counts in no trigger: its pages are already in RAM, and `swapoff` makes systemd
+    # stop the generator's setup unit (BindsTo=dev-zramN.swap), which resets the device before `swapon`
+    zram = [d for d in snap.devices if is_zram(d.name)]
+    total = snap.swap_total_kb - sum(d.size_kb for d in zram)
+    used = max(snap.swap_used_kb - sum(d.used_kb for d in zram), 0)
+    free_pct = max(total - used, 0) * 100 / total if total > 0 else 100.0
     if used < cfg["drain_min_used_gb"] * GB_KB and free_pct >= cfg["drain_below_free_pct"]:
         return None, (
             "min_used",
@@ -212,7 +224,8 @@ def drainable(snap, cfg):
             f"{free_pct:.0f}% >= {cfg['drain_below_free_pct']:g}%",
         )
     need = headroom_kb(cfg, snap.mem_total_kb)
-    devices = sorted((d for d in snap.devices if d.used_kb > 0), key=lambda d: d.used_kb, reverse=True)
+    devices = sorted((d for d in snap.devices if d.used_kb > 0 and d not in zram),
+                     key=lambda d: d.used_kb, reverse=True)
     fits = [d for d in devices if snap.avail_kb - d.used_kb >= need]
     if not fits:
         biggest = devices[0].used_kb if devices else used
