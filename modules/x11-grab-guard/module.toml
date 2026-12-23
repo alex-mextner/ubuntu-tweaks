@@ -1,0 +1,23 @@
+description = "Agent processes cannot start an X11 grabber that takes the owner's mouse (import without -window, xprop/xwininfo/xwd without a window, xkill, xdotool selectwindow, slop, scrot -s, maim -s, gnome-screenshot -a/-i); the owner's terminals are unchanged"
+manual = "a file of a grabber's name in ~/.local/bin is not this module's: move it away, then ubuntu-tweak apply --commit --only x11-grab-guard"
+enabled = true
+order = 93   # after allowlockedremotedesktop (91): user level, no root
+
+[source]
+kind = "system"
+root = false
+install = "x11-grab-guard install"
+check = "x11-grab-guard check"
+preview = "x11-grab-guard plan"
+retire = "x11-grab-guard retire"
+retire_check = "x11-grab-guard retire-check"
+retire_preview = "x11-grab-guard retire-plan"
+
+[[coverage]]
+match = [
+  "file:~/.local/bin/import", "file:~/.local/bin/xprop", "file:~/.local/bin/xwininfo", "file:~/.local/bin/xkill",
+  "file:~/.local/bin/xwd", "file:~/.local/bin/xdotool", "file:~/.local/bin/slop", "file:~/.local/bin/scrot",
+  "file:~/.local/bin/maim", "file:~/.local/bin/gnome-screenshot",
+]
+class = "tracked"
+reason = "written by modules/x11-grab-guard"

@@ -1,0 +1,612 @@
+#!/usr/bin/python3 -B
+"""on-desktop-two: start a GUI application so its windows open on the second GNOME workspace.
+
+    on-desktop-two [--once] [--timeout SECONDS] -- PROGRAM [ARGUMENTS...]
+
+The workspace in view and the focused window stay as they are. The application is made an X11 (Xwayland) client, and
+mutter is told where its windows go in two ways it understands without an extension or a new login:
+
+1. an X startup notification naming the workspace: mutter applies it before the window is first shown, to a window that
+   carries its id in ``_NET_STARTUP_ID`` or, without one, has the announced WM_CLASS (``--class``, added for Chrome);
+2. for a window that matched neither, the EWMH ``_NET_WM_DESKTOP`` request. That window was briefly on the workspace in
+   view, and the tool says so.
+
+Without ``--once`` it stays for as long as the application and places its later windows too; with it, the
+application's output goes to a log file.
+Exit status: the application's; 2 usage, 3 no usable X display, 4 no window in time, 5 a window could not be placed,
+127 no such program. Spec: docs/specs/ubuntu-tweak-cli.md, *Desktop two*. Installed by the ``desktop-two`` module.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import ctypes as C
+import os
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+TARGET = 1  # _NET_WM_DESKTOP counts from 0: the second workspace
+ALL_DESKTOPS = 0xFFFFFFFF
+SEQUENCE = 15.0  # mutter forgets a startup sequence this long after its TIMESTAMP
+REFRESH = 10.0  # so a new one is announced before that; an id cannot be announced twice (libsn ignores the second)
+SETTLE = 3.0  # how long a _NET_WM_DESKTOP request may take to show in the property
+TICK = 0.2  # how often the application's exit is looked at; new windows wake the loop at once
+CHROMIUM = {"brave-browser", "chrome", "chromium", "chromium-browser", "google-chrome", "google-chrome-stable"}
+VSCODE = {"code", "code-insiders", "codium"}
+FIREFOX = {"firefox", "firefox-esr"}
+
+EXIT_USAGE, EXIT_NO_DISPLAY, EXIT_NO_WINDOW, EXIT_NOT_PLACED, EXIT_NO_PROGRAM = 2, 3, 4, 5, 127
+
+
+class Refused(Exception):
+    """Nothing was started: the message says why."""
+
+    def __init__(self, message: str, status: int = EXIT_USAGE) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class Stopped(BaseException):
+    """A signal asked the tool to end."""
+
+    def __init__(self, number: int) -> None:
+        super().__init__(number)
+        self.number = number
+
+
+@dataclass(frozen=True)
+class Window:
+    id: int
+    classes: tuple[str, ...]
+    pid: int | None
+    startup_id: str | None
+    desktop: int | None  # None: the window manager has not said yet
+    leader_id: str | None = None  # the startup id on its client leader, where GTK keeps that of the last launch
+
+
+# ---- the X11 side ----
+
+
+class ClientMessage(C.Structure):
+    _fields_ = (
+        ("type", C.c_int),
+        ("serial", C.c_ulong),
+        ("send_event", C.c_int),
+        ("display", C.c_void_p),
+        ("window", C.c_ulong),
+        ("message_type", C.c_ulong),
+        ("format", C.c_int),
+        ("data", C.c_long * 5),  # the union of 20 chars, 10 shorts and 5 longs
+    )
+
+
+class Event(C.Union):
+    _fields_ = (("type", C.c_int), ("client", ClientMessage), ("pad", C.c_long * 24))
+
+
+def startup_chunks(message: str) -> list[bytes]:
+    """The 20-byte pieces a startup-notification message travels in, NUL-terminated."""
+    data = message.encode() + b"\0"
+    return [data[start : start + 20].ljust(20, b"\0") for start in range(0, len(data), 20)]
+
+
+class ClientIdSpec(C.Structure):
+    _fields_ = (("client", C.c_ulong), ("mask", C.c_uint))
+
+
+class ClientIdValue(C.Structure):
+    _fields_ = (("spec", ClientIdSpec), ("length", C.c_long), ("value", C.c_void_p))
+
+
+class XRes:
+    """The process of an X client as the server knows it (X-Resource, as mutter asks): set for every local client, in
+    host numbers even from a sandbox, and not something the client can write."""
+
+    PID_MASK = 1 << 1
+
+    def __init__(self) -> None:
+        self._lib = None
+        with contextlib.suppress(OSError):
+            lib = C.CDLL("libXRes.so.1")
+            values = C.POINTER(ClientIdValue)
+            lib.XResQueryClientIds.argtypes = (
+                *(C.c_void_p, C.c_long, C.POINTER(ClientIdSpec)),
+                *(C.POINTER(C.c_long), C.POINTER(values)),
+            )
+            lib.XResGetClientPid.argtypes = (values,)
+            lib.XResClientIdsDestroy.argtypes = (C.c_long, values)
+            lib.XResClientIdsDestroy.restype = None
+            self._lib = lib
+
+    def pid(self, display: int, window: int) -> int | None:
+        if not self._lib:
+            return None
+        spec, count, values = ClientIdSpec(window, self.PID_MASK), C.c_long(), C.POINTER(ClientIdValue)()
+        if self._lib.XResQueryClientIds(display, 1, C.byref(spec), C.byref(count), C.byref(values)) != 0:
+            return None
+        try:
+            pids = [self._lib.XResGetClientPid(C.byref(values[index])) for index in range(count.value)]
+        finally:
+            self._lib.XResClientIdsDestroy(count, values)
+        return next((pid for pid in pids if pid > 0), None)
+
+
+class X11:
+    """The few libX11 calls the tool needs, on the display of ``$DISPLAY``."""
+
+    CLIENT_MESSAGE, PROPERTY_CHANGE = 33, 1 << 22
+    SUBSTRUCTURE = (1 << 19) | (1 << 20)
+
+    def __init__(self) -> None:
+        try:
+            lib = C.CDLL("libX11.so.6")
+        except OSError as error:
+            raise Refused(f"libX11 is not available: {error}", EXIT_NO_DISPLAY) from error
+        pointer, ident, number = C.c_void_p, C.c_ulong, C.c_int
+        out_long, out_int = C.POINTER(C.c_ulong), C.POINTER(C.c_int)
+        signatures = {
+            "XOpenDisplay": (pointer, C.c_char_p),
+            "XDefaultRootWindow": (ident, pointer),
+            "XInternAtom": (ident, pointer, C.c_char_p, number),
+            "XCreateSimpleWindow": (ident, pointer, ident, *[number] * 2, *[C.c_uint] * 3, *[ident] * 2),
+            "XDestroyWindow": (number, pointer, ident),
+            "XSelectInput": (number, pointer, ident, C.c_long),
+            "XSendEvent": (number, pointer, ident, number, C.c_long, C.POINTER(Event)),
+            "XGetWindowProperty": (
+                *(number, pointer, ident, ident, C.c_long, C.c_long, number, ident),
+                *(out_long, out_int, out_long, out_long, C.POINTER(pointer)),
+            ),
+            "XFree": (number, pointer),
+            "XSync": (number, pointer, number),
+            "XPending": (number, pointer),
+            "XNextEvent": (number, pointer, C.POINTER(Event)),
+            "XConnectionNumber": (number, pointer),
+        }
+        for name, (result, *arguments) in signatures.items():
+            function = getattr(lib, name)
+            function.restype, function.argtypes = result, arguments
+        self._x = lib
+        # A window may vanish between being listed and being read; Xlib's default handler would exit the process.
+        self._ignore = C.CFUNCTYPE(C.c_int, pointer, pointer)(lambda display, error: 0)
+        lib.XSetErrorHandler(self._ignore)
+        self._display = lib.XOpenDisplay(None)
+        if not self._display:
+            raise Refused(
+                f"cannot open the X display {os.environ.get('DISPLAY')!r}: run in the desktop session, or export DISPLAY"
+                " and XAUTHORITY (the file is /run/user/<uid>/.mutter-Xwaylandauth.*)",
+                EXIT_NO_DISPLAY,
+            )
+        self._root = lib.XDefaultRootWindow(self._display)
+        lib.XSelectInput(self._display, self._root, self.PROPERTY_CHANGE)
+        self._res = XRes()
+
+    def _atom(self, name: str) -> int:
+        return self._x.XInternAtom(self._display, name.encode(), 0)
+
+    def _property(self, window: int, name: str) -> list[int] | bytes | None:
+        kind, width, count, left, data = C.c_ulong(), C.c_int(), C.c_ulong(), C.c_ulong(), C.c_void_p()
+        status = self._x.XGetWindowProperty(
+            *(self._display, window, self._atom(name), 0, 4096, 0, 0),
+            *(C.byref(kind), C.byref(width), C.byref(count), C.byref(left), C.byref(data)),
+        )
+        if status != 0 or not data.value:
+            return None
+        try:
+            if not count.value:
+                return None
+            if width.value == 8:
+                return C.string_at(data.value, count.value)
+            if width.value == 32:  # Xlib hands 32-bit items out as longs
+                return list(C.cast(data, C.POINTER(C.c_ulong))[: count.value])
+            return None
+        finally:
+            self._x.XFree(data)
+
+    def _number(self, window: int, name: str) -> int | None:
+        value = self._property(window, name)
+        return value[0] & 0xFFFFFFFF if isinstance(value, list) else None
+
+    def clients(self) -> list[int]:
+        value = self._property(self._root, "_NET_CLIENT_LIST")
+        return value if isinstance(value, list) else []
+
+    def _text(self, window: int, name: str) -> str | None:
+        value = self._property(window, name)
+        return value.rstrip(b"\0").decode(errors="replace") if isinstance(value, bytes) else None
+
+    def window(self, ident: int) -> Window:
+        """A window that is gone reads as one with no desktop."""
+        classes = self._property(ident, "WM_CLASS")
+        leader = self._number(ident, "WM_CLIENT_LEADER")
+        return Window(
+            ident,
+            tuple(part.decode(errors="replace") for part in classes.split(b"\0") if part)
+            if isinstance(classes, bytes)
+            else (),
+            self._res.pid(self._display, ident) or self._number(ident, "_NET_WM_PID"),
+            self._text(ident, "_NET_STARTUP_ID"),
+            self._number(ident, "_NET_WM_DESKTOP"),  # set by mutter for every client; None: not yet, or gone
+            self._text(leader, "_NET_STARTUP_ID") if leader else None,
+        )
+
+
+    def desktops(self) -> int:
+        return self._number(self._root, "_NET_NUMBER_OF_DESKTOPS") or 0
+
+    def current(self) -> int:
+        return self._number(self._root, "_NET_CURRENT_DESKTOP") or 0
+
+    def _message(self, window: int, kind: str, width: int) -> Event:
+        event = Event()
+        event.client.type, event.client.window = self.CLIENT_MESSAGE, window
+        event.client.message_type, event.client.format = self._atom(kind), width
+        return event
+
+    def _broadcast(self, message: str) -> None:
+        sender = self._x.XCreateSimpleWindow(self._display, self._root, -10, -10, 1, 1, 0, 0, 0)
+        for index, chunk in enumerate(startup_chunks(message)):
+            event = self._message(sender, "_NET_STARTUP_INFO" if index else "_NET_STARTUP_INFO_BEGIN", 8)
+            C.memmove(event.client.data, chunk, len(chunk))
+            self._x.XSendEvent(self._display, self._root, 0, self.PROPERTY_CHANGE, C.byref(event))
+        self._x.XDestroyWindow(self._display, sender)
+        self._x.XSync(self._display, 0)
+
+    def announce(self, startup_id: str, wmclass: str, desktop: int, lifetime: float) -> None:
+        # Xwayland's clock is CLOCK_MONOTONIC in milliseconds; a TIMESTAMP ahead of it makes the sequence live longer.
+        stamp = int((time.monotonic() + max(lifetime - SEQUENCE, 0)) * 1000)
+        # No APPLICATION_ID: mutter shows the whole desktop a busy pointer while a sequence that has one is pending.
+        self._broadcast(
+            f'new: ID="{startup_id}" NAME="on-desktop-two" SCREEN=0 WMCLASS="{wmclass}" DESKTOP={desktop}'
+            f" TIMESTAMP={stamp}"
+        )
+
+    def remove(self, startup_id: str) -> None:
+        self._broadcast(f'remove: ID="{startup_id}"')
+
+    def request_desktop(self, window: int, desktop: int) -> None:
+        event = self._message(window, "_NET_WM_DESKTOP", 32)
+        event.client.data[0], event.client.data[1] = desktop, 2  # source: a pager
+        self._x.XSendEvent(self._display, self._root, 0, self.SUBSTRUCTURE, C.byref(event))
+        self._x.XSync(self._display, 0)
+
+    def wait(self, timeout: float) -> None:
+        """Until the root window changes (a new client is listed) or ``timeout``."""
+        if not self._x.XPending(self._display):
+            select.select([self._x.XConnectionNumber(self._display)], [], [], timeout)
+        event = Event()
+        while self._x.XPending(self._display):
+            self._x.XNextEvent(self._display, C.byref(event))
+
+
+# ---- whose window it is ----
+
+
+def belongs(pid: int, child: int, startup_id: str, proc: Path = Path("/proc")) -> bool:
+    """Whether ``pid`` is the started program, a descendant of it, or inherited its environment (a launcher that forks
+    and exits leaves its windows with no parent to follow)."""
+    while pid > 1:
+        if pid == child or marked(pid, startup_id, proc):
+            return True
+        try:
+            pid = int((proc / str(pid) / "stat").read_text().rpartition(")")[2].split()[1])
+        except (OSError, ValueError, IndexError):
+            return False
+    return False
+
+
+def marked(pid: int, startup_id: str, proc: Path = Path("/proc")) -> bool:
+    """Whether ``pid`` carries the environment the program was started with."""
+    try:
+        return f"DESKTOP_TWO_ID={startup_id}".encode() in (proc / str(pid) / "environ").read_bytes().split(b"\0")
+    except OSError:
+        return False  # not ours to read, or gone
+
+
+def carriers(startup_id: str, proc: Path = Path("/proc")) -> set[int]:
+    """Every process that carries it, whoever its parent is now."""
+    return {int(entry.name) for entry in proc.iterdir() if entry.name.isdigit() and marked(int(entry.name), startup_id, proc)}
+
+
+# ---- the launcher ----
+
+
+def seconds(value: str) -> float:
+    number = float(value)
+    if not 0 < number <= 86400:
+        raise argparse.ArgumentTypeError("a positive number of seconds, at most a day")
+    return number
+
+
+def options(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="on-desktop-two",
+        usage="on-desktop-two [--once] [--timeout SECONDS] -- PROGRAM [ARGUMENTS...]",
+        description="Start a GUI application so its windows open on the second workspace, without leaving this one.",
+    )
+    parser.add_argument("--once", action="store_true", help="return once the first window is placed; leave it running")
+    parser.add_argument("--timeout", type=seconds, default=60.0, help="seconds to wait for the first window (60)")
+    parser.add_argument("command", nargs=argparse.REMAINDER, metavar="-- PROGRAM [ARGUMENTS...]")
+    parsed = parser.parse_args(argv)
+    if parsed.command[:1] == ["--"]:
+        del parsed.command[0]
+    if not parsed.command:
+        parser.error("no program to start")
+    return parsed
+
+
+def own_profile(name: str, arguments: list[str]) -> str | None:
+    """What ``name`` still needs so that it does not hand the window to the instance already running."""
+    glued = any(a.startswith("--user-data-dir=") and not a.endswith("=") for a in arguments)
+    if name in CHROMIUM and not glued:  # Chromium reads a switch value only after "="
+        return "--user-data-dir=DIR (in one word)"
+    if name in VSCODE and not (glued or "--user-data-dir" in arguments[:-1]):
+        return "--user-data-dir DIR"
+    if name in FIREFOX and not (
+        {"--new-instance", "--no-remote"}.intersection(arguments)
+        and any(a in ("--profile", "-P") or a.startswith("--profile=") for a in arguments)
+    ):
+        return "--new-instance --profile DIR"
+    return None
+
+
+def command_line(command: list[str], marker: str) -> list[str]:
+    program, *arguments = command
+    name = os.path.basename(program)
+    if missing := own_profile(name, arguments):
+        raise Refused(
+            f"{name} needs {missing}: otherwise the instance already running opens the window itself, on the workspace"
+            " in view"
+        )
+    if name not in CHROMIUM | VSCODE:
+        return command
+    platforms = [a.partition("=")[2] for a in arguments if a.startswith("--ozone-platform=")]
+    if any(platform != "x11" for platform in platforms):
+        raise Refused("only an X11 window can be placed: drop --ozone-platform or set it to x11")
+    added = [] if platforms else ["--ozone-platform=x11"]
+    if name in CHROMIUM:  # VS Code's Electron takes its WM_CLASS from the product name, not from --class
+        added.append(f"--class={marker}")
+    return [program, *added, *arguments]
+
+
+def exit_status(returncode: int) -> int:
+    """A program ended by a signal exits, as in a shell, with 128 + the signal."""
+    return returncode if returncode >= 0 else 128 - returncode
+
+def environment(environ: dict[str, str], startup_id: str) -> dict[str, str]:
+    env = {k: v for k, v in environ.items() if k not in ("WAYLAND_DISPLAY", "XDG_ACTIVATION_TOKEN")}
+    env.update(
+        XDG_SESSION_TYPE="x11",
+        GDK_BACKEND="x11",
+        QT_QPA_PLATFORM="xcb",
+        SDL_VIDEODRIVER="x11",
+        ELECTRON_OZONE_PLATFORM_HINT="x11",
+        DESKTOP_STARTUP_ID=startup_id,
+        DESKTOP_TWO_ID=startup_id,
+    )
+    return env
+
+
+class Placer:
+    """Looks at every window that appears after the start and puts the application's ones on workspace two."""
+
+    def __init__(self, x, clock, log, marker: str, startup_id: str, owns) -> None:
+        self._x, self._clock, self._log, self._owns = x, clock, log, owns
+        self._marker, self._startup_id = marker, startup_id
+        self._seen = set(x.clients())  # open before the start: never looked at
+        self._pending: dict[int, tuple[float, int]] = {}  # window -> (asked at, workspace it was on)
+        self.ours: set[int] = set()
+        self._launches = {None, startup_id}  # leader ids a window of ours may show; the first window adds its own
+        self._learned = False
+        self.pids: set[int] = set()  # the processes showing those windows
+        self.placed = 0
+        self.failed = 0
+
+    @property
+    def waiting(self) -> bool:
+        return bool(self._pending)
+
+    def alive(self) -> bool:
+        return bool(self.ours.intersection(self._x.clients()))
+
+    def scan(self) -> bool:
+        """One look; True when a window of the application appeared (mutter may have used up the announcement)."""
+        clients = self._x.clients()
+        self._seen.intersection_update(clients)  # a later client can get a closed window's id
+        appeared = False
+        for ident in clients:
+            if ident in self._seen:
+                continue
+            window = self._x.window(ident)
+            if window.desktop is None:
+                continue  # looked at again on the next turn
+            self._seen.add(ident)
+            if not self._asked_by_us(window):
+                continue
+            appeared = True
+            if not self._learned:  # once: after a window of ours closed, the next one may already be the owner's
+                self._launches.add(window.leader_id)
+                self._learned = True
+            self.ours.add(ident)
+            if window.pid is not None and self._owns(window.pid):  # only these are ever signalled
+                self.pids.add(window.pid)
+            if window.desktop == TARGET:
+                self._report(ident, "opened there")
+                self.placed += 1
+            elif window.desktop == ALL_DESKTOPS:
+                self._log(
+                    f"on-desktop-two: window {ident:#x} is on every workspace (a secondary monitor with"
+                    " workspaces-only-on-primary?): not placed"
+                )
+                self.failed += 1
+            else:
+                self._x.request_desktop(ident, TARGET)
+                self._pending[ident] = (self._clock(), window.desktop)
+        for ident, (asked, origin) in list(self._pending.items()):
+            desktop = self._x.window(ident).desktop
+            if desktop == TARGET:
+                self._report(ident, f"moved; it was briefly on workspace {origin + 1}")
+                self.placed += 1
+            elif desktop is None:
+                self.ours.discard(ident)  # closed before the move showed: keep waiting for the application's window
+            elif self._clock() - asked < SETTLE:
+                continue
+            else:
+                self._log(f"on-desktop-two: window {ident:#x} stayed on workspace {origin + 1}: the request was ignored")
+                self.failed += 1
+            del self._pending[ident]
+        return appeared
+
+    def _asked_by_us(self, window: Window) -> bool:
+        """A window that names another launch was asked for by someone else, whoever shows it: an application that keeps
+        a single instance opens the owner's later windows in the process we started."""
+        if window.startup_id == self._startup_id or self._marker in window.classes:
+            return True
+        if window.startup_id is not None or window.pid is None or not self._owns(window.pid):
+            return False
+        # The leader names the last launch its process was asked for. That of our first window is ours all the same (a
+        # launcher may give its own id); every window after it, whatever is on screen by then, must name that launch.
+        return not self._learned or window.leader_id in self._launches
+
+    def _report(self, ident: int, how: str) -> None:
+        self._log(f"on-desktop-two: window {ident:#x} on workspace {TARGET + 1} ({how})")
+
+
+def run(argv: list[str], *, x, spawn, clock, belongs, environ: dict[str, str], log) -> int:
+    parsed = options(argv)
+    token = uuid.uuid4().hex[:12]
+    marker = f"desktop-two-{token}"
+    startup_id = marker  # never a "_TIME<n>" suffix: libsn would take it over the TIMESTAMP announced below
+    try:
+        command = command_line(parsed.command, marker)
+        if x.desktops() <= TARGET:
+            raise Refused("there is no second workspace: add one first", EXIT_NO_DISPLAY)
+    except Refused as error:
+        log(f"on-desktop-two: {error}")
+        return error.status
+    if x.current() == TARGET:
+        log("on-desktop-two: workspace 2 is the one in view, so the window opens in front of you")
+
+    child = None
+    placer = Placer(x, clock, log, marker, startup_id, lambda pid: belongs(pid, child.pid, startup_id))
+    announced, renewals, renewal = clock(), 0, None
+    renews = f"--class={marker}" in command
+    try:
+        # The id the application may copy into _NET_STARTUP_ID stays announced for as long as we wait for its window;
+        # the renewals only serve windows recognised by the WM_CLASS given with --class.
+        # A TIMESTAMP in the future outranks what the owner typed since: not needed where the window is seen anyway.
+        lifetime = SEQUENCE if x.current() == TARGET else max(parsed.timeout, SEQUENCE)
+        x.announce(startup_id, marker, TARGET, lifetime)
+        try:
+            child = spawn(command, environment(environ, startup_id), parsed.once)
+        except OSError as error:
+            log(f"on-desktop-two: cannot start {command[0]}: {error.strerror}")
+            return EXIT_NO_PROGRAM
+        if child.log:
+            log(f"on-desktop-two: output of {command[0]}: {child.log}")
+        deadline = clock() + parsed.timeout
+        while True:
+            x.wait(TICK)
+            appeared = placer.scan()
+            status = child.poll()
+            if not placer.ours:
+                if status:  # 0 may be a launcher that handed over to a process it forked
+                    log(f"on-desktop-two: {command[0]} exited with status {exit_status(status)} before showing a window")
+                    return exit_status(status)
+                if clock() > deadline:
+                    log(f"on-desktop-two: no window within {parsed.timeout:g} s (a running instance may have taken over)")
+                    child.stop(signal.SIGTERM, set())  # whatever it shows was not placed
+                    return EXIT_NO_WINDOW
+            elif not placer.waiting:
+                if parsed.once or (status is not None and not placer.alive()):
+                    break
+            if renews and (appeared or clock() - announced >= REFRESH):
+                if renewal:
+                    x.remove(renewal)
+                renewals += 1
+                renewal = f"{marker}-{renewals}"
+                x.announce(renewal, marker, TARGET, SEQUENCE)
+                announced = clock()
+        if placer.failed:
+            return EXIT_NOT_PLACED
+        return 0 if parsed.once else exit_status(child.poll() or 0)
+    except Stopped as stop:
+        if child:
+            child.stop(stop.number, placer.pids)
+        return 128 + stop.number
+    finally:
+        x.remove(startup_id)
+        if renewal:
+            x.remove(renewal)
+
+
+class Spawned:
+    """The started program. A detached one (``--once``) writes to a log file, so the caller's pipes close with us."""
+
+    def __init__(self, argv: list[str], env: dict[str, str], detached: bool) -> None:
+        self.log = None
+        output = None
+        if detached:
+            output, self.log = tempfile.mkstemp(prefix="on-desktop-two-", suffix=".log")
+        try:
+            self._process = subprocess.Popen(
+                argv, env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=detached
+            )
+        except OSError:
+            if self.log:
+                os.unlink(self.log)
+            raise
+        finally:
+            if output is not None:
+                os.close(output)
+        self.pid = self._process.pid
+        self._startup_id = env.get("DESKTOP_TWO_ID")
+
+    def poll(self) -> int | None:
+        return self._process.poll()
+
+    def stop(self, number: int, pids: set[int]) -> None:
+        """End the program, and the processes a launcher forked: those that show its windows, and those that have none
+        yet but carry its environment."""
+        self._process.send_signal(number)
+        forked = carriers(self._startup_id) if self._startup_id else set()
+        for pid in (pids | forked) - {self.pid, os.getpid()}:
+            if pid > 1:  # 0 and 1 as a window's _NET_WM_PID would signal our own group or init
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, number)
+
+
+def interrupted(number: int, frame) -> None:
+    signal.signal(number, signal.SIG_IGN)  # one ending is enough; SIGKILL still works
+    raise Stopped(number)
+
+
+def main(argv: list[str]) -> int:
+    options(argv)  # --help and usage errors need no display
+    try:
+        x = X11()
+    except Refused as error:
+        sys.stderr.write(f"on-desktop-two: {error}\n")
+        return error.status
+    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(number, interrupted)
+    return run(
+        argv,
+        x=x,
+        spawn=Spawned,
+        clock=time.monotonic,
+        belongs=belongs,
+        environ=dict(os.environ),
+        log=lambda line: print(line, file=sys.stderr, flush=True),
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

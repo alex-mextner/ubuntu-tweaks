@@ -428,7 +428,7 @@ that is absolute or contains `..` are invalid config (exit 2).
     (`retire <module>: <command>`, through sudo only for `root = true`, scope = the module name, so `--only`
     selects it): satisfied once `retire_check` exits 0, so a second `apply` has nothing to do, and a piece that
     comes back (a timer enabled again, a file written again) is drift. An enabled module never runs its
-    retirement; a disabled one without it stays only skipped. `audio-health` declares one.
+    retirement; a disabled one without it stays only skipped. `audio-health` and `x11-grab-guard` declare one.
     A `system` module may also set `root = false`, `preview` and `repo` (the default git URL of the tool it
     installs, handed to the installer as the option `repo`: *Author-published tool modules*), read
     `UBUNTU_TWEAK_MODULE_CONFIG` and exit 10 from its installer; see *Init pipeline*.
@@ -479,6 +479,8 @@ switchable per machine with `[modules.<name>] enabled = false` in `machines/<hos
 | 8c | thumbnails in Files, the file chooser and the dock for 3D and web-development files | `thumbnailers` (86) |
 | 8d | cursor lag under load: the shell never swaps and wins CPU contention | `session-priority` (87) |
 | 8e | a desktop notification, naming the failed unit and its log line, when a plugged-in sound card has no PipeWire card of its own (opt-in; while off its retirement removes it) | `audio-health` (88) |
+| 8f | GUI probes of agents open on the second workspace without leaving the first or taking focus | `desktop-two` (89) |
+| 8g | agent processes cannot start a program that takes the owner's pointer | `x11-grab-guard` (93) |
 | 9 | GNOME settings and profile files | the settings and files phases (no module order: they follow the install phases) |
 | 10 | rig (opt-in: + tmux, omp, `ctmux`) | `rig` (100) |
 
@@ -517,8 +519,10 @@ covers all of them; `tests/test_init_pipeline.py` fails when this table and a `m
 | `thumbnailers` | 86 | `system` (user level, no root) | on |
 | `session-priority` | 87 | `system` (user level, no root) | on |
 | `audio-health` | 88 | `system` (user level, no root; retires itself while off) | off |
+| `desktop-two` | 89 | `system` (user level, no root) | on |
 | `gsconnect` | 90 | `packages` | off |
 | `allowlockedremotedesktop` | 91 | local extension link, toggle | off |
+| `x11-grab-guard` | 93 | `system` (user level, no root; retires itself while off) | on |
 | `autoheal` | 95 | `base` (a user timer, never root; *Reconcile and failover*, *Self-heal*) | off |
 | `error-intercept` | 96 | `system` (user level, `root = false`; [`error-intercept.md`](error-intercept.md)) | off |
 | `rig` | 100 | `system` | off |
@@ -692,6 +696,14 @@ Tests: `modules/session-priority/tests`.
 
 A user-level `system` module (`root = false`, order 88, tickets #236 and #244, **off by default**; turn it on per machine with `[modules.audio-health] enabled = true` in `profile.toml` or the machine's `machine.toml`) that sends a desktop notification when a plugged-in sound card has no PipeWire card of its own. While it is off its declared retirement removes what an earlier apply installed. Full spec: [audio-health.md](audio-health.md).
 
+### Desktop two (`desktop-two`)
+
+A user-level `system` module (`root = false`, order 89, ticket #280) that installs `~/.local/bin/on-desktop-two -- PROGRAM`: agents open GUI windows on the second workspace while the owner keeps working on the first. Full spec: [desktop-two.md](desktop-two.md).
+
+### X11 grab guard (`x11-grab-guard`)
+
+A user-level `system` module (`root = false`, order 93, ticket #281) that shims the X11 programs which take the pointer until clicked, so agent processes cannot start them on the owner's desktop. Full spec: [x11-grab-guard.md](x11-grab-guard.md).
+
 ### Base modules
 
 Steps 1-4. All are `kind = "builtin"`, `phase = "base"`, enabled by default.
@@ -805,6 +817,7 @@ After doing one, run `ubuntu-tweak apply --commit` again.
 | `ssh-server` lock-out guard | `ssh-server` | `password_auth = false` with no key would lock you out | add a public key to `~/.ssh/authorized_keys` (`ssh-copy-id`) |
 | FileVault volume, or the kernel module under Secure Boot | `disks` | an encrypted APFS volume needs a password no unit can type and the module never stores; a DKMS module needs a signing key enrolled with a reboot | mount it by hand (`apfs-fuse -r <password> <device> <dir>`); or `sudo mokutil --import /var/lib/shim-signed/mok/MOK.der`, reboot, confirm; or keep the default `driver = "fuse"` (*Disks*) |
 | `agent-sub` missing | `error-intercept` | the `agent-tools` package that provides `agent-sub` comes from a repository the module does not fetch | install agent-tools, or set `[modules.error-intercept] agent_tools_dir` to its directory (*Error interception*) |
+| a grabber's name is taken | `x11-grab-guard` | a file in `~/.local/bin` with that name is not the module's, so it is not overwritten | move it away, then `ubuntu-tweak apply --commit --only x11-grab-guard` |
 | iCloud sign-in | `passwords-app` | Apple ID, password and 2FA code | `passwords-app signin` |
 | polkit without the checkout | `passwords-app-polkit` | needs the clone made by `passwords-app` | keep `passwords-app` enabled |
 | AMO signing key | `firefox` | the key belongs to the owner's AMO account | `secret-tool store` the items `purpose=amo-jwt-issuer` and `purpose=amo-jwt-secret` (the install output prints the commands) |

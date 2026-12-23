@@ -1,0 +1,15 @@
+description = "on-desktop-two: a GUI started by an agent opens its windows on the second workspace, without leaving the first or taking focus (X startup notification + _NET_WM_DESKTOP; no extension, no new login)"
+enabled = true
+order = 89   # after audio-health (88): user level, no root
+
+[source]
+kind = "system"
+root = false
+install = "desktop-two install"
+check = "desktop-two check"
+preview = "desktop-two plan"
+
+[[coverage]]
+match = ["file:~/.local/bin/on-desktop-two"]
+class = "tracked"
+reason = "written by modules/desktop-two"
