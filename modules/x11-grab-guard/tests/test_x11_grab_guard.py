@@ -139,6 +139,14 @@ class Shim(unittest.TestCase):
             ("scrot", ["-uD", ":0", "-s"]),
             ("maim", ["-sx:0"]),
             ("slop", ["--xdisp=:0"]),
+            ("slop", ["-Dx", ":0"]),
+            ("maim", ["-Bx", ":0", "-s"]),
+            ("import", ["--", "-display", ":0", "a.png"]),
+            ("maim", ["-sx/tmp/.X11-unix/X0"]),
+            ("maim", ["-sxunix/:0"]),
+            ("slop", ["-fx:99", "-x", ":0"]),
+            ("xprop", ["-display::0"]),  # Xt takes the display glued after a colon
+            ("xkill", ["-d::0"]),
         )
         for name, arguments in owners:
             for display in ("", ":99"):
@@ -156,6 +164,15 @@ class Shim(unittest.TestCase):
             ("scrot", ["-s", "-Fshot-D:99.png"]),
             ("xwininfo", ["-display", "", "-tree"]),  # an empty name opens $DISPLAY
             ("scrot", ["--display=", "-s"]),
+            ("import", ["--", "-display", ":99", "a.png"]),  # import captures at `--`, before it reads -display
+            ("slop", ["-fx:99"]),  # that x is in the format string
+            ("maim", ["-x", ":99", "-sx", "", "-s"]),  # an empty -x name reopens $DISPLAY, maim keeps the last value
+            ("slop", ["-x:99", "-Dx", ""]),
+            ("import", ["-display", "", "--", "-display", ":99", "a.png"]),  # the capture at `--` uses $DISPLAY
+            ("import", ["shot.png", "-display", ":99"]),  # import captures at every file name, where it stands
+            ("import", ["a.png", "-window", "root", "b.png"]),  # the capture at a.png happens before -window is read
+            ("scrot", ["-s", "-F", "-D:99"]),  # getopt gives -F the value: it is the font, and -D is never read
+            ("slop", ["-f", "-x:99"]),  # the same: -f takes "-x:99" as its format string
         )
         for name, arguments in on_the_owners_display:
             done = self.run_shim(name, arguments, AGENT="1", DISPLAY=":0")

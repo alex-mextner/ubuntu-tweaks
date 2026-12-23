@@ -20,7 +20,10 @@ extension and without a new login:
 Without `--once` the tool stays for as long as the application and places its later windows too. Chrome, Chromium and
 VS Code must get their own `--user-data-dir`: otherwise the instance already running opens the window itself, on the
 workspace in view. A single-instance application that is already running does the same; the tool then reports that no
-window appeared. Name the real Chrome binary: `~/.local/bin/google-chrome` is headless. The target is always the second
+window appeared. Of the application's own later windows (the instance the tool started), those whose client leader
+names the launch of the tool's first window are placed too — a launcher gives its own id, which every window of that
+process keeps — while a window whose leader names any other launch was asked for by the owner and is left where it
+is. Name the real Chrome binary: `~/.local/bin/google-chrome` is headless. The target is always the second
 workspace; when it is the one in view the window appears there. A window on a secondary monitor with
 `workspaces-only-on-primary` is on every workspace and is reported as not placed.
 

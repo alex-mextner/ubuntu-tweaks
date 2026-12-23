@@ -357,14 +357,36 @@ class Failures(unittest.TestCase):
         def app(argv, env):
             # the first window of a program a launcher gave its own id; then one the owner asked that instance for
             world.x.at(1, lambda: world.x.map(("gimp", "Gimp"), Child.pid, leader_id="gtk-launch-1"))
+            world.x.at(3, lambda: world.x.map(("gimp", "Gimp"), Child.pid, leader_id="gtk-launch-1"))
             world.x.at(5, lambda: later.append(world.x.map(("gimp", "Gimp"), Child.pid, leader_id="gnome-shell-2")))
             world.x.at(9, lambda: setattr(world.child, "returncode", 0))
             world.x.at(9, lambda: [world.x.close(ident) for ident in list(world.x.windows)])
 
         world.app = app
         self.assertEqual(world.run("--", "thing"), 0, world.lines)
-        self.assertEqual(len(world.x.requests), 1)
-        self.assertNotEqual(world.x.requests[0][0], later[0])
+        self.assertEqual(len(world.x.requests), 2, "both windows of the launch, not the owner's")
+        self.assertNotIn(later[0], [ident for ident, _ in world.x.requests])
+
+    def test_the_window_after_a_closed_first_one_needs_the_learned_launch(self):
+        world = World()
+        move, splash = world.x.request_desktop, []
+
+        def request(ident, desktop):
+            world.x.close(ident) if ident in splash else move(ident, desktop)
+
+        owner = []
+
+        def app(argv, env):
+            # a splash closes before its move shows: the next window may already be the owner's activation
+            world.x.at(1, lambda: splash.append(world.x.map(("gimp", "Gimp"), Child.pid, leader_id="gtk-launch-1")))
+            world.x.at(3, lambda: owner.append(world.x.map(("gimp", "Gimp"), Child.pid, leader_id="gnome-shell-2")))
+            world.x.at(7, lambda: setattr(world.child, "returncode", 0))
+            world.x.at(9, lambda: [world.x.close(ident) for ident in list(world.x.windows)])
+
+        world.x.request_desktop, world.app = request, app
+        self.assertEqual(world.run("--timeout", "5", "--", "thing"), 4, world.lines)
+        self.assertNotIn(owner[0], [ident for ident, _ in world.x.requests], "its leader names another launch")
+        self.assertEqual(world.x.windows[owner[0]].desktop, 0)
 
     def test_a_leader_naming_our_launch_does_not_make_a_foreign_process_ours(self):
         world = World()

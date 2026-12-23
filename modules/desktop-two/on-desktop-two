@@ -403,6 +403,8 @@ class Placer:
         self._seen = set(x.clients())  # open before the start: never looked at
         self._pending: dict[int, tuple[float, int]] = {}  # window -> (asked at, workspace it was on)
         self.ours: set[int] = set()
+        self._launches = {None, startup_id}  # leader ids a window of ours may show; the first window adds its own
+        self._learned = False
         self.pids: set[int] = set()  # the processes showing those windows
         self.placed = 0
         self.failed = 0
@@ -429,6 +431,9 @@ class Placer:
             if not self._asked_by_us(window):
                 continue
             appeared = True
+            if not self._learned:  # once: after a window of ours closed, the next one may already be the owner's
+                self._launches.add(window.leader_id)
+                self._learned = True
             self.ours.add(ident)
             if window.pid is not None and self._owns(window.pid):  # only these are ever signalled
                 self.pids.add(window.pid)
@@ -466,9 +471,9 @@ class Placer:
             return True
         if window.startup_id is not None or window.pid is None or not self._owns(window.pid):
             return False
-        # The leader names the last launch its process was asked for: the first window of a program a launcher gave its
-        # own id is ours all the same, a later one under another id is the owner's.
-        return not self.ours or window.leader_id in (None, self._startup_id)
+        # The leader names the last launch its process was asked for. That of our first window is ours all the same (a
+        # launcher may give its own id); every window after it, whatever is on screen by then, must name that launch.
+        return not self._learned or window.leader_id in self._launches
 
     def _report(self, ident: int, how: str) -> None:
         self._log(f"on-desktop-two: window {ident:#x} on workspace {TARGET + 1} ({how})")

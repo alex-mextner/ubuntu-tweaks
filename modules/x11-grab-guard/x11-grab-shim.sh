@@ -57,49 +57,97 @@ past_flags() {
     done
 }
 
+# Whether a display name is private; an empty name is $DISPLAY, the rule Xlib follows.
+private() {
+    case ${1:-${DISPLAY:-}} in
+        '' | :[2-9][0-9] | :[2-9][0-9].* | :[1-9][0-9][0-9]*) return 0 ;;
+    esac
+    return 1
+}
+
 # Whether the program would run on a private display: its own display option wins over DISPLAY.
 # xvfb-run starts at :99; a login session's X server is :0, :1, ...
+# Each parser is modelled as it consumes: the next argument is an option's value whatever it starts with (getopt and
+# cxxopts both take it whole), so a display option hidden that way never reaches the program and the command can
+# only count against it. An empty name is $DISPLAY, the rule Xlib follows.
 private_display() {
     target=${DISPLAY:-}
     wanted=''
     for argument; do
         if [ -n "$wanted" ]; then
-            target=$argument
+            if [ "$wanted" = display ]; then
+                target=$argument
+            fi
             wanted=''
             continue
         fi
         case $name:$argument in
-            *:--) break ;;
-            scrot:--di*=* | maim:--xd*=* | slop:--xd*=*) target=${argument#*=} ;;
-            scrot:--di* | maim:--xd* | slop:--xd* | *:-display) wanted=yes ;;
-            xprop:-d | xwininfo:-d | xwd:-d | xkill:-d*) wanted=yes ;;
-            scrot:--* | maim:--* | slop:--*) ;;
-            scrot:-* | maim:-* | slop:-*)
-                # `-D:0`, `-uD :0`, `-sx:0`: the letter counts only where no option before it takes the rest
-                case $name in
-                    scrot) past_flags "$argument" bcfhimopuvz && letter=D ;;
-                    *) past_flags "$argument" hvsuknloq && letter=x ;;
-                esac
+            xdotool:*) ;; # has no display option
+            scrot:--) break ;; # getopt reads no option after this one
+            maim:-- | slop:--) break ;; # cxxopts reads no option after this one either
+            # import captures at every file name where it stands, and opens its display from the last -display of
+            # the whole line: each file name is judged with what was read up to there, and the final line judges
+            # the display the whole command settles on, so both models of it are only ever allowed when safe.
+            import:-- | import:[!-]*) private "$target" || return 1 ;;
+            import:-display) wanted=display ;;
+            import:-*) wanted=value ;; # any other option takes a value, or the run fails on it
+            scrot:--di*=*) target=${argument#*=} ;; # --display= and whatever getopt abbreviates it to
+            scrot:--di*) wanted=display ;;
+            scrot:--*) wanted=value ;;
+            maim:--xdisplay=* | slop:--xdisplay=*) target=${argument#*=} ;;
+            maim:--xdisplay | slop:--xdisplay) wanted=display ;;
+            maim:--x* | slop:--x*) return 1 ;; # cxxopts matches no abbreviation: an unknown option cannot help
+            maim:--* | slop:--*) wanted=value ;;
+            *:-display | xprop:-d | xwininfo:-d | xwd:-d | xkill:-d) wanted=display ;;
+            # Xt and XparseCommand also take the display glued after a colon: `-display:0`, `-d:0`
+            *:-display:* | xprop:-d:* | xwd:-d:* | xkill:-d:*) private "${argument#*:}" || return 1 ;;
+            scrot:-*)
+                # getopt: letters pass while they take no value; D takes one, glued or in the next argument
+                past_flags "$argument" Kbcfhimopuvz
                 case $rest in
-                    "$letter") wanted=yes ;;
-                    "$letter"?*) target=${rest#?} ;;
+                    D) wanted=display ;;
+                    D?*) target=${rest#D} ;;
+                    [aCeFlMqtwZ]) wanted=value ;; # the next argument is its value, a `-D:99` included
+                    [aCeFlMqtwZ]*) ;; # the glued rest is that value: no display option stands in it
                 esac
                 ;;
+            maim:-x | slop:-x) wanted=display ;;
+            maim:-x?* | slop:-x?*) private "${argument#-x}" || return 1 ;; # glued: cxxopts may never split it
+            maim:-*x* | slop:-*x*)
+                case ${argument%%x*} in
+                    -*[!A-Za-z]*) ;; # `-g10x30`: that x is part of a value
+                    *)
+                        value=${argument#*x}
+                        if [ -z "$value" ]; then
+                            wanted=display # the group's own x, last: the next argument is the display
+                        else
+                            private "$value" || return 1
+                        fi
+                        ;;
+                esac
+                ;;
+            # a lone value letter takes the next argument, glued or not; the glued spelling holds the value itself
+            maim:-[figwmbptcr] | slop:-[figwmbptcr]) wanted=value ;;
+            maim:-[figwmbptcr]* | slop:-[figwmbptcr]*) ;;
         esac
     done
-    [ -n "$target" ] || target=${DISPLAY:-} # Xlib opens $DISPLAY for an empty name
-    case $target in
-        '' | :[2-9][0-9] | :[2-9][0-9].* | :[1-9][0-9][0-9]*) return 0 ;;
-    esac
-    return 1
+    private "$target" # an empty name, or none given, is $DISPLAY
 }
 
 # Whether these arguments leave the program waiting for a click.
 grabs() {
     case $name in
         import)
+            # Each file name captures right there with what was read before it, so the first one decides:
+            # `-window` after it comes too late for that capture.
+            window=''
             for argument; do
-                case $argument in -window | -version | --version | -help | --help | -list) return 1 ;; esac
+                case $argument in
+                    -version | --version | -help | --help | -list) return 1 ;;
+                    -window) window=yes ;;
+                    -*) ;;
+                    *) [ -n "$window" ] && return 1 || return 0 ;;
+                esac
             done
             ;;
         xprop)
