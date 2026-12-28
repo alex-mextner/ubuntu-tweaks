@@ -91,6 +91,16 @@ as any behavior change.
     `.profile`) are what the machine gets; the generic `shell-rc` step only fills in what neither the profile nor
     the repository has, and the git identity is taken from the profile, the machine, the repository's `.gitconfig`
     or `gh` instead of being left unset (*rc files from the repository*, *git and gh*).
+21. «важнее не чтобы агент ad hoc починил, а чтобы ubuntu-tweaks init/apply работали из коробки. Делай в apply
+    полноценную реконсиляцию с failover'ом» — `apply` and `init` are a level-triggered reconcile with failover:
+    one failing action never aborts the run; failures are classified, retried or routed to a declared fallback,
+    their dependents are marked blocked, everything independent still runs, and the run ends with a summary and a
+    stable exit code (*Reconcile and failover*). A fix an agent makes by hand on a machine is not done until the
+    engine, a module or the profile reproduces it.
+22. «надо не точечно конфиги в терминале и что там я ещё упомянул, надо комплексное решение по всем конфигам
+    системы и приложений» — one configuration-coverage system instead of one-off fixes: every configuration
+    location is tracked, excluded with a reason, secret or reported as untracked, through one adapter interface
+    (*Coverage*).
 
 ## Requirements
 
@@ -320,7 +330,7 @@ enabled = true                 # default; profile.toml / machine.toml override i
 kind = "submodule"            # submodule | local | builtin | system   (ego: reserved, #20)
 path = "gnome-extensions/hyperdock"
 
-[extension]                    # submodule and local only
+[extension]                    # submodule and local; builtin only with `enable`
 conflicts = ["ubuntu-dock@ubuntu.com"]                       # disabled while enabled
 retire = ["compiz-alike-magic-lamp-effect@hermes83.github.com"]  # dropped from enabled
 
@@ -431,11 +441,13 @@ switchable per machine with `[modules.<name>] enabled = false` in `machines/<hos
 | 6 | passwords-app: install, enable unit, native host, polkit action | `passwords-app` (60), `passwords-app-polkit` (61) |
 | 7 | Firefox integration: extension, policy, auto-login with passwords-app credentials, phone-QR passkeys | `firefox` (70), `firefox-policy` (71), `firefox-autologin` (72), `firefox-passkey-qr` (73, opt-in) |
 | 8 | dock | `hyperdock` (80) |
+| 8b | Space previews the selected file in Files (Quick Look) | `quicklook` (85) |
 | 9 | GNOME settings and profile files | the settings and files phases (no module order: they follow the install phases) |
 | 10 | rig (opt-in: + tmux, omp, `ctmux`) | `rig` (100) |
 
-`ctmux` is not a module: it is a first-class rig tool (`tools.items.ctmux`), installed by `rig activate`
-inside step 10.
+`ctmux` is installed by `rig activate` inside step 10 (a first-class rig tool, `tools.items.ctmux`) and, for a profile
+that wants it without rig, by the profile module `ctmux` (*Profile modules*), which runs the same `install.sh` of
+ctmux-cli; both end in ctmux's own installer, whose `--check` keeps them idempotent.
 
 Any other tool of a person's own is a module of their profile (*Profile modules*) and takes any `order` it
 likes.
@@ -461,6 +473,10 @@ covers all of them; `tests/test_init_pipeline.py` fails when this table and a `m
 | `firefox-autologin` | 72 | `system` | on |
 | `firefox-passkey-qr` | 73 | `system` | off |
 | `hyperdock` | 80 | submodule, link, toggle, settings (their own phases; the order is only the tie-break) | on |
+| `quicklook` | 85 | `packages` | on |
+| `gsconnect` | 90 | `packages` | off |
+| `allowlockedremotedesktop` | 91 | local extension link, toggle | off |
+| `autoheal` | 95 | `base` (a user timer, never root; *Reconcile and failover*, *Self-heal*) | off |
 | `rig` | 100 | `system` | off |
 
 Steps 5-8 and 10 belong to their own modules; this section defines the mechanism they plug into.
@@ -566,6 +582,32 @@ fail on tools the pipeline is about to install. `update` runs `git pull` and the
 a git checkout (`<repo>/.git` exists); a tree without it (an unpacked tarball) prints that it skips them and runs
 `apply`, so it never needs `git` there. The `submodule` planner agrees: in a tree without `.git` a non-empty
 submodule directory counts as present and an empty one is a manual step (never a `git` call).
+
+### Extensions the system ships, and extra extensions of the laptop
+
+`[extension] enable = ["<uuid>", ...]` is allowed on a `builtin` module (a submodule or local module's uuid is its
+`metadata.json`'s, so `enable` is refused there): the toggle planner then enables those uuids in the user's
+`enabled-extensions` (and removes them from `disabled-extensions`) while the module is enabled, exactly as for a code
+module, and `status` does not list them as extensions no module declares. The code comes from the module's
+`[install] apt`; the Shell reads new extension code at login, so a fresh install needs one re-login.
+
+| Module | What | Default |
+|---|---|---|
+| `gsconnect` | apt `gnome-shell-extension-gsconnect` (71, GNOME 46-50), `python3-nautilus`, `sshfs`; enables `gsconnect@andyholmes.github.io`. Pairing keys are per machine (`~/.config/gsconnect`), a phone is paired again on a new computer. | off (the profile of a person who uses KDE Connect turns it on) |
+| `allowlockedremotedesktop` | the 3 KB extension `allowlockedremotedesktop@kamens.us` by Jonathan Kamens (GPL-2.0-or-later, vendored in `gnome-extensions/` with its `COPYING`; upstream https://github.com/jikamens/allow-locked-remote-desktop) as a `local` module: it keeps GNOME Remote Desktop connections alive while the screen is locked. That weakens the lock screen for anybody who can reach the remote desktop port, so it is off unless a profile asks for it. | off |
+
+Both exist because the laptop `home` had them enabled (found by reading it live on 23 Oct).
+
+### Quick Look (`quicklook`)
+
+User request of 23 Oct ("space для предпросмотра в навигаторе по файлам я еще делал"): Space in Files (Nautilus) previews the
+selected file. No code of the user's own for it survives on this PC (not in any repository, branch, session or
+backup that was searched), so the module installs the GNOME solution instead of rebuilding one: apt
+`gnome-sushi` (the `org.gnome.NautilusPreviewer` D-Bus service Nautilus calls on Space) and `gstreamer1.0-libav`
+(H.264/AAC/MP3 playback in the preview). `kind = "builtin"`, default phase (`packages`), order 85, on by default,
+`[modules.quicklook] enabled = false` in `machine.toml` switches it off. It needs root only for the apt batch, which
+`apply --commit` already runs under the one sudo prompt. The bus name is activated on demand from the service file
+the package ships, so neither Files nor the session has to restart: press Space on a file after the apt run.
 
 ### Base modules
 
@@ -680,7 +722,7 @@ After doing one, run `ubuntu-tweak apply --commit` again.
 | AMO signing key | `firefox` | the key belongs to the owner's AMO account | `secret-tool store` the items `purpose=amo-jwt-issuer` and `purpose=amo-jwt-secret` (the install output prints the commands) |
 | signed extension missing | `firefox-policy` | nothing to force-install yet | do the AMO step above first |
 | extension not active | `firefox-autologin` | Firefox must show the WebExtension-backend prompt | apply `firefox-policy`, restart Firefox, answer the prompt, check `about:policies` |
-| Home Assistant token | `firefox-passkey-qr` (opt-in; needed only on a PC without Bluetooth) | the long-lived HA token belongs to the owner | `secret-tool store` it as `purpose ha-token` (see *Firefox*): without it the bridge step is skipped. Until firefox-passkey-qr PR 2 is merged the installer cannot run unattended: the module reports a manual step, run `passkey-qr install` in `~/dev/firefox-passkey-qr` |
+| Home Assistant token | `firefox-passkey-qr` (opt-in; needed only on a PC without Bluetooth) | the long-lived HA token belongs to the owner | `secret-tool store` it as `purpose ha-token` (the exact command is under *Firefox*): without it the bridge step waits for you (the other steps still run; `needs manual`, re-run `apply` after storing it) |
 | gh login or clone | `dotfiles` | the repository is found through your gh login | `gh auth login`; set `[modules.dotfiles] repo` or pass `--dotfiles-repo OWNER/NAME`; move a directory that is in the way; resolve a diverged checkout |
 | rig clone | `rig` (opt-in) | its repository has no default (private forge), then forge credentials, or a directory in the way | set `[modules.rig] repo` to the git URL of rig-cli; `gh auth login` / `fj auth login`; move the directory; `rig profile sync --take local\|remote` |
 | missing `python3` | `rig`, `dotfiles` | their installers need it (it ships with Ubuntu) | `sudo apt-get install -y python3` |
@@ -1578,6 +1620,115 @@ Missing or Modified.
   decide or do for you (a missing git identity). The explained layout lists them in their own section
   (*Output*).
 
+### Reconcile and failover
+
+Request 21. `apply --commit` and `init --commit` are a **level-triggered reconcile**: observe the actual state of every
+declared item (`check()`), act on the difference, observe again (`check()` after `run()`), and repeat until the
+plan is empty or the bounded number of passes is used. The loop never trusts what it did, only what it observes, so a
+run is idempotent (a second one reports `0 changed`) and safe after a crash.
+
+**One failure never aborts the run.** `Plan.execute` catches the failure of an action, classifies it and goes on:
+
+| Class | Cause | What the engine does |
+|---|---|---|
+| transient | `Transient` raised by the action, or a `CommandError` whose output names a network / lock / busy cause (`could not resolve`, `temporary failure`, `timed out`, `connection reset|refused`, `could not get lock`, `dpkg frontend lock`, `try again`, `HTTP 429/502/503/504`), or an installer exit **75** (`EX_TEMPFAIL`) | retried with exponential backoff and full jitter (`RetryPolicy`: 3 attempts, base 2 s, cap 30 s); after the last attempt it is handled as permanent and the report says it was transient |
+| permanent | any other `ActionFailed` / `UbuntuTweakError` / `OSError`, or a `run()` that left `check()` false | not retried; the fallbacks are tried, then it is a **failed** item |
+| needs-human | `ManualStepRequired`, installer exit 10 | reported in the `Manual steps` block, not a failure |
+| root-unavailable | root is needed and `RootSession.require` raised `RootUnavailable` | the run does **not** stop: every user-level action still runs, the root actions are deferred and listed as the **root remainder** with the cause and the exact command |
+
+**Dependencies.** An action that cannot succeed because something it needs failed is **blocked**, not tried: its line
+says `blocked by <kind> <what>`. Two sources: the module manifest key `requires = ["module", ...]` (every action of
+a module is blocked when any action of a required module failed or was blocked), and the extension chain inside one
+module (a failed `submodule`, `compile-schemas`, `link` or `link-replace` blocks the later `enable` and settings
+actions of the same module: they cannot work without the code). Everything independent still runs.
+
+**Fallbacks.** A module of source kind `system` may declare alternatives to its installer:
+`[[fallback]] install = "install-user.sh"` (a program inside the module, like `[source] install`), optional
+`root` (default: same as `[source]`), optional `description`. When the primary installer fails permanently, or
+needs root and root is unavailable (or `--no-sudo` was not given but sudo failed), the fallbacks run in order, each
+verified by the module's own `check`; the first that makes `check` pass wins and the line says which strategy
+was used (`via fallback install-user.sh`). `--dry-run` lists the declared fallbacks under the action. Package
+managers: `packages.toml` may list `[fallback]` managers per manager (`apt = ["brew", "flatpak"]`): the names the
+primary manager could not install are offered to the next manager in order; a name a manager does not know is skipped,
+not failed.
+
+**Run journal.** `<state>/ubuntu-tweaks/run-journal.json` (next to the session logs) is written before the first
+action and after every action: run id, start time, the commit command, and per action its key, kind, text and status
+(`pending`, `done`, `failed`, `blocked`, `deferred`, `manual`) with the cause. A run that finds an unfinished journal
+(crash, Ctrl-C, power loss) says so first (`previous run was interrupted: N done, M pending`) and simply continues:
+convergence needs no replay because every action is re-observed. A finished journal is kept as the record of the
+last run; `status` prints its failed / blocked / deferred items under **Last run**.
+
+**Summary and exit code.** The run ends with `N changed` and one list per class (converged count, failed with the
+cause and the next command, blocked with the blocker, root remainder, needs-human). Exit codes: `0` everything
+declared and runnable converged (needs-human steps and root actions skipped by an explicit `--no-sudo` do not
+change it: the user or a human owns them), `7` (`ExitCode.PARTIAL`) at least one action failed or was blocked, `6` root was
+needed, could not be obtained and root actions remain, `3` the plan still holds an item after the last pass,
+`1` internal error. When several apply the order is 7, 6, 3. Everything is in the session log (*Session log*).
+
+**Self-heal.** Because the loop is level-triggered, a re-run puts back what was applied before and drifted (an
+extension the shell disabled, a replaced link, a stopped service). Unattended re-runs are the opt-in module
+`autoheal` (off by default; `[modules.autoheal] enabled = true` in the profile or machine overlay): a user systemd
+timer runs `ubuntu-tweak apply --commit --no-sudo` at login and daily. It never asks for root and never prompts;
+root actions are left for the next interactive `apply --commit`.
+
+### Coverage
+
+Request 22. Every configuration location of the machine falls into one class; the engine has one scanner and one
+adapter interface, and `ubuntu-tweak coverage` shows the table:
+
+| Class | Meaning |
+|---|---|
+| `tracked` | declared in the profile (bundles, files, packages, system, modules) and reconciled by `apply`, or owned by a module (`[[coverage]] class = "tracked"`) |
+| `excluded` | deliberately not tracked, with a written `reason` (cache, state, generated, machine-bound) |
+| `secret` | credentials: lives in the keychain / `passwords-app`, never in the profile; the scanner reports that it exists, never its value |
+| `untracked` | a finding: configuration nobody declared. `coverage` exits 3 while any remains |
+
+**Items.** An adapter *discovers* items: `Item(adapter, id, kind, detail)`, `id` is a stable string with a scheme:
+`dconf:/org/gnome/...` (a key whose user value differs from the schema default), `file:~/.config/<entry>` (a
+top-level entry of `~/.config`, `~/.local/share`, `~/.local/bin`, and the dotfiles of `$HOME`), `etc:/etc/...`
+(a changed conffile, `/etc/default`, system units, polkit, sudoers.d, apt sources: read without root where
+the file allows it, else reported as `needs root to read`), `apt:<name>` (manually installed packages), `snap:`,
+`flatpak:`, `brew:`, `pipx:`, `uv:`, `npm:`, `bun:`, `cargo:`, `unit:<name>` (enabled systemd user units and
+timers), `autostart:<name>`, `extension:<uuid>`, `cron:`, `ssh:`, `git:`.
+
+**Adapter interface** (`ubuntu_tweaks/adapters/<name>.py`, found like planners: dropping a file registers it):
+
+```python
+NAME = "files"                                   # the id scheme this adapter owns
+def discover(ctx: Context) -> Iterable[Item]     # what exists on the machine, read-only
+def classify(ctx: Context, item: Item, rules: Rules) -> Finding | None
+                                                 # None: not mine / no opinion; default rules apply
+def capture(ctx: Context, items: Sequence[Item]) -> Iterable[Proposal]
+                                                 # live -> profile text: only non-default values, with reasons,
+                                                 # grouped by purpose ("packages"-style bundles)
+def plan(ctx: Context, backend: SettingsBackend) -> Sequence[Action]
+                                                 # reconcile: actions with check()/run(), failover alternatives
+```
+Only `discover` is required; an adapter that is purely declarative needs none of the rest. `Finding(item, coverage,
+reason, owner)`; `owner` names the module or profile file that tracks it.
+
+**Declarative entries.** No Python is needed to cover an app: a module's `module.toml` or the profile's
+`coverage.toml` holds `[[coverage]]` tables:
+
+```toml
+[[coverage]]
+match = ["file:~/.config/Code/Cache*", "file:~/.config/Code/logs"]   # globs against item ids
+class = "excluded"                    # tracked | excluded | secret
+reason = "Electron cache and logs"    # required for excluded and secret
+```
+and `[[coverage.adapter]] adapter = "files" path = "~/.config/foo" format = "ini|json|toml|yaml|file|dir"` entries that
+make the generic `files` adapter reconcile the path (link or copy, key-level merge for the structured formats). Rules of
+the engine (`ubuntu_tweaks/coverage_defaults.toml`) < modules < profile < machine overlay; the first matching rule
+of the highest layer wins. Items the profile already declares are `tracked` without any rule: a bundle key, a
+linked file, a `packages.toml` name, a module's own files.
+
+**Commands.** `ubuntu-tweak coverage [--json] [--class untracked|tracked|excluded|secret] [--dry-run]` scans and
+prints the table with a count per class, exit 3 while `untracked` items remain (nothing else changes). `status` ends
+with the same summary line. `capture` proposes the untracked items grouped by purpose (it writes only with
+`--commit`, as always). `apply` / `init` reconcile everything tracked. The profile repository's CI runs
+`ubuntu-tweak coverage` and fails when the untracked count rises.
+
 ### Output
 
 Request 14. Everything the CLI prints in an interactive terminal is **colored and explained**; the same
@@ -1997,7 +2148,7 @@ Mozilla's deb, so a machine opts in with `[modules.firefox-passkey-qr] enabled =
 `machine.toml`). It runs the installer of <https://github.com/alex-mextner/firefox-passkey-qr> (checkout
 `~/dev/firefox-passkey-qr`, cloned when missing from `repo`: the manifest's `[source] repo` unless the profile
 sets one; options `checkout`, `repo`, `ha_url`, `remove_snap`). Read
-from its source: five steps, each asking first: (1) apt build/runtime packages, (2) Mozilla's Firefox deb
+from its source: five steps (it asks first; `--yes` answers): (1) apt build/runtime packages, (2) Mozilla's Firefox deb
 with the apt pin and a copy of the snap profile, optionally removing the snap, (3) the Bluetooth step,
 (4) `credentialsd` and a patched `xdg-desktop-portal` built from source into `/usr/local`, (5) the
 native-messaging link and the Mozilla-signed `credentialsd-helper` add-on. **Step 3 is the installer's own
@@ -2008,18 +2159,47 @@ never decides this. Verified by running the real installer's `--dry-run --yes in
 machine's `hci0` the step prints `local adapter(s) found: hci0 - nothing to do`; with an empty
 `PASSKEY_QR_BLUETOOTH_DIR` and `HA_URL` set it lists the bridge commands.
 
+- *One command on a new machine*: enable the module in the profile (`profile.toml` for every machine, or one
+  `machines/<host>/machine.toml`), store the Home Assistant token if the PC has no Bluetooth, run bootstrap:
+
+  ```toml
+  [modules.firefox-passkey-qr]
+  enabled = true
+  # ha_url = "http://100.x.y.z:8123"   # only when the lookup (homeassistant.local, tailscale peers) must not be used
+  # remove_snap = true                  # also remove the Firefox snap once the deb works (default: keep it)
+  ```
+
+  ```sh
+  secret-tool store --label='Home Assistant token' application ubuntu-tweaks purpose ha-token   # once, PC without Bluetooth
+  sh bootstrap.sh --yes      # the module's step runs `passkey-qr --yes install`
+  ```
+
+  The installer's package, build and install steps were run on a stock Ubuntu 26.04.1 root in an unprivileged
+  `bwrap` (no systemd session); the session-bound steps were verified on `ubuntu-pc`.
 - *Preview*: the module's `plan` is the installer's `--dry-run` output (every command, `sudo` marked, the
   token never printed), indented under the action.
-- *Run*: only through the installer's own bypass: `passkey-qr --yes [--remove-snap] install`. The installer
-  had neither `--yes` nor a check, so they are added upstream
-  (<https://github.com/alex-mextner/firefox-passkey-qr/pull/2>, branch `feat/yes-check-plan`, not merged):
-  `--yes` never prompts, a missing token skips the bridge step, a running Firefox stops the Firefox step,
-  and **the snap is kept unless `--remove-snap`** (profile option `remove_snap`, default false). Until that
-  PR is merged and the checkout updated, the module reports `needs manual: run <installer> install
-  interactively` and the fact stays Missing; it never runs the installer without `--yes` and never fakes
-  success. The feature is detected from the installer's `--help`, not from a version number.
-- *Check*: the installer's `check` (exit 0/3: Firefox deb, a Bluetooth adapter, `credentialsd`, the
-  native-messaging manifest, apt packages); an installer without it is judged from its `status` rows.
+- *Run*: only through the installer's own bypass: `passkey-qr --yes [--remove-snap] install`
+  (<https://github.com/alex-mextner/firefox-passkey-qr/pull/2>). `--yes` never prompts and never closes,
+  starts or opens a browser; **the snap is kept unless `--remove-snap`** (profile option `remove_snap`,
+  default false). What only a person can do does not stop the other steps: it is skipped, listed at the end
+  and the installer exits **3** (reserved: its failures exit 1), which the module reports as `needs manual`
+  pointing at the lines the installer printed (the fact stays Missing, the next `apply` continues; any other
+  non-zero exit stays an error). What waits for a person: Home Assistant's token (the Bluetooth step only), a running Firefox (the
+  profile copy and the switch of the start profile), no Bluetooth and no Home Assistant at all (a USB dongle), a
+  second Firefox install registered in `installs.ini`, and a session that has to log out and in once for the
+  new D-Bus activation files. Firefox is not restarted: the policy is in place and the extension installs
+  at its next start. With an older checkout that has no `--yes`, the module reports `needs manual: run
+  <installer> install interactively`; it never runs the installer without `--yes` and never fakes success.
+  The feature is detected from the installer's `--help`, not from a version number.
+- *Check*: the installer's `check` (exit 0/3, read-only, no log file): Firefox deb, a Bluetooth adapter, the
+  build dependencies, `credentialsd`, libdex and the patched portal installed, the portal answering with the
+  Credential interface, the native-messaging link, the portal accepting the helper's app id, the Firefox
+  policy entry for the add-on; an installer without `check` is judged from its `status` rows. The row
+  "Firefox restarted: extension active" is context only: it needs a started Firefox.
+- *Policy entry*: the installer writes the add-on into `/etc/firefox/policies/policies.json` itself
+  (`normal_installed`, merged with the other entries) and treats a `force_installed` entry for the same URL as
+  already satisfied, so `[modules.firefox-policy] credentialsd_helper = true` and this module never fight over
+  the file.
 - *Secrets*: Home Assistant's long-lived token comes from the Secret Service (`purpose ha-token`) into the
   installer's `HA_TOKEN` for that run only; the installer itself stores it in
   `~/.config/ha-ble-vhci/token` (mode 600), which is outside every repository and profile, and its URL is the

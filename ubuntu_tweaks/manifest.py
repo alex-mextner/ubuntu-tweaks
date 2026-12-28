@@ -20,7 +20,7 @@ Public API:
   ``root`` (default True) says whether the installer needs sudo; ``repo`` (optional, system only) is the
   default git URL of the tool the module fetches: the planner hands it to the installer as the option
   ``repo`` unless ``[modules.<name>] repo`` in the profile sets one.
-- ``ExtensionSpec(conflicts, retire)``, ``SettingsFile(file, schema, mode)``,
+- ``ExtensionSpec(conflicts, retire, enable)``, ``SettingsFile(file, schema, mode)``,
   ``Seed(key, provider)``, ``Migration(from_uuid, from_path)``, ``Deps(apt)``.
 - ``Install(apt, provides)``, ``Step(name, args)`` and ``Post(name, run, check, needs_root, after,
   description, unless_linked)``: the init-pipeline tables ``[install]``, ``[[step]]`` and ``[[post]]`` (spec, *Init
@@ -53,6 +53,7 @@ from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from ubuntu_tweaks.coverage import Layer, Rule, parse_rules
 from ubuntu_tweaks.dconf_path import is_dconf_dir_path
 from ubuntu_tweaks.actions import DEFAULT_ORDER, Phase
 from ubuntu_tweaks.errors import ConfigError
@@ -95,6 +96,9 @@ class Source:
 class ExtensionSpec:
     conflicts: tuple[str, ...] = ()
     retire: tuple[str, ...] = ()
+    enable: tuple[
+        str, ...
+    ] = ()  # builtin only: uuids of extensions the system provides (apt), enabled by the toggle planner
 
 
 @dataclass(frozen=True)
@@ -144,6 +148,16 @@ class Post:
 
 
 @dataclass(frozen=True)
+class Fallback:
+    """``[[fallback]]``: an alternative installer of a ``system`` module, tried when the primary fails for good or
+    needs root that is not available (spec, *Reconcile and failover*)."""
+
+    install: tuple[str, ...]
+    root: bool
+    description: str = ""
+
+
+@dataclass(frozen=True)
 class Step:
     """``[[step]]``: a named built-in step (``ubuntu_tweaks/steps.py``) with its own arguments."""
 
@@ -169,6 +183,9 @@ class Manifest:
     steps: tuple[Step, ...] = ()
     post: tuple[Post, ...] = ()
     manual: str = ""  # how the user completes the step the installer reports as manual (exit 10)
+    requires: tuple[str, ...] = ()  # modules whose failure blocks this one (failover dependencies)
+    fallbacks: tuple[Fallback, ...] = ()  # system modules: alternative installers
+    coverage: tuple[Rule, ...] = ()  # [[coverage]] rules this module contributes (spec, *Coverage*)
     origin: Origin = "engine"  # "profile": the module lives in the profile's modules/ directory
 
 
@@ -295,9 +312,17 @@ def _parse_source(reader: _Reader) -> Source:
     return Source(kind)
 
 
-def _parse_extension(reader: _Reader) -> ExtensionSpec:
-    reader.only("conflicts", "retire")
-    return ExtensionSpec(conflicts=reader.strings("conflicts"), retire=reader.strings("retire"))
+def _parse_extension(reader: _Reader, kind: SourceKind) -> ExtensionSpec:
+    reader.only("enable", "conflicts", "retire")
+    spec = ExtensionSpec(
+        enable=reader.strings("enable"), conflicts=reader.strings("conflicts"), retire=reader.strings("retire")
+    )
+    if spec.enable and kind in (SourceKind.SUBMODULE, SourceKind.LOCAL):
+        raise reader.fail("'enable' is for builtin modules; a submodule or local module's uuid is its metadata.json's")
+    for uuid in (*spec.enable, *spec.conflicts, *spec.retire):
+        if "/" in uuid or uuid in {".", ".."}:
+            raise reader.fail(f"extension uuid {uuid!r} must not contain '/'")
+    return spec
 
 
 def _parse_settings(reader: _Reader, kind: SourceKind) -> SettingsFile:
@@ -380,6 +405,22 @@ def _argv(reader: _Reader, key: str) -> tuple[str, ...]:
     return argv
 
 
+def _parse_fallbacks(readers: list[_Reader], source: Source, where: _Reader) -> tuple[Fallback, ...]:
+    if readers and source.kind is not SourceKind.SYSTEM:
+        raise where.fail("[[fallback]] is only for system modules (an alternative to [source] install)")
+    fallbacks: list[Fallback] = []
+    for reader in readers:
+        reader.only("install", "root", "description")
+        fallbacks.append(
+            Fallback(
+                _command(reader, "install"),
+                reader.boolean("root", source.root),
+                reader.string("description") or "",
+            )
+        )
+    return tuple(fallbacks)
+
+
 def _parse_posts(readers: list[_Reader]) -> tuple[Post, ...]:
     posts: list[Post] = []
     for reader in readers:
@@ -432,6 +473,9 @@ def parse_manifest(name: str, text: str, directory: Path, origin: Origin = "engi
         "step",
         "post",
         "manual",
+        "requires",
+        "fallback",
+        "coverage",
     )
     source_reader = root.sub("source")
     if source_reader is None:
@@ -442,8 +486,8 @@ def parse_manifest(name: str, text: str, directory: Path, origin: Origin = "engi
 
     extension_reader = root.sub("extension")
     has_code = source.kind in (SourceKind.SUBMODULE, SourceKind.LOCAL)
-    if extension_reader is not None and not has_code:
-        raise root.fail(f"[extension] is only for submodule and local modules, not {source.kind.value}")
+    if extension_reader is not None and not has_code and source.kind is not SourceKind.BUILTIN:
+        raise root.fail(f"[extension] is only for submodule, local and builtin modules, not {source.kind.value}")
     settings = tuple(_parse_settings(item, source.kind) for item in root.array("settings"))
     seeds = tuple(_parse_seed(item) for item in root.array("seeds"))
     migrations = tuple(_parse_migration(item) for item in root.array("migrations"))
@@ -467,7 +511,7 @@ def parse_manifest(name: str, text: str, directory: Path, origin: Origin = "engi
         description=root.string("description") or "",
         enabled=root.boolean("enabled", True),
         source=source,
-        extension=_parse_extension(extension_reader) if extension_reader is not None else None,
+        extension=_parse_extension(extension_reader, source.kind) if extension_reader is not None else None,
         settings=settings,
         seeds=seeds,
         migrations=migrations,
@@ -478,6 +522,9 @@ def parse_manifest(name: str, text: str, directory: Path, origin: Origin = "engi
         steps=steps,
         post=_parse_posts(root.array("post")),
         manual=root.string("manual") or "",
+        requires=root.strings("requires"),
+        fallbacks=_parse_fallbacks(root.array("fallback"), source, root),
+        coverage=tuple(parse_rules([item.table for item in root.array("coverage")], Layer.MODULE, where, name)),
         origin=origin,
     )
 
