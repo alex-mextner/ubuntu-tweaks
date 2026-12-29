@@ -37,6 +37,18 @@ section from `~/.config/ubuntu-tweaks/config.toml` `[modules.memguard.config]`; 
 classes `protected`, `desktop-app`, `snap-app`, `docker`, `docker-limited`) and the desktop
 user's `~/.config/memguard/policy.d`, merged by class `name` with the user's file winning.
 
+### The oomd swap-kill layer and `/tmp`
+
+`install.sh` renders `/etc/systemd/system/-.slice.d/90-memguard.conf` from where `/tmp`
+lives (`findmnt --target /tmp`): `ManagedOOMSwap=kill` while `/tmp` is on disk, and
+`ManagedOOMSwap=auto` (the swap layer off for the root slice; the pressure layer stays) while
+`/tmp` is a tmpfs holding more than 2 GB — the installer and `status.sh` print the reason.
+A tmpfs `/tmp` fills swap with file pages that belong to no process, so "kill the biggest
+swap user" hits an unrelated cgroup with RAM to spare (2026-10-17: an agent scope, 14 GB
+free). Apply the `tmp-on-disk` module, reboot, and run `install.sh` again: `status.sh` reports
+the installed `auto` drop-in as drift until then, and the re-run switches it to `kill`.
+The `zswap` module is the other half of that finding (compressed swap cache).
+
 ### Extending the policy
 
 A user policy may add a class with `display.exec` and `notify.exec`: a command that names a

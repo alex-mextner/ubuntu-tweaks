@@ -2,8 +2,10 @@
 # memguard module installer (spec docs/specs/memguard.md § Module layout, § Migration): the
 # daemon and its libs, the CLI, the dialog (user unit), memguard.toml rendered with the owner's
 # ~/.config/ubuntu-tweaks/config.toml overrides, policy.d, the kill layers (systemd-oomd
-# drop-ins, earlyoom, docker-limited.slice + daemon.json cgroup-parent), swap hygiene
-# (sysctl, the gated swap-drain and its 10-min timer, tmp-reaper), polkit rule, logrotate.
+# drop-ins — the -.slice swap-kill rendered `auto` while /tmp is a tmpfs holding > 2 GB,
+# `kill` once it is on disk —, earlyoom, docker-limited.slice + daemon.json cgroup-parent),
+# swap hygiene (sysctl, the gated swap-drain and its 10-min timer, tmp-reaper), polkit rule,
+# logrotate.
 #
 #   sudo modules/memguard/install.sh        show every change, then apply it
 #   modules/memguard/install.sh --dry-run   only show it (no root needed); exit 3 = changes pending
@@ -21,7 +23,7 @@
 #
 # Tests run this as a plain user against a fake root: MEMGUARD_ROOT=<dir> prefixes every
 # target path, MEMGUARD_<CMD>=<stub> replaces systemctl/groupadd/usermod/getent/sysctl/
-# runuser/docker, MEMGUARD_HEALTH_TIMEOUT_S shortens the migration gate (files.sh).
+# runuser/docker/findmnt, MEMGUARD_HEALTH_TIMEOUT_S shortens the migration gate (files.sh).
 set -euo pipefail
 
 # shellcheck source=modules/memguard/files.sh  # as scripts/ci.sh runs it: from the repo root
@@ -123,7 +125,8 @@ installed_path() {
   echo "$R$dst"
 }
 
-# (2) the files table
+# (2) the files table; the -.slice drop-in's ManagedOOMSwap is rendered from /tmp's placement
+echo "oomd swap-kill (-.slice ManagedOOMSwap=$swap_mode): $swap_mode_reason"
 changed=()
 for entry in "${files[@]}"; do
   IFS=: read -r src dst mode <<<"$entry"
@@ -457,6 +460,7 @@ for u in "${units_active[@]}"; do
 done
 echo "$dialog_unit (user): $(tool systemctl --global is-enabled "$dialog_unit" 2>/dev/null || true)"
 echo "swap-drain.timer next: $(tool systemctl show -p NextElapseUSecRealtime --value swap-drain.timer 2>/dev/null || true)"
+echo "oomd swap-kill: ManagedOOMSwap=$swap_mode ($swap_mode_reason)"
 echo "memguard status (as $owner):"
 tool runuser -u "$owner" -- "$R/usr/local/bin/memguard" status || true
 echo "swap-drain decision now (as $owner, executes nothing):"
