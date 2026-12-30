@@ -1,0 +1,18 @@
+description = "Local host and OMP cgroup resource pressure telemetry; records only while omp.slice exists"
+enabled = true
+order = 89
+manual = "run ubuntu-tweak apply --commit --only omp-performance in the desktop user's login session"
+[source]
+kind = "system"
+root = false
+install = "omp-performance install"
+check = "omp-performance check"
+preview = "omp-performance plan"
+retire = "omp-performance retire"
+retire_check = "omp-performance retire-check"
+retire_preview = "omp-performance retire-plan"
+
+[[coverage]]
+match = ["unit:omp-performance.service", "unit:omp-performance.timer", "file:~/.local/bin/omp-performance-sample"]
+class = "tracked"
+reason = "reconciled by the omp-performance module"

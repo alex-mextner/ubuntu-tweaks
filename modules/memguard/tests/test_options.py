@@ -168,6 +168,43 @@ class Install(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("zram must be true or false", r.stderr)
 
+    def test_disk_tmp_is_opt_in_reversible_and_detects_drift(self):
+        mask = os.path.join(self.root, "etc/systemd/system/tmp.mount")
+        self.assertEqual(self.run_install().returncode, 0)
+        self.assertFalse(os.path.lexists(mask))
+        self.assertEqual(self.run_install("--check", options={"disk_tmp": True}).returncode, 3)
+        result = self.run_install(options={"disk_tmp": True})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(os.readlink(mask), "/dev/null")
+        self.assertEqual(self.run_install("--check", options={"disk_tmp": True}).returncode, 0)
+        self.assertEqual(self.run_install().returncode, 0)
+        self.assertTrue(os.path.islink(mask))
+        os.unlink(mask)
+        self.assertEqual(self.run_install("--check", options={"disk_tmp": True}).returncode, 3)
+        self.assertEqual(self.run_install(options={"disk_tmp": True}).returncode, 0)
+        self.assertEqual(self.run_install("--check", options={"disk_tmp": False}).returncode, 3)
+        self.assertEqual(self.run_install(options={"disk_tmp": False}).returncode, 0)
+        self.assertFalse(os.path.lexists(mask))
+
+    def test_disk_tmp_refuses_foreign_unit_and_preserves_foreign_mask(self):
+        mask = os.path.join(self.root, "etc/systemd/system/tmp.mount")
+        os.makedirs(os.path.dirname(mask))
+        with open(mask, "w") as f:
+            f.write("foreign unit")
+        self.assertEqual(self.run_install(options={"disk_tmp": True}).returncode, 1)
+        with open(mask) as f:
+            self.assertEqual(f.read(), "foreign unit")
+        os.unlink(mask)
+        os.symlink("/dev/null", mask)
+        self.assertEqual(self.run_install(options={"disk_tmp": False}).returncode, 0)
+        self.assertTrue(os.path.islink(mask))
+
+    def test_invalid_disk_tmp_is_refused_before_writing(self):
+        result = self.run_install(options={"disk_tmp": "true"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("disk_tmp must be true or false", result.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "etc")))
+
     def test_invalid_json_fails(self):
         env = dict(os.environ, MEMGUARD_USER=USER, MEMGUARD_ROOT=self.root, UBUNTU_TWEAK_MODULE_CONFIG="{x")
         result = subprocess.run([INSTALL, "--check"], env=env, capture_output=True, text=True, timeout=60)

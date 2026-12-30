@@ -1,0 +1,32 @@
+#!/usr/bin/python3 -B
+"""Reconcile OMP resource sampling in the desktop user manager."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from omp_performance_lib import OmpPerformance  # noqa: E402
+
+from ubuntu_tweaks.module_script import ModuleError, invoking_account, main  # noqa: E402
+from ubuntu_tweaks.process import Process  # noqa: E402
+
+
+def build() -> OmpPerformance:
+    if os.geteuid() == 0:
+        raise ModuleError("omp-performance installs into the desktop user's home: run it as that user, not as root")
+    return OmpPerformance(invoking_account(os.environ).home, Process())
+
+
+if __name__ == "__main__":
+    try:
+        module = build()
+    except ModuleError as error:
+        sys.stderr.write(f"omp-performance: {error}\n")
+        sys.exit(1)
+    sys.exit(main(module, sys.argv[1:], out=sys.stdout, err=sys.stderr))

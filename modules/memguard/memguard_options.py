@@ -83,13 +83,22 @@ def zram_enabled(options: Mapping[str, object]) -> bool:
     return value
 
 
+def disk_tmp_enabled(options: Mapping[str, object]) -> bool:
+    """Opt-in persistent, disk-backed /tmp at next boot."""
+    value = options.get("disk_tmp", False)
+    if not isinstance(value, bool):
+        raise OptionsError(f"[modules.memguard] disk_tmp must be true or false, got {value!r}")
+    return value
+
+
 def apply(options: Mapping[str, object], text: str) -> str:
     if not isinstance(options, Mapping):
         raise OptionsError("[modules.memguard] must be a table")
-    unknown = sorted(set(options) - {"swap", "zram"})
+    unknown = sorted(set(options) - {"swap", "zram", "disk_tmp"})
     if unknown:
-        raise OptionsError(f"[modules.memguard] unknown option(s): {', '.join(unknown)} (known: `swap`, `zram`)")
+        raise OptionsError(f"[modules.memguard] unknown option(s): {', '.join(unknown)} (known: `swap`, `zram`, `disk_tmp`)")
     zram_enabled(options)
+    disk_tmp_enabled(options)
     swap = options.get("swap", {})
     if not isinstance(swap, Mapping):
         raise OptionsError("[modules.memguard.swap] must be a table")
@@ -131,6 +140,9 @@ def main(env: Mapping[str, str], argv: list[str]) -> int:
         sys.stderr.write(f"memguard: {CONFIG_ENV} is not valid JSON: {error}\n")
         return 1
     try:
+        if argv == ["--disk-tmp"]:
+            print(int(disk_tmp_enabled(options)) if "disk_tmp" in options else "")
+            return 0
         if argv == ["--zram"]:
             # "" = the profile says nothing: install.sh then leaves zram as it is
             print(int(zram_enabled(options)) if "zram" in options else "")
