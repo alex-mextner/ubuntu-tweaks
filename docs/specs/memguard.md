@@ -325,6 +325,13 @@ files. Installed by `modules/hang-capture/install.sh` (root, idempotent):
 ### Swap hygiene
 
 - `/etc/sysctl.d/92-memguard.conf`: `vm.swappiness=10`, `vm.vfs_cache_pressure=100`.
+- **Disk-backed temporary files**: opt in with `[modules.memguard] disk_tmp = true`.
+  The installer masks the stock `tmp.mount` for the next boot; it never stops, unmounts or copies
+  the live tmpfs. The underlying root filesystem supplies /tmp, with the standard systemd-tmpfiles
+  mode 1777 and ten-day cleanup. Save important temporary work before reboot. Explicit fstab entries
+  and foreign units are refused; an existing administrator-owned mask is preserved.
+  Setting `disk_tmp = false` removes only a memguard-owned mask; omitting it leaves the setting alone.
+  A check reports mask drift; completion of the reboot is independently visible in `findmnt -T /tmp`.
 - **Compressed swap**: `[modules.memguard] zram = true` makes install.sh keep
   `/etc/systemd/zram-generator.conf`, the `systemd-zram-generator` package and `/dev/zram0`
   (min(RAM / 2, 24 GiB), zstd, priority 100, above the swap file); `ubuntu-tweak apply` reconciles

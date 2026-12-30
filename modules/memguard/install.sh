@@ -114,6 +114,36 @@ elif [ "$zram" = 0 ] && grep -qs '^# installed by ubuntu-tweaks/memguard' "$root
   files+=("zram-generator-off.conf:/etc/systemd/zram-generator.conf:644")
 fi
 
+# Only manage the stock tmpfs unit, and never unmount an active /tmp.
+# A pre-existing administrator mask belongs to that administrator, not memguard.
+disk_tmp=$(python3 -B "$here/memguard_options.py" --disk-tmp)
+tmp_mask="$root/etc/systemd/system/tmp.mount"
+tmp_owner="$root/etc/memguard/disk-tmp-managed"
+tmp_change=0
+if [ "$disk_tmp" = 1 ]; then
+  if [ -z "$root" ] && findmnt --fstab --mountpoint /tmp --noheadings >/dev/null 2>&1; then
+    echo "memguard: /tmp has an explicit fstab entry; refusing to override it" >&2
+    exit 1
+  fi
+  if [ -e "$tmp_mask" ] || [ -L "$tmp_mask" ]; then
+    if [ ! -L "$tmp_mask" ] || [ "$(readlink "$tmp_mask")" != /dev/null ]; then
+      echo "memguard: foreign tmp.mount unit; refusing to overwrite it" >&2
+      exit 1
+    fi
+  else
+    tmp_change=1
+    echo "+ $tmp_mask -> /dev/null (next boot: disk-backed /tmp; current mount stays active)"
+  fi
+elif [ "$disk_tmp" = 0 ] && [ -f "$tmp_owner" ]; then
+  if { [ -e "$tmp_mask" ] || [ -L "$tmp_mask" ]; } &&
+    { [ ! -L "$tmp_mask" ] || [ "$(readlink "$tmp_mask")" != /dev/null ]; }; then
+    echo "memguard: managed tmp.mount was replaced; refusing to delete the foreign unit" >&2
+    exit 1
+  fi
+  tmp_change=2
+  echo "- memguard-owned tmp.mount mask (next boot: stock /tmp behavior)"
+fi
+
 render=$(mktemp -d)
 trap 'rm -rf "$render"' EXIT
 changed=()
@@ -185,7 +215,7 @@ if [ -z "$root" ]; then
   fi
 fi
 
-if [ "${#changed[@]}$enable_timer$pending$sysctl_off$zram_package$zram_off" = 000000 ]; then
+if [ "${#changed[@]}$enable_timer$pending$sysctl_off$zram_package$zram_off$tmp_change" = 0000000 ]; then
   echo "memguard: nothing to change"
   [ "$dry" = 1 ] && exit 0
 elif [ "$dry" = 1 ]; then
@@ -194,6 +224,19 @@ elif [ "$dry" = 1 ]; then
 fi
 
 reload=0
+if [ "$tmp_change" = 1 ]; then
+  mkdir -p "$(dirname "$tmp_mask")" "$(dirname "$tmp_owner")"
+  ln -s /dev/null "$tmp_mask"
+  printf '%s\n' 'owned by ubuntu-tweaks/memguard' >"$tmp_owner"
+  reload=1
+elif [ "$tmp_change" = 2 ]; then
+  rm -f "$tmp_mask" "$tmp_owner"
+  reload=1
+fi
+if [ "$disk_tmp" = 1 ] && [ -z "$root" ] &&
+  [ "$(findmnt --mountpoint /tmp --noheadings --output FSTYPE 2>/dev/null || true)" = tmpfs ]; then
+  echo "memguard: reboot pending for disk-backed /tmp; save any important temporary work first"
+fi
 restart_timer=0
 for entry in "${changed[@]}"; do
   IFS=: read -r src dst mode <<<"$entry"
