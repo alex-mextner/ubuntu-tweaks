@@ -1,0 +1,91 @@
+#!/usr/bin/python3
+"""Bind the optional SSD at boot; the underlying root /tmp is always the fallback."""
+import os
+import stat
+import subprocess
+import sys
+
+ROOT_UID = 0
+ROOT_GID = 0
+DIR = ".ubuntu-tweaks-tmp"
+
+
+def mounted_uuid(path):
+    result = subprocess.run(
+        ["/usr/bin/findmnt", "--mountpoint", path, "--noheadings", "--output", "UUID"],
+        text=True, capture_output=True, check=False,
+    )
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def open_source(mountpoint, expected_dev=None):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(mountpoint, flags)
+    try:
+        if expected_dev is not None and os.fstat(parent).st_dev != expected_dev:
+            raise OSError("mounted device changed; refusing scratch on root disk")
+        try:
+            os.mkdir(DIR, 0o700, dir_fd=parent)
+        except FileExistsError:
+            created = False
+        else:
+            created = True
+        fd = os.open(DIR, flags, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != ROOT_UID or info.st_gid != ROOT_GID:
+                raise PermissionError("temporary directory is not root-owned")
+            if created:
+                os.fchmod(fd, 0o1777)
+            if stat.S_IMODE(os.fstat(fd).st_mode) != 0o1777:
+                raise PermissionError("temporary directory mode is not 1777")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+    finally:
+        os.close(parent)
+
+
+def boot(mountpoint, expected_uuid):
+    if mounted_uuid("/tmp") is not None:
+        print("tmp-ssd: /tmp already mounted; leaving it untouched")
+        return 0
+    if mounted_uuid(mountpoint) != expected_uuid:
+        print("tmp-ssd: expected disk unavailable; keeping root filesystem /tmp")
+        return 0
+    try:
+        info = os.lstat("/tmp")
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != ROOT_UID:
+            raise PermissionError("/tmp is not a root-owned directory")
+        # Require the expected mount's protective flags before binding. Never create scratch on
+        # the bare mountpoint. Keep permissions and paths of any existing files untouched.
+        options = subprocess.check_output(
+            ["/usr/bin/findmnt", "--mountpoint", mountpoint, "--noheadings", "--output", "OPTIONS"],
+            text=True,
+        ).strip().split(",")
+        if not {"nosuid", "nodev"}.issubset(options) or "ro" in options:
+            raise PermissionError("secondary disk must be rw,nosuid,nodev")
+        device = os.stat(f"/dev/disk/by-uuid/{expected_uuid}")
+        if not stat.S_ISBLK(device.st_mode):
+            raise OSError("expected UUID does not resolve to a block device")
+        fd = open_source(mountpoint, device.st_rdev)
+        try:
+            if mounted_uuid(mountpoint) != expected_uuid:
+                raise OSError("secondary mount changed")
+            # Open the directory without following symlinks; keep its inode pinned through mount,
+            # even if the owner of the parent directory renames the source concurrently.
+            subprocess.run(
+                ["/usr/bin/mount", "--no-canonicalize", "--bind", f"/proc/self/fd/{fd}", "/tmp"],
+                pass_fds=(fd,), check=True,
+            )
+        finally:
+            os.close(fd)
+        print("tmp-ssd: /tmp is now on the secondary SSD")
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"tmp-ssd: {exc}; root /tmp remains available", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(boot(*sys.argv[1:]))

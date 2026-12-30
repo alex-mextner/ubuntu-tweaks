@@ -101,6 +101,8 @@ module per step, in this `order`: `base-tools` 10, `zsh` 11, `clipboard` 20, `gi
 100 (+ tmux, omp, ctmux) (spec: *Init pipeline*; switch one off with
 `[modules.<name>] enabled = false` in `machine.toml`).
 
+**Optional SSD-backed /tmp.** The default-off `tmp-ssd` system module can bind a verified secondary SSD directory at boot, with root-disk fallback; see [the per-machine configuration](docs/specs/ubuntu-tweak-cli.md#optional-secondary-ssd-for-temporary-files). No live mount change is made.
+
 **Your dotfiles repository comes first.** `dotfiles` clones it right after `git` and `gh`, and the plan links its
 shell rc files (`.zprofile`, `.zshrc`, `.profile` at the repository root) into `$HOME`; a real file already there is
 backed up first, and a name your profile's `files/` links wins. `shell-rc` only creates a minimal `~/.zprofile` /
