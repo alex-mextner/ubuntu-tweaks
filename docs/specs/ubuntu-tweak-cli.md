@@ -1046,6 +1046,29 @@ This replaces the earlier per-user `~/.config/ubuntu-tweaks/config.toml`: user o
 live in the profile, so they are versioned with the rest. The `[update]` table owned by #19
 lives in `profile.toml` as well.
 
+#### Blood-native CLI pilot
+
+`[modules.blood-cli-pilot] enabled = true` explicitly opts a machine into the
+pinned Linux x86_64 CLI utilities `bgrep` (0.1.9), `bfd` (0.1.5), and `bjq`
+(0.1.2). This pilot targets AVX2-capable hardware. The existing `rg`, `grep`,
+`fd`, `jq`, Bun, Vite and other development commands remain unchanged. No tool
+aliases, environment changes or package replacement are performed.
+
+The module downloads immutable official URLs (pins extracted from the official
+[stable manifest for bgrep](https://anoma.ly/release/bgrep/cli/stable.json),
+[bfd](https://anoma.ly/release/bfd/cli/stable.json), and
+[bjq](https://anoma.ly/release/bjq/cli/stable.json)); HTTPS verification stays
+enabled and the exact archive size and SHA-256 and exact binary size and SHA-256
+are checked before any command is published. Only the named regular binary is
+read from each tarball, never unpacking arbitrary paths. The module is user-level,
+default-off, exposes distinct versioned binaries through `~/.local/bin` links,
+and refuses pre-existing foreign commands or directories. Local modifications
+are detected by binary hash. Retirement removes managed links and verified files
+but preserves foreign commands and modified binary data. No root is needed.
+
+The pilot is for controlled compatibility and performance comparisons, not a
+claim of drop-in equivalence to standard tools.
+
 #### `settings/**/*.ini`: settings bundles
 
 Any `settings/**/*.ini` file is a **bundle**: one file per purpose, holding keys from any dconf

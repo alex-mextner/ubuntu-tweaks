@@ -61,6 +61,8 @@ private settings profile (default `<your dotfiles repo>/ubuntu`, found through `
 `$UBUNTU_TWEAK_PROFILE`; per-machine overlay named by `/etc/hostname` or `--machine`). Every
 mutating command previews first and changes nothing without `--commit`.
 
+**Opt-in Blood CLI pilot.** Explicitly installs pinned, separately named `bgrep`, `bfd` and `bjq` for controlled experiments; see [the configuration and safety rules](docs/specs/ubuntu-tweak-cli.md#blood-native-cli-pilot). Existing tools are untouched.
+
 **Root.** Actions marked `[sudo]` need root. With `--commit` (and no `--no-sudo`) the tool asks for your sudo
 password **once**, before the first root action, and keeps the sudo ticket alive for the whole run; a preview never
 asks. Where it cannot ask (a sandbox with `no_new_privs`, no terminal, a wrong password) it stops before the first

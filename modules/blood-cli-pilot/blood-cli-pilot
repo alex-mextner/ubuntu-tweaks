@@ -1,0 +1,213 @@
+#!/usr/bin/python3
+"""Explicit, pinned Blood CLI pilot. Never alias or overwrite another tool."""
+import hashlib
+import io
+import os
+import pathlib
+import platform
+import stat
+import sys
+import tarfile
+import tempfile
+import urllib.request
+
+MARKER = b"ubuntu-tweaks/blood-cli-pilot v1\n"
+RELEASES = {'bgrep': {'version': '0.1.9',
+           'url': 'https://anoma.ly/release/bgrep/files/329abdc0d96467cb97d56cbfdc4f8c64dff051c97ae284deccbf1e81ac6d37fb/bgrep-0.1.9-linux-x64.tar.gz',
+           'size': 1943334,
+           'sha256': '329abdc0d96467cb97d56cbfdc4f8c64dff051c97ae284deccbf1e81ac6d37fb',
+           'binary_size': 4451248,
+           'binary_sha256': '6136bd55dc6ff473388241ff0c4adbd2a6dc852f89e6a38fc9e0ce95c330359c'},
+ 'bfd': {'version': '0.1.5',
+         'url': 'https://anoma.ly/release/bfd/files/24678737810d733349fb859d10bc9365d0c903a0b89f4a674df3fc1b7a86306d/bfd-0.1.5-linux-x64.tar.gz',
+         'size': 839606,
+         'sha256': '24678737810d733349fb859d10bc9365d0c903a0b89f4a674df3fc1b7a86306d',
+         'binary_size': 1801160,
+         'binary_sha256': 'ccb60ab2ea5c08152271e248ef01ee695f53947dcbbdb705983e55c0066b1b86'},
+ 'bjq': {'version': '0.1.2',
+         'url': 'https://anoma.ly/release/bjq/files/8757312032b4f1be78102a0773683cab7369937d70bacd451622c1c1d7fa939e/bjq-0.1.2-linux-x64.tar.gz',
+         'size': 1612715,
+         'sha256': '8757312032b4f1be78102a0773683cab7369937d70bacd451622c1c1d7fa939e',
+         'binary_size': 3533512,
+         'binary_sha256': '5ffff90491ce96e8aaef9d7fb53c1aa35faae28c56c1b9dbdc2c4ea9ea8125b4'}}
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def binary(name, release, archive):
+    if len(archive) != release["size"] or digest(archive) != release["sha256"]:
+        raise ValueError(f"{name}: archive size or SHA-256 mismatch")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as package:
+            members = [m for m in package.getmembers() if m.name == name]
+            if len(members) != 1 or not members[0].isreg() or members[0].size != release["binary_size"]:
+                raise ValueError(f"{name}: expected exactly one regular, pinned-size binary")
+            file = package.extractfile(members[0])
+            if file is None:
+                raise ValueError(f"{name}: binary missing")
+            data = file.read(release["binary_size"] + 1)
+    except (tarfile.TarError, EOFError) as exc:
+        raise ValueError(f"{name}: invalid archive") from exc
+    if len(data) != release["binary_size"] or digest(data) != release["binary_sha256"]:
+        raise ValueError(f"{name}: binary size or SHA-256 mismatch")
+    return data
+
+
+def download(release):
+    # The URL and both hashes are immutable pins. No mutable stable.json is fetched on apply.
+    # urllib validates HTTPS certificates using the normal system trust store.
+    with urllib.request.urlopen(release["url"], timeout=60) as response:
+        return response.read(release["size"] + 1)
+
+
+def paths(home, name, release):
+    directory = home / ".local/opt/blood-cli-pilot" / f"{name}-{release['version']}"
+    link = home / ".local/bin" / name
+    return directory, directory / name, directory / ".managed", link
+
+
+def safe_parent(home, path):
+    for parent in path.relative_to(home).parents:
+        full = home / parent
+        if full.is_symlink() or (full.exists() and not full.is_dir()):
+            return False
+    return True
+
+
+def owner(marker):
+    try:
+        return not marker.is_symlink() and marker.is_file() and marker.read_bytes() == MARKER
+    except OSError:
+        return False
+
+
+def owned_link(link, executable):
+    return link.is_symlink() and os.readlink(link) == str(executable)
+
+
+def good(executable, release):
+    try:
+        return (not executable.is_symlink() and executable.is_file()
+                and stat.S_IMODE(executable.stat().st_mode) == 0o755
+                and executable.stat().st_size == release["binary_size"]
+                and digest(executable.read_bytes()) == release["binary_sha256"])
+    except OSError:
+        return False
+
+
+def check(home):
+    for name, release in RELEASES.items():
+        directory, executable, marker, link = paths(home, name, release)
+        if not safe_parent(home, executable) or not safe_parent(home, link):
+            return 3
+        if directory.is_symlink() or not owner(marker) or not good(executable, release) or not owned_link(link, executable):
+            return 3
+    return 0
+
+
+def preflight(home):
+    for name, release in RELEASES.items():
+        directory, executable, marker, link = paths(home, name, release)
+        if not safe_parent(home, executable) or not safe_parent(home, link) or directory.is_symlink():
+            raise ValueError(f"{name}: refusing symlink/non-directory in managed path")
+        if directory.exists() and not owner(marker):
+            raise ValueError(f"{name}: refusing unowned install directory {directory}")
+        if (link.exists() or link.is_symlink()) and not owned_link(link, executable):
+            raise ValueError(f"{name}: refusing foreign command {link}")
+
+
+def install(home, fetch=download):
+    if platform.machine() != "x86_64":
+        raise ValueError("this pilot is pinned to Linux x86_64 (AVX2-capable CPU)")
+    preflight(home)
+    # Verify all required downloads before publishing any command.
+    pending = {}
+    for name, release in RELEASES.items():
+        _, executable, _, _ = paths(home, name, release)
+        if not good(executable, release):
+            pending[name] = binary(name, release, fetch(release))
+    for name, release in RELEASES.items():
+        directory, executable, marker, link = paths(home, name, release)
+        if not directory.exists():
+            directory.mkdir(parents=True)
+            marker.write_bytes(MARKER)
+        if name in pending:
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
+                tmp.write(pending[name])
+                tmp_path = pathlib.Path(tmp.name)
+            try:
+                tmp_path.chmod(0o755)
+                os.replace(tmp_path, executable)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+        if not owned_link(link, executable):
+            link.parent.mkdir(parents=True, exist_ok=True)
+            # symlink fails if a foreign command appeared since preflight; never unlink it.
+            link.symlink_to(executable)
+
+
+def known_paths(home):
+    for name, release in RELEASES.items():
+        directory, executable, marker, link = paths(home, name, release)
+        if not safe_parent(home, executable) or not safe_parent(home, link):
+            continue
+        if owned_link(link, executable):
+            yield link
+        if not directory.is_symlink() and owner(marker):
+            # Do not remove user-modified contents.
+            if good(executable, release):
+                yield executable
+            yield marker
+
+
+def retire_check(home):
+    return 3 if any(known_paths(home)) else 0
+
+
+def retire(home):
+    owned_directories = []
+    for name, release in RELEASES.items():
+        directory, executable, marker, _ = paths(home, name, release)
+        if safe_parent(home, executable) and not directory.is_symlink() and owner(marker):
+            owned_directories.append(directory)
+    for path in list(known_paths(home)):
+        path.unlink(missing_ok=True)
+    for directory in owned_directories:
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+
+
+def run(action, home=pathlib.Path.home()):
+    if action == "check":
+        return check(home)
+    if action == "plan":
+        preflight(home)
+        for name, release in RELEASES.items():
+            _, executable, _, link = paths(home, name, release)
+            if not good(executable, release) or not owned_link(link, executable):
+                print(f"+ {name} {release['version']} (pinned, verified) -> {link}")
+        print("No aliases, no system tools replaced.")
+    elif action == "install":
+        install(home)
+    elif action == "retire-check":
+        return retire_check(home)
+    elif action == "retire-plan":
+        for path in known_paths(home):
+            print(f"- {path}")
+    elif action == "retire":
+        retire(home)
+    else:
+        raise ValueError("unknown action")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(run(sys.argv[1]))
+    except (OSError, ValueError) as exc:
+        print(f"blood-cli-pilot: {exc}", file=sys.stderr)
+        sys.exit(1)
