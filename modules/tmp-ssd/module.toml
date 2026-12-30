@@ -1,0 +1,17 @@
+description = "Boot-only optional secondary SSD backing for /tmp, with root filesystem fallback"
+enabled = false
+
+[source]
+kind = "system"
+root = true
+install = "tmp-ssd install"
+check = "tmp-ssd check"
+preview = "tmp-ssd plan"
+retire = "tmp-ssd retire"
+retire_check = "tmp-ssd retire-check"
+retire_preview = "tmp-ssd retire-plan"
+
+[[coverage]]
+match = ["etc:/usr/local/libexec/ubuntu-tweaks/tmp-ssd-boot", "etc:/etc/systemd/system/tmp-ssd-boot.service", "etc:/etc/systemd/system/local-fs.target.wants/tmp-ssd-boot.service"]
+class = "tracked"
+reason = "boot-only optional secondary SSD /tmp helper and enablement managed by tmp-ssd"

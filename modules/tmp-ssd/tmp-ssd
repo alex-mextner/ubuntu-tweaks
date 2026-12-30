@@ -1,0 +1,112 @@
+#!/usr/bin/python3
+"""Reconcile the optional boot-only secondary SSD /tmp service."""
+import json
+import os
+import pathlib
+import re
+import stat
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+SERVICE = "tmp-ssd-boot.service"
+UNIT = pathlib.Path("etc/systemd/system") / SERVICE
+HELPER = pathlib.Path("usr/local/libexec/ubuntu-tweaks/tmp-ssd-boot")
+LINK = pathlib.Path("etc/systemd/system/local-fs.target.wants") / SERVICE
+
+
+def unit_text(config):
+    if set(config) != {"mountpoint", "uuid"}:
+        raise ValueError("tmp-ssd requires explicit mountpoint and uuid options")
+    point, uuid = config["mountpoint"], config["uuid"]
+    if not isinstance(point, str) or not re.fullmatch(r"/mnt/[A-Za-z0-9_]+", point):
+        raise ValueError("mountpoint must be an absolute /mnt/<name> without spaces or symlinks")
+    if not isinstance(uuid, str) or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uuid):
+        raise ValueError("uuid must be the verified ext filesystem UUID")
+    mount = f"mnt-{point.split('/')[-1]}.mount"
+    return f"""# Managed by Ubuntu-tweaks; boot-only bind, no live mount changes.
+[Unit]
+Description=Optional secondary SSD for /tmp
+DefaultDependencies=no
+Wants={mount}
+After=local-fs-pre.target {mount}
+Before=local-fs.target systemd-tmpfiles-setup.service umount.target
+Conflicts=umount.target
+
+[Service]
+Type=oneshot
+ExecStart=/{HELPER} {point} {uuid.lower()}
+RemainAfterExit=yes
+TimeoutStartSec=10s
+
+[Install]
+WantedBy=local-fs.target
+"""
+
+
+def matches(path, data, mode):
+    try:
+        return not path.is_symlink() and path.read_bytes() == data and stat.S_IMODE(path.stat().st_mode) == mode
+    except OSError:
+        return False
+
+
+def run(action, root=pathlib.Path("/")):
+    if action.startswith("retire"):
+        # Do not remove an active bind mount or clean temporary files. Disarm the next boot only.
+        paths = [root / LINK, root / UNIT, root / HELPER]
+        present = [p for p in paths if p.exists() or p.is_symlink()]
+        if action == "retire-check":
+            return 3 if present else 0
+        if action == "retire-plan":
+            for path in present:
+                print(f"- {path} (leave any live /tmp mount alone until next boot)")
+            return 0
+        if action != "retire":
+            raise ValueError("unknown action")
+        for path in present:
+            path.unlink()
+        if present and root == pathlib.Path("/"):
+            subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=True)
+        return 0
+    config = json.loads(os.getenv("UBUNTU_TWEAK_MODULE_CONFIG", "{}"))
+    files = [(root / HELPER, (HERE / "tmp-ssd-boot").read_bytes(), 0o755),
+             (root / UNIT, unit_text(config).encode(), 0o644)]
+    drift = [(p, value, mode) for p, value, mode in files if not matches(p, value, mode)]
+    link = root / LINK
+    expected = "../" + SERVICE
+    link_ok = link.is_symlink() and os.readlink(link) == expected
+    if action == "check":
+        return 3 if drift or not link_ok else 0
+    if action == "plan":
+        for path, _, _ in drift:
+            print(f"+ {path}")
+        if not link_ok:
+            print(f"+ {link} -> {expected}")
+        print("Boot-only: no live mount switch. Existing /tmp data is not moved.")
+        return 0
+    if action != "install":
+        raise ValueError("unknown action")
+    for path, value, mode in drift:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".new")
+        with tmp.open("xb") as f:
+            f.write(value)
+        tmp.chmod(mode)
+        os.replace(tmp, path)
+    if not link_ok:
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(expected)
+    if (drift or not link_ok) and root == pathlib.Path("/"):
+        subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(run(sys.argv[1]))
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(f"tmp-ssd: {exc}", file=sys.stderr)
+        sys.exit(1)

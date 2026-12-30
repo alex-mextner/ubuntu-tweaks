@@ -1224,6 +1224,36 @@ Disabling a module stops managing it; it does not uninstall, except a `system` m
 retirement (`retire`, *Source kinds*): while that one is disabled, `apply` removes what it installed.
 `ubuntu-tweak` never edits the repo's files on the user's behalf.
 
+#### Optional secondary SSD for temporary files
+
+The default-off `tmp-ssd` system module is opt-in per machine. It complements
+`[modules.memguard] disk_tmp = true` (the managed mask of the stock tmpfs mount
+in [the disk-backed /tmp work](https://github.com/alex-mextner/ubuntu-tweaks/pull/297)):
+
+```toml
+[modules.tmp-ssd]
+enabled = true
+mountpoint = "/mnt/models"
+uuid = "00000000-0000-0000-0000-000000000000" # replace with the exact existing SSD filesystem UUID
+```
+
+The existing mount must be defined by a mount unit or fstab with `nofail` and a
+bounded device timeout, and be writable with `nosuid,nodev`. The helper is
+enabled for the next boot only and never overlays an already-mounted `/tmp`.
+It uses a soft dependency ordered after the SSD mount, confirms the exact
+filesystem UUID and device, refuses symlinks/incorrect ownership, and binds
+a root-owned mode `1777` directory (`.ubuntu-tweaks-tmp`) before
+`local-fs.target` and the regular systemd tmpfiles setup. If the SSD is missing,
+wrong, or unmountable, ordinary root-backed `/tmp` remains available; the
+bare mountpoint is not used for scratch. No temporary files are moved or deleted.
+
+Apply and retirement reconcile the helper, unit, and enablement link without
+starting, stopping, or unmounting anything; the live mount changes only on the
+next reboot. Validate after reboot using `findmnt -T /tmp` (expected the SSD)
+and `journalctl -b -u tmp-ssd-boot.service` for a fallback explanation. Standard
+systemd tmpfiles aging applies to the currently mounted /tmp. Keep adequate free
+space on the secondary SSD.
+
 #### `system.toml` (root, applied through sudo/pkexec at `--commit`)
 
 ```toml
