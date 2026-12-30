@@ -1,0 +1,11 @@
+[Unit]
+Description=Sample local OMP resource pressure
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omp-performance-sample
+TimeoutStartSec=15
+Nice=10
+IOSchedulingClass=idle
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+UMask=0077

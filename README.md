@@ -219,6 +219,9 @@ Only values you changed are captured (never schema defaults), and keys the syste
 by itself (notification app ids, Ptyxis profile uuids, portal shortcuts, input-source MRU order, ...) are
 listed in their own `auto` section instead; `[capture] include = ["org/gnome/..."]` promotes any of them.
 
+
+**OMP diagnostics:** the `omp-performance` module samples local resource pressure every 30 seconds while the OMP slice exists. Run `omp-performance-sample --report 24` or `--report 168` for aggregated local JSON analytics. See the [CLI spec](docs/specs/ubuntu-tweak-cli.md#omp-performance-telemetry-omp-performance).
+
 ## Tweaks
 
 | Tweak | Path | What it does |

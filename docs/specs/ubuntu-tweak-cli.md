@@ -692,6 +692,34 @@ Tests: `modules/session-priority/tests`.
 
 A user-level `system` module (`root = false`, order 88, tickets #236 and #244, **off by default**; turn it on per machine with `[modules.audio-health] enabled = true` in `profile.toml` or the machine's `machine.toml`) that sends a desktop notification when a plugged-in sound card has no PipeWire card of its own. While it is off its declared retirement removes what an earlier apply installed. Full spec: [audio-health.md](audio-health.md).
 
+### OMP performance telemetry (`omp-performance`)
+
+A user-level system module (order 89, enabled by default, disables cleanly through
+`[modules.omp-performance] enabled = false`). A oneshot timer samples every 30 seconds
+only if the desktop user's `omp.slice` exists. No elevated access, prompt/command
+arguments, network requests, or workload generation. Samples are local private gzip JSONL
+files under `~/.local/state/ubuntu-tweaks/omp-performance/`, retaining nine UTC calendar
+days, capped at 64 MiB compressed per day. The timer installs through reconciliation;
+disabling it stops sampling without deleting historical measurements.
+
+`omp-performance-sample --stdout` prints a single snapshot without storing it.
+`omp-performance-sample --report 24` and `--report 168` read the existing records and emit
+JSON with sample coverage, valid intervals, gap/reboot handling, p50/p95/min/peak metrics
+and pressure incidents. Raw counters record host CPU, PSI, VM/swap activity, disk IO,
+available RAM and root filesystem space, NVIDIA GPU utilization (when available), and
+the OMP slice and individual scopes' CPU, memory, swap, tasks, pressure and IO counters.
+Process data is limited to aggregate short process names and RSS/swap totals within scopes;
+scope counts distinguish existing scopes from CPU-active scopes (at least 0.1 core on the
+sample interval); neither count represents concurrent remote LLM requests. Counters reset
+on reboot and missing metrics are null rather than fabricated zeros. GPU collection has a
+three-second timeout. The timer and collector files are checked for drift and are
+removed on retirement; collected records are retained for manual analysis.
+
+The existing sysstat history can independently corroborate the results but its default
+ten-minute resolution is too coarse for short UI freezes. A swap-drain skip is not a
+failure if RAM headroom or the heavy-running gate is active. Reconcile installed memguard
+with the version already fixed in #284 rather than disabling that gate.
+
 ### Base modules
 
 Steps 1-4. All are `kind = "builtin"`, `phase = "base"`, enabled by default.
