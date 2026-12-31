@@ -1,4 +1,4 @@
-description = "Notifications stay in the date menu as one stack per app; banners collapse and close all at once"
+description = "Popups leave for the list by themselves; stacks per sender and kind close at once; no kill notices; next meeting by the clock"
 
 [source]
 kind = "local"

@@ -1,20 +1,27 @@
-// Notifications stay in the calendar menu as one stack per app, and banners do not queue up
-// into an endless sequence.
+// Notification banners leave on their own, notifications stay in the calendar menu as one stack
+// per sender and kind of message, banners do not queue up into an endless sequence, and the top
+// bar names the calendar event about to start.
 //
 // GNOME Shell 50 already keeps the list, draws a collapsed stack per source that expands on
 // click, keeps at most 10 notifications per source and has a "Clear" button. What this adds:
-//  * Stacks per app: stock keys a sender that is not an installed app (notify-send, scripts,
-//    daemons) by process, so each call is a group of its own; they are keyed by name here.
+//  * Every banner, urgent ones included, goes to the menu after BANNER_MS: stock keeps an urgent
+//    one until clicked, and any one while the user is idle or the pointer rests on it.
+//  * Stacks per sender and kind (stacks.js): stock has one source per installed app whatever it
+//    says, and one per process for notify-send and scripts. GTK apps keep their one stack.
 //  * A close button on an expanded stack (stock only has one on a collapsed stack).
-//  * One banner per app: what arrives from an app while its banner is up, and for QUIET_MS
-//    after it appeared, goes to the menu only. The banner counts the app's unseen ones and has
-//    "Close all", which hides it and everything waiting behind it.
+//  * One banner per stack: what arrives for it while its banner is up, and for QUIET_MS after it
+//    appeared, goes to the menu only. The banner counts the stack's other entries and has
+//    "Close all", which removes the whole stack, urgent ones included.
 //  * At most HISTORY_CAP non-critical app notifications are kept, oldest dropped, so the menu
 //    opens fast even with hundreds of different apps (#163).
-// Critical notices are never merged, silenced, hidden by "Close all" or removed here, and the
-// Shell's own notifications are left stock. Spec: docs/specs/quiet-notifications.md.
+//  * No notice about a killed process: gsd-housekeeping's are dropped before they exist.
+//  * The calendar line (calendarLine.js).
+// Critical notices are never silenced or removed by the extension, and the Shell's own
+// notifications stay in stock stacks. Spec: docs/specs/quiet-notifications.md.
 // enable() first checks that every private Shell member it patches exists; when a Shell release
 // renamed one it logs a single error naming it and patches nothing.
+import Gettext from 'gettext';
+
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
@@ -24,11 +31,12 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as MessageList from 'resource:///org/gnome/shell/ui/messageList.js';
 import * as MessageTray from 'resource:///org/gnome/shell/ui/messageTray.js';
 import {FdoNotificationDaemonSource, GtkNotificationDaemonAppSource} from 'resource:///org/gnome/shell/ui/notificationDaemon.js';
-import {collapseBanners, overflow, stackPid} from './stacks.js';
+import {CalendarLine} from './calendarLine.js';
+import {collapseBanners, isKillNotice, messageKind, overflow, stackKey} from './stacks.js';
 
 const HISTORY_CAP = 50;
 const QUIET_MS = 30_000;
-// NOTIFICATION_TIMEOUT of messageTray.js: a banner gone sooner had not had its time.
+// NOTIFICATION_TIMEOUT of messageTray.js, here for every banner; one gone sooner had not had its time.
 const BANNER_MS = 4_000;
 
 const {NotificationDestroyedReason, Urgency} = MessageTray;
@@ -38,9 +46,21 @@ const isAppSource = source =>
 
 const now = () => GLib.get_monotonic_time() / 1000;
 
-// Who is kept quiet: an installed app by its id (GTK sources keep theirs in _appId), a sender
-// merely using its name apart, an unnamed one by itself.
-const quietKey = source => source.app?.get_id() ?? source._appId ??
+// Is this gsd-housekeeping? (The kernel cuts a process name to 15 characters.) A sender that
+// cannot be asked any more is not taken for it: its notice is shown.
+const isHousekeeping = pid => {
+    try {
+        const [, comm] = GLib.file_get_contents(`/proc/${pid}/comm`);
+        return new TextDecoder().decode(comm).startsWith('gsd-housekeepin');
+    } catch {
+        return false;
+    }
+};
+
+// Who is kept quiet: the stack. A source of GNOME's own making (a GTK app, one older than the
+// extension): an installed app by its id (GTK sources keep theirs in _appId), a sender merely
+// using its name apart, an unnamed one by itself.
+const quietKey = source => source._quietStack ?? source.app?.get_id() ?? source._appId ??
     (source.title ? `name:${source.title}` : source);
 
 function messageView() {
@@ -59,16 +79,24 @@ function missingShellMembers() {
 
     const tray = Main.messageTray;
     expect('MessageTray._notificationQueue', Array.isArray(tray?._notificationQueue));
-    for (const field of ['_notification', '_banner'])
+    for (const field of ['_notification', '_banner', '_notificationState', '_userActiveWhileNotificationShown'])
         expect(`MessageTray.${field}`, tray !== undefined && field in tray);
-    for (const method of ['_showNotification', '_expireNotification'])
+    for (const method of ['_showNotification', '_expireNotification', '_updateShowingNotification',
+        '_hideNotificationCompleted'])
         expect(`MessageTray.${method}()`, typeof MessageTray.MessageTray?.prototype?.[method] === 'function');
 
     const daemon = Main.notificationDaemon?._fdoNotificationDaemon;
-    for (const method of ['NotifyAsync', '_getSourceForPidAndName'])
+    for (const method of ['NotifyAsync', '_getSourceForApp', '_getSourceForPidAndName'])
         expect(`NotificationDaemon._fdoNotificationDaemon.${method}()`, typeof daemon?.[method] === 'function');
+    expect('NotificationDaemon._fdoNotificationDaemon._nextNotificationId',
+        typeof daemon?._nextNotificationId === 'number');
     expect('FdoNotificationDaemonSource.open()',
         typeof FdoNotificationDaemonSource.prototype.open === 'function');
+
+    const dateMenu = Main.panel?.statusArea?.dateMenu;
+    for (const field of ['_clockDisplay', '_clock', '_calendar', '_eventSource'])
+        expect(`dateMenu.${field}`, dateMenu !== undefined && field in dateMenu);
+    expect('dateMenu._calendar.setDate()', typeof dateMenu?._calendar?.setDate === 'function');
 
     for (const method of ['_addNotificationSource', 'collapse'])
         expect(`MessageView.${method}()`, typeof MessageList.MessageView?.prototype?.[method] === 'function');
@@ -100,6 +128,8 @@ export default class QuietNotifications extends Extension {
         this._trimId = 0;
         this._controls = null;
         this._groupButtons = new Set();
+        this._bannerId = 0;
+        this._calendarLine = null;
         this._injections = new InjectionManager();
         try {
             this._install();
@@ -113,24 +143,85 @@ export default class QuietNotifications extends Extension {
         }
     }
 
-    _install() {
-        const extension = this;
-        const daemon = Main.notificationDaemon._fdoNotificationDaemon;
-        // The urgency of the call being handled, for the source lookup inside it.
-        let critical = false;
+    // The daemon of notify-send, scripts and most apps: no kill notices, and sources by sender and
+    // kind instead of one per app (or per process).
+    _patchDaemon() {
+        const stacks = new Map();
+        const remember = source => {
+            stacks.set(source._quietStack, source);
+            source.connect('destroy', () => stacks.delete(source._quietStack));
+        };
+        // Those an earlier enable made are still in the tray.
+        Main.messageTray.getSources().filter(source => source._quietStack).forEach(remember);
+        const stack = (key, create) => {
+            let source = stacks.get(key);
+            if (!source) {
+                source = create();
+                source._quietStack = key;
+                remember(source);
+                Main.messageTray.add(source);
+            }
+            return source;
+        };
 
+        const daemon = Main.notificationDaemon._fdoNotificationDaemon;
+        // The kind of the call being handled, for the source lookup inside it: NotifyAsync does not
+        // yield, so one call's kind cannot reach another.
+        let kind = '';
+        const inHousekeepingWords = msgid => Gettext.dgettext('gnome-settings-daemon', msgid);
         this._injections.overrideMethod(daemon, 'NotifyAsync', original => {
             return function (params, invocation) {
-                critical = params[6].urgency?.unpack() === 2;
+                const [, , , summary, body, , hints] = params;
+                // No banner and no list entry: the sender gets an ID as for any other. Only for
+                // gsd-housekeeping itself: another program may use the same words.
+                if (isKillNotice(summary, body, inHousekeepingWords) &&
+                    isHousekeeping(hints['x-shell-sender-pid']?.unpack())) {
+                    invocation.return_value(GLib.Variant.new('(u)', [this._nextNotificationId++]));
+                    return;
+                }
+                kind = messageKind(hints.category?.unpack(), summary, hints.urgency?.unpack() === 2);
                 original.call(this, params, invocation);
             };
         });
-        // Only reached for senders the Shell could not tie to an installed app.
-        this._injections.overrideMethod(daemon, '_getSourceForPidAndName', original => {
-            return function (sender, pid, appName) {
-                return original.call(this, sender, stackPid(pid, appName, critical), appName);
+        // No sender is watched: stock empties an app's source, banner and list, as soon as the
+        // process that sent its first notification exits (every script calling notify-send).
+        this._injections.overrideMethod(daemon, '_getSourceForApp', () => {
+            return function (_sender, app) {
+                return stack(stackKey(app.get_id(), kind), () => new FdoNotificationDaemonSource(null, app));
             };
         });
+        // Senders the Shell could not tie to an installed app; unnamed ones stay stock.
+        this._injections.overrideMethod(daemon, '_getSourceForPidAndName', original => {
+            return function (sender, pid, appName) {
+                return appName
+                    ? stack(stackKey(`name:${appName}`, kind),
+                        () => new FdoNotificationDaemonSource(null, null))
+                    : original.call(this, sender, pid, appName);
+            };
+        });
+    }
+
+    _install() {
+        const extension = this;
+        this._patchDaemon();
+        // Stock strands the tray, with no banner ever again, when a notification is updated while
+        // its banner is leaving: let it leave, the list has the new words.
+        this._injections.overrideMethod(MessageTray.MessageTray.prototype, '_updateShowingNotification',
+            original => {
+                return function () {
+                    if (this._notificationState === MessageTray.State.HIDING)
+                        this._notification.acknowledged = true;
+                    else
+                        original.call(this);
+                };
+            });
+        this._injections.overrideMethod(MessageTray.MessageTray.prototype, '_hideNotificationCompleted',
+            original => {
+                return function () {
+                    extension._disarmBanner();
+                    original.call(this);
+                };
+            });
         // Stock open() of a sender without an app launches nothing and destroys all of its
         // notifications: a click on one entry of a stack must not empty the stack.
         this._injections.overrideMethod(FdoNotificationDaemonSource.prototype, 'open', original => {
@@ -142,6 +233,7 @@ export default class QuietNotifications extends Extension {
         this._injections.overrideMethod(MessageTray.MessageTray.prototype, '_showNotification', original => {
             return function () {
                 original.call(this);
+                extension._armBanner();
                 // Inside the tray's state update: an error escaping here would freeze banners.
                 try {
                     extension._bannerShown();
@@ -168,6 +260,28 @@ export default class QuietNotifications extends Extension {
             this);
         for (const source of tray.getSources())
             this._watch(source);
+        this._calendarLine = new CalendarLine();
+        // A banner already up gets its time too.
+        if (tray._notification)
+            this._armBanner();
+    }
+
+    // Armed when a banner appears, not when it is updated: an update does not give it more time.
+    _armBanner() {
+        this._bannerId = GLib.timeout_add_once(GLib.PRIORITY_DEFAULT, BANNER_MS, () => {
+            this._bannerId = 0;
+            const tray = Main.messageTray;
+            // Nobody was there to see it: a transient one goes to the menu instead of vanishing.
+            if (!tray._userActiveWhileNotificationShown)
+                tray._notification.isTransient = false;
+            tray._expireNotification();
+        });
+    }
+
+    _disarmBanner() {
+        if (this._bannerId)
+            GLib.source_remove(this._bannerId);
+        this._bannerId = 0;
     }
 
     _watch(source) {
@@ -256,7 +370,7 @@ export default class QuietNotifications extends Extension {
             return;
 
         const key = quietKey(source);
-        let shownAt = now();
+        const shownAt = now();
         // A critical banner starts no quiet time: it is no ordinary banner of its app, and it
         // ends none either.
         const quietens = notification.urgency < Urgency.CRITICAL;
@@ -290,12 +404,11 @@ export default class QuietNotifications extends Extension {
             y_align: Clutter.ActorAlign.CENTER,
         });
         const button = new St.Button({style_class: 'notification-button', label: 'Close all', can_focus: true});
-        button.connect('clicked', () => this._closeAllBanners());
+        button.connect('clicked', () => this._closeStack(source));
         box.add_child(label);
         box.add_child(button);
         tray._banner.child.add_child(box);
-        // "Close all" ends the banner for good: nothing lifts the quiet time after it.
-        this._controls = {box, label, button, source, closed: () => (shownAt = -Infinity)};
+        this._controls = {box, label, source, banner: tray._banner};
         box.connect('destroy', () => {
             if (this._controls?.box === box)
                 this._controls = null;
@@ -311,24 +424,20 @@ export default class QuietNotifications extends Extension {
     _updateControls() {
         if (!this._controls)
             return;
-        const {box, label, button, source} = this._controls;
-        const tray = Main.messageTray;
-        const unseen = source.notifications.filter(n => n !== tray._notification && !n.acknowledged).length;
-        label.text = unseen > 0 ? `+${unseen} more` : '';
-        const waiting = tray._notificationQueue.some(n => isAppSource(n.source) && n.urgency < Urgency.CRITICAL);
-        button.visible = waiting || tray._notification?.urgency < Urgency.CRITICAL;
-        box.visible = unseen > 0 || waiting;
+        const {box, label, source, banner} = this._controls;
+        const others = source.notifications.length - 1;
+        label.text = others > 0 ? `+${others} more` : '';
+        box.visible = others > 0;
+        if (others > 0)
+            banner.add_style_class_name('quiet-stacked');
+        else
+            banner.remove_style_class_name('quiet-stacked');
     }
 
-    // Hides the banner and what waits behind it; all but transient ones on screen stay in the
-    // calendar menu.
-    _closeAllBanners() {
-        const tray = Main.messageTray;
-        this._controls?.closed();
-        this._setQueue(tray._notificationQueue.filter(n =>
-            !isAppSource(n.source) || n.urgency >= Urgency.CRITICAL));
-        if (tray._notification.urgency < Urgency.CRITICAL)
-            tray._expireNotification();
+    // Removes every notification of the stack, urgent ones included; the banner goes with them.
+    _closeStack(source) {
+        for (const notification of [...source.notifications])
+            notification.destroy(NotificationDestroyedReason.DISMISSED);
     }
 
     _addCloseStackButton(view, source) {
@@ -367,6 +476,9 @@ export default class QuietNotifications extends Extension {
         this._injections.clear();
         this._injections = null;
 
+        this._disarmBanner();
+        this._calendarLine?.destroy();
+        this._calendarLine = null;
         if (this._trimId)
             GLib.source_remove(this._trimId);
         this._trimId = 0;
