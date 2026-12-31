@@ -1,4 +1,4 @@
-description = "Notifications show as a banner and vanish; the date menu keeps no list of app notifications, so it never freezes"
+description = "Notifications stay in the date menu as one stack per app; banners collapse and close all at once"
 
 [source]
 kind = "local"
