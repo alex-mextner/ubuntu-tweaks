@@ -216,13 +216,15 @@ the frozen set in `/run/memguard/frozen.json` and re-applies it on restart, so a
 dialog crash never silently thaws a hog. Freezes and thaws are logged with unit, class,
 bytes and reason, and emitted on the socket.
 
+**user@.service pressure kill** (installed by `modules/memguard/install.sh`):
+`/etc/systemd/system/user@.service.d/60-memguard-oomd-pressure.conf` sets
+`ManagedOOMMemoryPressureLimit=80%` and `ManagedOOMMemoryPressureDurationSec=60s` over Ubuntu's
+50 % / 20 s, which killed an agent session on 2026-12-17 with 22.6 GiB of RAM available. `--check` also
+reads both values back from `systemctl show user@<uid>.service`, so a failed reload or a later drop-in is
+drift. The duration needs systemd 257; an older one applies only the limit and the installer says so.
+
 Kill layers below the daemon, unchanged from `mem-guard.sh`:
 
-- **user@.service pressure kill** (installed by `modules/memguard/install.sh`):
-  `/etc/systemd/system/user@.service.d/60-memguard-oomd-pressure.conf` sets
-  `ManagedOOMMemoryPressureLimit=80%` and `ManagedOOMMemoryPressureDurationSec=60s` over Ubuntu's
-  50 % / 20 s, which killed an agent session on 2026-12-17 with 22.6 GiB of RAM available. 80 % / 60 s is
-  what rig sets on `omp.slice`.
 - **systemd-oomd**: `/etc/systemd/system/-.slice.d/90-memguard.conf` `ManagedOOMSwap=kill`;
   `/etc/systemd/oomd.conf.d/90-memguard.conf` `SwapUsedLimit=80%`,
   `DefaultMemoryPressureDurationSec=10s`. `ManagedOOMMemoryPressure=kill` is set per slice by
@@ -509,7 +511,7 @@ Manual checklist, as root in the disposable machine, from a checkout of this rep
       `installed /etc/memguard/installed.sha256`.
 - [ ] `ls -l /etc/memguard/installed.sha256 /usr/local/sbin/swap-drain` shows `root root`;
       `cat /etc/memguard/installed.sha256` has nine `mode sha256 path` lines.
-- [ ] `systemctl show user@$(id -u).service -p ManagedOOMMemoryPressureLimit
+- [ ] `systemctl show user@<uid of the desktop user>.service -p ManagedOOMMemoryPressureLimit
       -p ManagedOOMMemoryPressureDurationUSec` shows the limit as 80 % (printed as a fraction of 2^32,
       3435973836) and `1min`.
 - [ ] `modules/memguard/install.sh --check` as an unprivileged user exits 0

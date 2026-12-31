@@ -186,7 +186,29 @@ if [ -z "$root" ]; then
   fi
 fi
 
-if [ "${#changed[@]}$enable_timer$pending$sysctl_off$zram_package$zram_off" = 000000 ]; then
+# The file alone does not say what systemd-oomd enforces: a failed daemon-reload, or a drop-in sorting later,
+# leaves other limits loaded. MEMGUARD_SYSTEMCTL: the tests' stand-in, also read in a staged install.
+oomd_off=0
+if [ -z "$root" ] || [ -n "${MEMGUARD_SYSTEMCTL:-}" ]; then
+  uid=$(id -u "$user" 2>/dev/null || id -u)
+  loaded=$("${MEMGUARD_SYSTEMCTL:-systemctl}" show "user@$uid.service" \
+    -p ManagedOOMMemoryPressureLimit -p ManagedOOMMemoryPressureDurationUSec 2>/dev/null || true)
+  # 3435973836 = 80 % of 2^32 - 1, the unit `systemctl show` prints the limit in
+  wrong=0
+  grep -qx 'ManagedOOMMemoryPressureLimit=3435973836' <<<"$loaded" || wrong=1
+  if ! grep -q '^ManagedOOMMemoryPressureDurationUSec=' <<<"$loaded"; then
+    echo "memguard: the 60 s oomd duration needs systemd 257: only the 80 % limit applies here"
+  elif ! grep -qx 'ManagedOOMMemoryPressureDurationUSec=1min' <<<"$loaded"; then
+    wrong=1
+  fi
+  if [ "$wrong" = 1 ]; then
+    oomd_off=1
+    echo "* user@$uid.service does not run with oomd 80 % / 60 s: systemctl daemon-reload (still so after it:" \
+      "another drop-in overrides 60-memguard-oomd-pressure.conf)"
+  fi
+fi
+
+if [ "${#changed[@]}$enable_timer$pending$sysctl_off$zram_package$zram_off$oomd_off" = 0000000 ]; then
   echo "memguard: nothing to change"
   [ "$dry" = 1 ] && exit 0
 elif [ "$dry" = 1 ]; then
@@ -194,7 +216,7 @@ elif [ "$dry" = 1 ]; then
   exit 3
 fi
 
-reload=0
+reload=$oomd_off
 restart_timer=0
 for entry in "${changed[@]}"; do
   IFS=: read -r src dst mode <<<"$entry"
