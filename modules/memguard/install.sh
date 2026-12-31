@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # memguard module installer: swap-drain (gated, abortable swap-to-RAM drain) with its 10-min
-# swap-drain.timer, the memguard CLI, /etc/memguard/memguard.toml and the polkit rule for
-# `memguard swap-drain`. Replaces the hand-installed swap-drain and its hourly timer from
-# root-fixes/mem-guard.sh (same unit names, so they are overwritten in place).
+# swap-drain.timer, the memguard CLI, /etc/memguard/memguard.toml, the polkit rule for
+# `memguard swap-drain` and the oomd limits of user@.service. Replaces the hand-installed swap-drain
+# and its hourly timer from root-fixes/mem-guard.sh (same unit names, so they are overwritten in place).
 #
 #   sudo modules/memguard/install.sh        show the diff of every change, then apply it
 #   modules/memguard/install.sh --dry-run   only show it (no root needed); exit 3 = changes pending
@@ -98,6 +98,7 @@ files=(
   "swap-drain.service:/etc/systemd/system/swap-drain.service:644"
   "swap-drain.timer:/etc/systemd/system/swap-drain.timer:644"
   "92-memguard.sysctl.conf:/etc/sysctl.d/92-memguard.conf:644"
+  "user-oomd-pressure.conf:/etc/systemd/system/user@.service.d/60-memguard-oomd-pressure.conf:644"
   "50-memguard-swap-drain.rules:/etc/polkit-1/rules.d/50-memguard-swap-drain.rules:644"
 )
 
@@ -199,7 +200,7 @@ for entry in "${changed[@]}"; do
   IFS=: read -r src dst mode <<<"$entry"
   install -D -m "$mode" "$render/$src" "$dst"
   echo "installed $dst"
-  case "$dst" in *.service|*.timer) reload=1 ;; esac
+  case "$dst" in *.service|*.timer|*.service.d/*) reload=1 ;; esac
   case "$dst" in *.timer) restart_timer=1 ;; esac
   case "$dst" in */zram-generator.conf)
     [ -n "$root" ] || [ "$zram_off" = 1 ] || echo "a running zram0 stays: the new configuration applies after a reboot" ;;

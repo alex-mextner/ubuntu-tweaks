@@ -20,6 +20,7 @@ FILES = [
     ("swap-drain.service", "etc/systemd/system/swap-drain.service", 0o644),
     ("swap-drain.timer", "etc/systemd/system/swap-drain.timer", 0o644),
     ("92-memguard.sysctl.conf", "etc/sysctl.d/92-memguard.conf", 0o644),
+    ("user-oomd-pressure.conf", "etc/systemd/system/user@.service.d/60-memguard-oomd-pressure.conf", 0o644),
     ("50-memguard-swap-drain.rules", "etc/polkit-1/rules.d/50-memguard-swap-drain.rules", 0o644),
 ]
 USER = "alice"
@@ -64,6 +65,16 @@ class InstallCheck(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("+ " + self.root + "/etc/memguard/memguard.toml (new", r.stdout)
         self.assertNotIn("apply with", r.stdout)
+
+    def test_a_staged_install_relaxes_the_distro_oomd_rule_of_the_user_service(self):
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # sorts after the distro's 10-oomd-user-service-defaults.conf, so these values win
+        with open(os.path.join(self.root, "etc/systemd/system/user@.service.d/60-memguard-oomd-pressure.conf")) as f:
+            lines = [line for line in f.read().splitlines() if line and not line.startswith("#")]
+        self.assertEqual(
+            lines, ["[Service]", "ManagedOOMMemoryPressureLimit=80%", "ManagedOOMMemoryPressureDurationSec=60s"]
+        )
 
     def test_matching_installation_is_ok_and_leaves_the_root_untouched(self):
         self.install_all()
