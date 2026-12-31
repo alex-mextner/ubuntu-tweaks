@@ -479,6 +479,7 @@ switchable per machine with `[modules.<name>] enabled = false` in `machines/<hos
 | 8c | thumbnails in Files, the file chooser and the dock for 3D and web-development files | `thumbnailers` (86) |
 | 8d | cursor lag under load: the shell never swaps and wins CPU contention | `session-priority` (87) |
 | 8e | a desktop notification, naming the failed unit and its log line, when a plugged-in sound card has no PipeWire card of its own (opt-in; while off its retirement removes it) | `audio-health` (88) |
+| 8f | no "device memory is nearly full" banner for a command that only hit its own memory cap | `oom-banner` (89) |
 | 9 | GNOME settings and profile files | the settings and files phases (no module order: they follow the install phases) |
 | 10 | rig (opt-in: + tmux, omp, `ctmux`) | `rig` (100) |
 
@@ -517,6 +518,7 @@ covers all of them; `tests/test_init_pipeline.py` fails when this table and a `m
 | `thumbnailers` | 86 | `system` (user level, no root) | on |
 | `session-priority` | 87 | `system` (user level, no root) | on |
 | `audio-health` | 88 | `system` (user level, no root; retires itself while off) | off |
+| `oom-banner` | 89 | `system` (user level, no root) | on |
 | `gsconnect` | 90 | `packages` | off |
 | `allowlockedremotedesktop` | 91 | local extension link, toggle | off |
 | `autoheal` | 95 | `base` (a user timer, never root; *Reconcile and failover*, *Self-heal*) | off |
@@ -687,6 +689,22 @@ unreachable user manager (no session bus) is an unmet fact (exit 3) for `check` 
 swappiness and zram are set by the memguard module (docs/specs/memguard.md § Swap hygiene). A tracker (localsearch) scope module was dropped: the schema's
 `ignored-directories-with-content` (`.git`) already skips repository trees, and the indexer already runs at nice 19 and the idle I/O class.
 Tests: `modules/session-priority/tests`.
+
+### OOM banner (`oom-banner`)
+
+GNOME's `gsd-housekeeping` posts a critical "Application Stopped — Device memory is nearly full" banner for **any** user
+service or scope that ends with `Result=oom-kill`, without looking at the machine's memory, and has no setting. Commands
+capped on purpose (`systemd-run --user --scope -p MemoryMax=…`) raise it each time they hit their own cap (ticket #304).
+A user-level `system` module (`root = false`, order 89) writes an `OOMPolicy=continue` drop-in for `run-*.scope` and
+reloads the user manager. The kernel still ends the process over the cap, but the scope does not end as `oom-kill`, so
+no banner appears; the rest of the scope keeps running. The drop-in also wins over a caller's `-p OOMPolicy=`; a command
+that needs another policy takes a `--unit=` name outside `run-`.
+Trade-off: systemd cannot tell a unit's own cap from machine-wide exhaustion, so a kill in a `run-*` scope is never
+announced, and a scope whose name does not start with `run-` is not covered. Applications, agent sessions and services are
+untouched, so a real out-of-memory kill there is still shown. A failed reload puts the file back, so the next
+`apply` retries. Undo: `[modules.oom-banner] enabled = false` and `apply`, which removes the drop-in. `capture` never
+adopts a `50-ubuntu-tweaks-*.conf` drop-in of any module (this one, `session-priority`): it belongs to its module.
+Tests: `modules/oom-banner/tests`.
 
 ### Audio health (`audio-health`)
 

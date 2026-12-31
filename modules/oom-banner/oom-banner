@@ -1,0 +1,44 @@
+#!/usr/bin/python3 -B
+"""oom-banner module: a capped command that hits its memory cap raises no "device memory is nearly full" banner.
+
+    oom-banner check     exit 0 satisfied, 3 unsatisfied (read-only)
+    oom-banner status    the same facts, one line each
+    oom-banner plan      what install would change
+    oom-banner install   as the desktop user: systemd user drop-ins and a daemon-reload
+    oom-banner retire-check | retire-plan | retire
+                         while the module is disabled: nothing left, what it would remove, remove it
+
+Spec: docs/specs/ubuntu-tweak-cli.md, *OOM banner*.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from oom_banner_lib import OomBanner  # noqa: E402
+
+from ubuntu_tweaks.module_script import ModuleError, invoking_account, main, module_config  # noqa: E402
+from ubuntu_tweaks.process import Process  # noqa: E402
+
+
+def build() -> OomBanner:
+    if os.geteuid() == 0:
+        raise ModuleError("oom-banner writes the desktop user's systemd units: run it as that user, not as root")
+    if module_config(os.environ):
+        raise ModuleError("oom-banner takes no options")
+    return OomBanner(invoking_account(os.environ).home, Process())
+
+
+if __name__ == "__main__":
+    try:
+        module = build()
+    except ModuleError as error:
+        sys.stderr.write(f"oom-banner: {error}\n")
+        sys.exit(1)
+    sys.exit(main(module, sys.argv[1:], out=sys.stdout, err=sys.stderr))
