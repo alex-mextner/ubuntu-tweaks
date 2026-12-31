@@ -83,6 +83,17 @@ class InstallCheck(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("daemon-reload", r.stdout)
 
+    def test_the_right_limit_with_the_distro_duration_is_drift(self):
+        r = self.check_loaded(
+            "ManagedOOMMemoryPressureLimit=3435973836", "ManagedOOMMemoryPressureDurationUSec=[not set]"
+        )
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+
+    def test_a_manager_that_shows_nothing_is_named_and_is_not_drift(self):
+        r = self.check_loaded()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("cannot read", r.stdout)
+
     def test_loaded_oomd_limits_are_not_drift(self):
         r = self.check_loaded("ManagedOOMMemoryPressureLimit=3435973836", "ManagedOOMMemoryPressureDurationUSec=1min")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "memguard: nothing to change"), r.stderr)

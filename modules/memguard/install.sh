@@ -186,26 +186,33 @@ if [ -z "$root" ]; then
   fi
 fi
 
-# The file alone does not say what systemd-oomd enforces: a failed daemon-reload, or a drop-in sorting later,
-# leaves other limits loaded. MEMGUARD_SYSTEMCTL: the tests' stand-in, also read in a staged install.
-oomd_off=0
-if [ -z "$root" ] || [ -n "${MEMGUARD_SYSTEMCTL:-}" ]; then
-  uid=$(id -u "$user" 2>/dev/null || id -u)
-  loaded=$("${MEMGUARD_SYSTEMCTL:-systemctl}" show "user@$uid.service" \
-    -p ManagedOOMMemoryPressureLimit -p ManagedOOMMemoryPressureDurationUSec 2>/dev/null || true)
+# The file alone does not say what systemd runs with: a failed daemon-reload, or a drop-in sorting later, leaves
+# other limits loaded. A staged install asks only the tests' stand-in, MEMGUARD_SYSTEMCTL.
+show=systemctl
+[ -z "$root" ] || show=${MEMGUARD_SYSTEMCTL:-}
+uid=$(id -u "$user" 2>/dev/null || id -u)
+# fails only when the desktop user's manager is known to run with other limits
+oomd_loaded() {
+  local loaded
+  [ -n "$show" ] || return 0
+  loaded=$("$show" show "user@$uid.service" -p ManagedOOMMemoryPressureLimit \
+    -p ManagedOOMMemoryPressureDurationUSec 2>/dev/null) || loaded=
+  if ! grep -q '^ManagedOOMMemoryPressureLimit=' <<<"$loaded"; then
+    echo "memguard: cannot read the oomd limits loaded for user@$uid.service: only the file is checked"
+    return 0
+  fi
   # 3435973836 = 80 % of 2^32 - 1, the unit `systemctl show` prints the limit in
-  wrong=0
-  grep -qx 'ManagedOOMMemoryPressureLimit=3435973836' <<<"$loaded" || wrong=1
+  grep -qx 'ManagedOOMMemoryPressureLimit=3435973836' <<<"$loaded" || return 1
   if ! grep -q '^ManagedOOMMemoryPressureDurationUSec=' <<<"$loaded"; then
     echo "memguard: the 60 s oomd duration needs systemd 257: only the 80 % limit applies here"
-  elif ! grep -qx 'ManagedOOMMemoryPressureDurationUSec=1min' <<<"$loaded"; then
-    wrong=1
+    return 0
   fi
-  if [ "$wrong" = 1 ]; then
-    oomd_off=1
-    echo "* user@$uid.service does not run with oomd 80 % / 60 s: systemctl daemon-reload (still so after it:" \
-      "another drop-in overrides 60-memguard-oomd-pressure.conf)"
-  fi
+  grep -qx 'ManagedOOMMemoryPressureDurationUSec=1min' <<<"$loaded"
+}
+oomd_off=0
+if ! oomd_loaded; then
+  oomd_off=1
+  echo "* user@$uid.service does not run with oomd 80 % / 60 s: systemctl daemon-reload"
 fi
 
 if [ "${#changed[@]}$enable_timer$pending$sysctl_off$zram_package$zram_off$oomd_off" = 0000000 ]; then
@@ -255,6 +262,12 @@ if [ "$zram_off" = 1 ]; then
   modprobe zram
   systemctl daemon-reload
   systemctl start dev-zram0.swap
+fi
+
+if ! oomd_loaded; then
+  echo "memguard: user@$uid.service still has other oomd limits after the reload: a later drop-in overrides" \
+    "60-memguard-oomd-pressure.conf (systemctl cat user@$uid.service)" >&2
+  exit 1
 fi
 
 echo "=== memguard status ==="

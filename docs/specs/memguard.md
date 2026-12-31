@@ -220,8 +220,10 @@ bytes and reason, and emitted on the socket.
 `/etc/systemd/system/user@.service.d/60-memguard-oomd-pressure.conf` sets
 `ManagedOOMMemoryPressureLimit=80%` and `ManagedOOMMemoryPressureDurationSec=60s` over Ubuntu's
 50 % / 20 s, which killed an agent session on 2026-12-17 with 22.6 GiB of RAM available. `--check` also
-reads both values back from `systemctl show user@<uid>.service`, so a failed reload or a later drop-in is
-drift. The duration needs systemd 257; an older one applies only the limit and the installer says so.
+reads both values back from `systemctl show user@<uid>.service` of the desktop user, so a failed reload or a
+later drop-in is drift, and an install whose reload leaves other limits loaded exits 1. A manager that cannot
+be read is named and only the file is checked. The duration needs systemd 257; an older one applies only the
+limit and the installer says so.
 
 Kill layers below the daemon, unchanged from `mem-guard.sh`:
 
