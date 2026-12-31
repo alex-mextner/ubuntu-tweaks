@@ -1,0 +1,17 @@
+description = "Explicit opt-in pinned Blood-native bgrep, bfd and bjq pilot; existing utilities unchanged"
+enabled = false
+
+[source]
+kind = "system"
+root = false
+install = "blood-cli-pilot install"
+check = "blood-cli-pilot check"
+preview = "blood-cli-pilot plan"
+retire = "blood-cli-pilot retire"
+retire_check = "blood-cli-pilot retire-check"
+retire_preview = "blood-cli-pilot retire-plan"
+
+[[coverage]]
+match = ["file:~/.local/bin/bgrep", "file:~/.local/bin/bfd", "file:~/.local/bin/bjq", "file:~/.local/opt/blood-cli-pilot*"]
+class = "tracked"
+reason = "explicit pinned CLI pilot commands managed by blood-cli-pilot"
