@@ -1,44 +1,47 @@
-// Notifications pop up as a banner and are gone afterwards. The calendar menu keeps no
-// list of app notifications, so it opens and clears instantly however many arrive.
+// Notifications stay in the calendar menu as one stack per app, and banners do not queue up
+// into an endless sequence.
 //
-// Why: stock GNOME Shell keeps every notification until the user dismisses it and builds a
-// widget group per source in the calendar menu. With a few hundred of them, opening the menu
-// stalls the shell for seconds and "Clear" animates every group out one by one.
-//
-// What it does, for notifications of apps (the freedesktop and GTK notification daemons,
-// which includes GSConnect):
-//  * A sweep destroys every notification that is neither the banner on screen nor waiting in
-//    the queue. It runs in an idle callback after anything that can change that: a banner
-//    request, the queue, a banner hiding. So a notification lives exactly as long as its
-//    banner, and one that never gets a banner (do-not-disturb, low urgency, the app's banners
-//    switched off, queue full) goes right after the sender's call returned. Not inside it:
-//    the GTK daemon source refuses to destroy itself while its addNotification() runs, and
-//    the freedesktop daemon would announce NotificationClosed before replying to Notify.
-//  * The calendar menu's message view ignores these sources (media players stay).
-//  * On enable the existing backlog is purged in bulk, without the per-group animations.
-// Notifications of the Shell itself (Wi-Fi password requests, "Screenshot saved") are never
-// destroyed and keep their stock list entry: some stand for a request that is still waiting
-// for the user and cancel it when destroyed.
-// The lock screen shows no banners: a banner it closes (of any source) is queued again for
-// after unlock, and nothing is destroyed while locked. metadata.json keeps the extension on
-// while locked, so the unlock does not run the purge.
-// disable() restores the stock methods and rebuilds the groups for the sources still alive.
-// enable() first checks that every private Shell member it patches exists; when a Shell
-// release renamed one it logs a single error naming it and patches nothing.
+// GNOME Shell 50 already keeps the list, draws a collapsed stack per source that expands on
+// click, keeps at most 10 notifications per source and has a "Clear" button. What this adds:
+//  * Stacks per app: stock keys a sender that is not an installed app (notify-send, scripts,
+//    daemons) by process, so each call is a group of its own; they are keyed by name here.
+//  * A close button on an expanded stack (stock only has one on a collapsed stack).
+//  * One banner per app: what arrives from an app while its banner is up, and for QUIET_MS
+//    after it appeared, goes to the menu only. The banner counts the app's unseen ones and has
+//    "Close all", which hides it and everything waiting behind it.
+//  * At most HISTORY_CAP non-critical app notifications are kept, oldest dropped, so the menu
+//    opens fast even with hundreds of different apps (#163).
+// Critical notices are never merged, silenced, hidden by "Close all" or removed here, and the
+// Shell's own notifications are left stock. Spec: docs/specs/quiet-notifications.md.
+// enable() first checks that every private Shell member it patches exists; when a Shell release
+// renamed one it logs a single error naming it and patches nothing.
+import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
+import St from 'gi://St';
 import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as MessageList from 'resource:///org/gnome/shell/ui/messageList.js';
 import * as MessageTray from 'resource:///org/gnome/shell/ui/messageTray.js';
 import {FdoNotificationDaemonSource, GtkNotificationDaemonAppSource} from 'resource:///org/gnome/shell/ui/notificationDaemon.js';
+import {collapseBanners, overflow, stackPid} from './stacks.js';
 
-const {NotificationDestroyedReason} = MessageTray;
+const HISTORY_CAP = 50;
+const QUIET_MS = 30_000;
+// NOTIFICATION_TIMEOUT of messageTray.js: a banner gone sooner had not had its time.
+const BANNER_MS = 4_000;
 
-const isDaemonSource = source =>
+const {NotificationDestroyedReason, Urgency} = MessageTray;
+
+const isAppSource = source =>
     source instanceof FdoNotificationDaemonSource || source instanceof GtkNotificationDaemonAppSource;
 
-// A daemon source the extension can manage: one without the notifications list it reads stays stock.
-const isAppSource = source => isDaemonSource(source) && source.notifications instanceof Array;
+const now = () => GLib.get_monotonic_time() / 1000;
+
+// Who is kept quiet: an installed app by its id (GTK sources keep theirs in _appId), a sender
+// merely using its name apart, an unnamed one by itself.
+const quietKey = source => source.app?.get_id() ?? source._appId ??
+    (source.title ? `name:${source.title}` : source);
 
 function messageView() {
     return Main.panel.statusArea.dateMenu._messageList._messageView;
@@ -46,7 +49,7 @@ function messageView() {
 
 // The private Shell members this extension reads or patches, by the name a Shell release
 // would have to rename. Checked on enable(): a missing one would leave the patch half
-// working (notifications piling up again) with nothing saying why.
+// working with nothing saying why.
 function missingShellMembers() {
     const missing = [];
     const expect = (name, present) => {
@@ -56,101 +59,47 @@ function missingShellMembers() {
 
     const tray = Main.messageTray;
     expect('MessageTray._notificationQueue', Array.isArray(tray?._notificationQueue));
-    expect('MessageTray._notification', tray !== undefined && '_notification' in tray);
-    expect('MessageTray._notificationRemoved', tray !== undefined && '_notificationRemoved' in tray);
-    for (const method of ['_hideNotification', '_hideNotificationCompleted'])
+    for (const field of ['_notification', '_banner'])
+        expect(`MessageTray.${field}`, tray !== undefined && field in tray);
+    for (const method of ['_showNotification', '_expireNotification'])
         expect(`MessageTray.${method}()`, typeof MessageTray.MessageTray?.prototype?.[method] === 'function');
-    expect('MessageTray.NotificationDestroyedReason.EXPIRED', NotificationDestroyedReason?.EXPIRED !== undefined);
-    for (const property of ['isTransient', 'acknowledged'])
-        expect(`Notification.${property}`, property in (MessageTray.Notification?.prototype ?? {}));
-    // `notifications` is a field of the daemon sources, so it can only be read off the ones alive.
-    expect('Source.notifications', Main.messageTray?.getSources().every(source =>
-        !isDaemonSource(source) || isAppSource(source)));
-    expect('SessionMode.hasNotifications', 'hasNotifications' in (Main.sessionMode ?? {}));
 
-    for (const method of ['_addNotificationSource', '_removeNotificationSource'])
+    const daemon = Main.notificationDaemon?._fdoNotificationDaemon;
+    for (const method of ['NotifyAsync', '_getSourceForPidAndName'])
+        expect(`NotificationDaemon._fdoNotificationDaemon.${method}()`, typeof daemon?.[method] === 'function');
+    expect('FdoNotificationDaemonSource.open()',
+        typeof FdoNotificationDaemonSource.prototype.open === 'function');
+
+    for (const method of ['_addNotificationSource', 'collapse'])
         expect(`MessageView.${method}()`, typeof MessageList.MessageView?.prototype?.[method] === 'function');
-    const view = Main.panel?.statusArea?.dateMenu?._messageList?._messageView;
-    expect('dateMenu._messageList._messageView', view !== undefined);
-    if (view !== undefined) {
-        const groups = view._notificationSourceToGroup;
-        expect('MessageView._notificationSourceToGroup', groups instanceof Map);
-        // Stock sets _expandedGroup only when a group is first expanded, so it can be checked only
-        // then: the expandedGroup accessor must return what _expandedGroup holds.
-        expect('MessageView.expandedGroup', 'expandedGroup' in (MessageList.MessageView?.prototype ?? {}));
-        expect('MessageView._expandedGroup', view.expandedGroup == null || view._expandedGroup === view.expandedGroup);
-        expect('MessageView._overlay', typeof view._overlay?.hide === 'function');
-        expect('MessageView._nUrgent', typeof view._nUrgent === 'number');
-        expect('MessageView highlight effect', view.get_effect?.('highlight') != null);
-        if (groups instanceof Map)
-            expect('NotificationGroup.hasUrgent', [...groups.values()].every(group => 'hasUrgent' in group));
-    }
+    const groups = Main.panel?.statusArea?.dateMenu?._messageList?._messageView?._notificationSourceToGroup;
+    expect('dateMenu._messageList._messageView._notificationSourceToGroup', groups instanceof Map);
+    if (groups instanceof Map)
+        expect('NotificationMessageGroup._headerBox', [...groups.values()].every(group => '_headerBox' in group));
     return missing;
-}
-
-function reportMissing(uuid, missing) {
-    console.error(`${uuid}: not enabled, stock notification behaviour is untouched. ` +
-        `This Shell lacks what the extension patches: ${missing.join(', ')}. ` +
-        'The Shell was probably upgraded and renamed them; the extension needs an update.');
-}
-
-// The tray decides synchronously inside the banner request whether a notification gets a
-// banner: it is either the banner on screen or waiting in the queue.
-function hasBanner(notification) {
-    const tray = Main.messageTray;
-    return tray._notification === notification || tray._notificationQueue.includes(notification);
-}
-
-function expireAppNotificationsWithoutBanner() {
-    for (const source of Main.messageTray.getSources()) {
-        if (!isAppSource(source))
-            continue;
-        for (const notification of [...source.notifications]) {
-            if (!hasBanner(notification))
-                notification.destroy(NotificationDestroyedReason.EXPIRED);
-        }
-    }
-}
-
-// Drops the groups of app sources at once. MessageView._removeNotificationSource() would zoom
-// each group out first and tear them down in a burst, which is what freezes the shell.
-function dropAppNotificationGroups(view) {
-    for (const [source, group] of [...view._notificationSourceToGroup]) {
-        if (!isAppSource(source))
-            continue;
-        if (view._expandedGroup === group) {
-            view._expandedGroup = null;
-            view.notify('expanded-group');
-            view._overlay.hide();
-            const highlight = view.get_effect('highlight');
-            highlight.highlightActor = null;
-            // With opacity left at 1 and no actor the fade effect darkens the lower part of the view.
-            highlight.opacity = 0;
-        }
-        if (group.hasUrgent)
-            view._nUrgent--;
-        group.get_parent().destroy();
-        view._notificationSourceToGroup.delete(source);
-    }
-
-    // Destroying the items updates view.messages through their destroy handlers but notifies nobody.
-    view.notify('empty');
-    view.notify('can-clear');
 }
 
 export default class QuietNotifications extends Extension {
     enable() {
         this._injections = null;
-        this._sweepId = 0;
-        this._closedByLock = false;
 
         const missing = missingShellMembers();
         if (missing.length > 0) {
-            reportMissing(this.uuid, missing);
+            console.error(`${this.uuid}: not enabled, stock notification behaviour is untouched. ` +
+                `This Shell lacks what the extension patches: ${missing.join(', ')}. ` +
+                'The Shell was probably upgraded and renamed them; the extension needs an update.');
             return;
         }
-        this._injections = new InjectionManager();
 
+        this._quietUntil = new Map();
+        // Apps whose quiet time was lifted: their next banner cannot lift it again.
+        this._lifted = new Set();
+        // Transient notifications that will get no banner, destroyed in the idle.
+        this._expired = new Set();
+        this._trimId = 0;
+        this._controls = null;
+        this._groupButtons = new Set();
+        this._injections = new InjectionManager();
         try {
             this._install();
         } catch (e) {
@@ -165,92 +114,235 @@ export default class QuietNotifications extends Extension {
 
     _install() {
         const extension = this;
-        const trayPrototype = MessageTray.MessageTray.prototype;
+        const daemon = Main.notificationDaemon._fdoNotificationDaemon;
+        // The urgency of the call being handled, for the source lookup inside it.
+        let critical = false;
 
-        // The reason is recorded where the hide starts: by the time it completes, the banner
-        // may have been leaving for another reason.
-        this._injections.overrideMethod(trayPrototype, '_hideNotification', original => {
-            return function (animate) {
-                extension._closedByLock = !Main.sessionMode.hasNotifications;
-                original.call(this, animate);
+        this._injections.overrideMethod(daemon, 'NotifyAsync', original => {
+            return function (params, invocation) {
+                critical = params[6].urgency?.unpack() === 2;
+                original.call(this, params, invocation);
             };
         });
-        this._injections.overrideMethod(trayPrototype, '_hideNotificationCompleted', original => {
+        // Only reached for senders the Shell could not tie to an installed app.
+        this._injections.overrideMethod(daemon, '_getSourceForPidAndName', original => {
+            return function (sender, pid, appName) {
+                return original.call(this, sender, stackPid(pid, appName, critical), appName);
+            };
+        });
+        // Stock open() of a sender without an app launches nothing and destroys all of its
+        // notifications: a click on one entry of a stack must not empty the stack.
+        this._injections.overrideMethod(FdoNotificationDaemonSource.prototype, 'open', original => {
             return function () {
-                // A banner the lock screen closed was not seen: the stock code must not destroy
-                // it even when its app marked it transient, and the tray shows it again later.
-                // A withdrawn notification is already destroyed and must not be touched.
-                const notification = this._notification;
-                const keep = extension._closedByLock && !this._notificationRemoved;
-                const wasTransient = keep && notification.isTransient;
-                if (keep)
-                    notification.isTransient = false;
+                if (this.app)
+                    original.call(this);
+            };
+        });
+        this._injections.overrideMethod(MessageTray.MessageTray.prototype, '_showNotification', original => {
+            return function () {
                 original.call(this);
-                if (keep) {
-                    notification.isTransient = wasTransient;
-                    notification.acknowledged = false;
+                // Inside the tray's state update: an error escaping here would freeze banners.
+                try {
+                    extension._bannerShown();
+                } catch (e) {
+                    console.error(e);
                 }
-                extension._scheduleSweep();
             };
         });
-
-        const viewPrototype = MessageList.MessageView.prototype;
-        this._injections.overrideMethod(viewPrototype, '_addNotificationSource', original => {
+        this._injections.overrideMethod(MessageList.MessageView.prototype, '_addNotificationSource', original => {
             return function (source) {
-                if (!isAppSource(source))
-                    original.call(this, source);
+                original.call(this, source);
+                extension._addCloseStackButton(this, source);
             };
         });
-        this._injections.overrideMethod(viewPrototype, '_removeNotificationSource', original => {
-            return function (source) {
-                if (this._notificationSourceToGroup.has(source))
-                    original.call(this, source);
-            };
-        });
+        const view = messageView();
+        for (const source of view._notificationSourceToGroup.keys())
+            this._addCloseStackButton(view, source);
 
         const tray = Main.messageTray;
         tray.connectObject(
             'source-added', (_tray, source) => this._watch(source),
             'source-removed', (_tray, source) => source.disconnectObject(this),
-            'queue-changed', () => this._scheduleSweep(),
+            'queue-changed', () => this._collapseQueue(),
             this);
-        Main.sessionMode.connectObject('updated', () => this._scheduleSweep(), this);
-
-        dropAppNotificationGroups(messageView());
-        // Nothing is destroyed while locked; _watch() schedules a sweep that waits for the unlock.
-        if (Main.sessionMode.hasNotifications)
-            expireAppNotificationsWithoutBanner();
         for (const source of tray.getSources())
             this._watch(source);
     }
 
-    // A source that rejoins the tray (its app's notifications were switched off and on) comes
-    // with the notifications it collected meanwhile: nothing would ever show or clear them.
     _watch(source) {
-        if (!isAppSource(source)) {
-            // Born after enable(), so not part of its check: the source stays entirely stock
-            // (isAppSource() leaves it out of every patched path) and is reported once.
-            if (isDaemonSource(source) && !this._reportedLateSource) {
-                this._reportedLateSource = true;
-                console.error(`${this.uuid}: a notification source has no Source.notifications list; ` +
-                    'it keeps stock behaviour. The Shell was probably upgraded; the extension needs an update.');
-            }
+        if (!isAppSource(source))
             return;
-        }
-        source.connectObject('notification-request-banner', () => this._scheduleSweep(), this);
-        this._scheduleSweep();
+        source.connectObject('notification-added', () => this._scheduleTrim(), this);
+        this._scheduleTrim();
     }
 
-    _scheduleSweep() {
-        if (this._sweepId)
+    // In an idle: a daemon source must not lose notifications while it is adding one.
+    _scheduleTrim() {
+        if (this._trimId)
             return;
-        this._sweepId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-            this._sweepId = 0;
-            // The lock screen shows no banners; what arrived meanwhile waits for the unlock.
-            if (Main.sessionMode.hasNotifications)
-                expireAppNotificationsWithoutBanner();
+        this._trimId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            this._trimId = 0;
+            this._trim();
             return GLib.SOURCE_REMOVE;
         });
+    }
+
+    _trim() {
+        const tray = Main.messageTray;
+        for (const notification of this._expired) {
+            if (notification.isTransient && notification.source?.notifications.includes(notification) &&
+                notification !== tray._notification && !tray._notificationQueue.includes(notification))
+                notification.destroy(NotificationDestroyedReason.EXPIRED);
+        }
+        this._expired.clear();
+
+        // Destroying the last notification of an expanded stack would leave the menu's overlay
+        // up. (The idle may run while the Shell is shutting down and the menu is gone.)
+        const expanded = Main.panel.statusArea.dateMenu?._messageList._messageView.expandedGroup?.source;
+        const history = tray.getSources().filter(isAppSource)
+            .flatMap(source => source.notifications)
+            .filter(n => n.urgency < Urgency.CRITICAL)
+            .map(notification => ({
+                notification,
+                time: notification.datetime.to_unix_usec(),
+                keep: notification === tray._notification || notification.source === expanded ||
+                    tray._notificationQueue.includes(notification),
+            }));
+        for (const {notification} of overflow(history, HISTORY_CAP))
+            notification.destroy(NotificationDestroyedReason.EXPIRED);
+    }
+
+    // The tray emits queue-changed right after it queued a banner and before it shows it, so
+    // what is removed here never reaches the screen. The queue is edited in place.
+    _collapseQueue() {
+        const tray = Main.messageTray;
+        const queue = tray._notificationQueue;
+        const entry = notification => ({
+            notification,
+            source: notification.source,
+            urgency: notification.urgency,
+            stock: !isAppSource(notification.source),
+        });
+        const time = now();
+        const kept = collapseBanners(
+            tray._notification ? entry(tray._notification) : null,
+            queue.map(entry),
+            ({source}) => this._quietUntil.get(quietKey(source)) > time);
+        if (kept.length < queue.length)
+            this._setQueue(kept.map(item => item.notification));
+        this._updateControls();
+    }
+
+    // Takes waiting banners off the queue. What was transient would have gone with its banner.
+    _setQueue(notifications) {
+        const tray = Main.messageTray;
+        const queue = tray._notificationQueue;
+        for (const dropped of queue.filter(n => n.isTransient && !notifications.includes(n)))
+            this._expired.add(dropped);
+        queue.splice(0, queue.length, ...notifications);
+        this._scheduleTrim();
+        // The unread dot counts the queue; the call this makes finds nothing to drop.
+        tray.emit('queue-changed');
+    }
+
+    _bannerShown() {
+        const tray = Main.messageTray;
+        const notification = tray._notification;
+        const {source} = notification;
+        if (!isAppSource(source))
+            return;
+
+        const key = quietKey(source);
+        let shownAt = now();
+        // A critical banner starts no quiet time: it is no ordinary banner of its app.
+        const quietens = notification.urgency < Urgency.CRITICAL;
+        if (quietens)
+            this._quietUntil.set(key, shownAt + QUIET_MS);
+        // Taken off screen before its time and not by the user (the stack's limit, an update or
+        // a withdrawal): the next one may have a banner, once, or a burst would flash one for
+        // every ten. Not tied to the banner actor: the tray destroys that before this runs.
+        const mayLift = quietens && !this._lifted.delete(key);
+        notification.connect('destroy', (_notification, reason) => {
+            if (mayLift && reason !== NotificationDestroyedReason.DISMISSED && now() - shownAt < BANNER_MS &&
+                this._quietUntil?.delete(key))
+                this._lifted.add(key);
+        });
+
+        const box = new St.BoxLayout({style_class: 'message-group-header', x_expand: true});
+        const label = new St.Label({
+            style_class: 'message-group-title',
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        const button = new St.Button({style_class: 'notification-button', label: 'Close all', can_focus: true});
+        button.connect('clicked', () => this._closeAllBanners());
+        box.add_child(label);
+        box.add_child(button);
+        tray._banner.child.add_child(box);
+        // "Close all" ends the banner for good: nothing lifts the quiet time after it.
+        this._controls = {box, label, button, source, closed: () => (shownAt = -Infinity)};
+        box.connect('destroy', () => {
+            if (this._controls?.box === box)
+                this._controls = null;
+            // The lock screen took the banner: it was not seen, so no quiet time for it.
+            if (!Main.sessionMode.hasNotifications)
+                this._quietUntil?.delete(key);
+        });
+        source.connectObject('notify::count', () => this._updateControls(), box);
+        // What queued up before this banner was shown collapses into it now.
+        this._collapseQueue();
+    }
+
+    _updateControls() {
+        if (!this._controls)
+            return;
+        const {box, label, button, source} = this._controls;
+        const tray = Main.messageTray;
+        const unseen = source.notifications.filter(n => n !== tray._notification && !n.acknowledged).length;
+        label.text = unseen > 0 ? `+${unseen} more` : '';
+        const waiting = tray._notificationQueue.some(n => isAppSource(n.source) && n.urgency < Urgency.CRITICAL);
+        button.visible = waiting || tray._notification?.urgency < Urgency.CRITICAL;
+        box.visible = unseen > 0 || waiting;
+    }
+
+    // Hides the banner and what waits behind it; all but transient ones on screen stay in the
+    // calendar menu.
+    _closeAllBanners() {
+        const tray = Main.messageTray;
+        this._controls?.closed();
+        this._setQueue(tray._notificationQueue.filter(n =>
+            !isAppSource(n.source) || n.urgency >= Urgency.CRITICAL));
+        if (tray._notification.urgency < Urgency.CRITICAL)
+            tray._expireNotification();
+    }
+
+    _addCloseStackButton(view, source) {
+        // The Shell's own stacks stay stock: some entries stand for a pending request.
+        if (!isAppSource(source))
+            return;
+        const group = view._notificationSourceToGroup.get(source);
+        if (!group._headerBox) {
+            console.error(`${this.uuid}: a stack has no NotificationMessageGroup._headerBox; ` +
+                'it gets no close button. The extension needs an update.');
+            return;
+        }
+        const button = new St.Button({
+            style_class: 'message-collapse-button',
+            icon_name: 'window-close-symbolic',
+            y_align: Clutter.ActorAlign.CENTER,
+            can_focus: true,
+        });
+        // A sender without an app gets its title only after the group exists.
+        source.bind_property_full('title', button, 'accessible-name', GObject.BindingFlags.SYNC_CREATE,
+            (_binding, title) => [true, `Clear all from ${title}`], null);
+        button.connect('clicked', () => {
+            // Collapse first: a destroyed expanded group leaves the menu's overlay up.
+            view.collapse();
+            group.close();
+        });
+        button.connect('destroy', () => this._groupButtons.delete(button));
+        this._groupButtons.add(button);
+        group._headerBox.add_child(button);
     }
 
     disable() {
@@ -259,19 +351,18 @@ export default class QuietNotifications extends Extension {
             return;
         this._injections.clear();
         this._injections = null;
-        if (this._sweepId)
-            GLib.source_remove(this._sweepId);
-        this._sweepId = 0;
 
-        Main.sessionMode.disconnectObject(this);
+        if (this._trimId)
+            GLib.source_remove(this._trimId);
+        this._trimId = 0;
         Main.messageTray.disconnectObject(this);
-        const view = messageView();
-        for (const source of Main.messageTray.getSources()) {
+        for (const source of Main.messageTray.getSources())
             source.disconnectObject(this);
-            // Give each app source its group back: the stock _removeNotificationSource() throws
-            // for a source without one.
-            if (isAppSource(source) && !view._notificationSourceToGroup.has(source))
-                view._addNotificationSource(source);
-        }
+        for (const button of [...this._groupButtons])
+            button.destroy();
+        this._controls?.box.destroy();
+        this._expired.clear();
+        this._lifted.clear();
+        this._quietUntil = null;
     }
 }
