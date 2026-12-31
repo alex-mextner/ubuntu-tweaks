@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # memguard module installer: swap-drain (gated, abortable swap-to-RAM drain) with its 10-min
-# swap-drain.timer, the memguard CLI, /etc/memguard/memguard.toml and the polkit rule for
-# `memguard swap-drain`. Replaces the hand-installed swap-drain and its hourly timer from
-# root-fixes/mem-guard.sh (same unit names, so they are overwritten in place).
+# swap-drain.timer, the memguard CLI, /etc/memguard/memguard.toml, the polkit rule for
+# `memguard swap-drain` and the oomd limits of user@.service. Replaces the hand-installed swap-drain
+# and its hourly timer from root-fixes/mem-guard.sh (same unit names, so they are overwritten in place).
 #
 #   sudo modules/memguard/install.sh        show the diff of every change, then apply it
 #   modules/memguard/install.sh --dry-run   only show it (no root needed); exit 3 = changes pending
@@ -98,6 +98,7 @@ files=(
   "swap-drain.service:/etc/systemd/system/swap-drain.service:644"
   "swap-drain.timer:/etc/systemd/system/swap-drain.timer:644"
   "92-memguard.sysctl.conf:/etc/sysctl.d/92-memguard.conf:644"
+  "user-oomd-pressure.conf:/etc/systemd/system/user@.service.d/60-memguard-oomd-pressure.conf:644"
   "50-memguard-swap-drain.rules:/etc/polkit-1/rules.d/50-memguard-swap-drain.rules:644"
 )
 
@@ -185,7 +186,36 @@ if [ -z "$root" ]; then
   fi
 fi
 
-if [ "${#changed[@]}$enable_timer$pending$sysctl_off$zram_package$zram_off" = 000000 ]; then
+# The file alone does not say what systemd runs with: a failed daemon-reload, or a drop-in sorting later, leaves
+# other limits loaded. A staged install asks only the tests' stand-in, MEMGUARD_SYSTEMCTL.
+show=systemctl
+[ -z "$root" ] || show=${MEMGUARD_SYSTEMCTL:-}
+uid=$(id -u "$user" 2>/dev/null || id -u)
+# fails only when the desktop user's manager is known to run with other limits
+oomd_loaded() {
+  local loaded
+  [ -n "$show" ] || return 0
+  loaded=$("$show" show "user@$uid.service" -p ManagedOOMMemoryPressureLimit \
+    -p ManagedOOMMemoryPressureDurationUSec 2>/dev/null) || loaded=
+  if ! grep -q '^ManagedOOMMemoryPressureLimit=' <<<"$loaded"; then
+    echo "memguard: cannot read the oomd limits loaded for user@$uid.service: only the file is checked"
+    return 0
+  fi
+  # 3435973836 = 80 % of 2^32 - 1, the unit `systemctl show` prints the limit in
+  grep -qx 'ManagedOOMMemoryPressureLimit=3435973836' <<<"$loaded" || return 1
+  if ! grep -q '^ManagedOOMMemoryPressureDurationUSec=' <<<"$loaded"; then
+    echo "memguard: the 60 s oomd duration needs systemd 257: only the 80 % limit applies here"
+    return 0
+  fi
+  grep -qx 'ManagedOOMMemoryPressureDurationUSec=1min' <<<"$loaded"
+}
+oomd_off=0
+if ! oomd_loaded; then
+  oomd_off=1
+  echo "* user@$uid.service does not run with oomd 80 % / 60 s: systemctl daemon-reload"
+fi
+
+if [ "${#changed[@]}$enable_timer$pending$sysctl_off$zram_package$zram_off$oomd_off" = 0000000 ]; then
   echo "memguard: nothing to change"
   [ "$dry" = 1 ] && exit 0
 elif [ "$dry" = 1 ]; then
@@ -193,13 +223,13 @@ elif [ "$dry" = 1 ]; then
   exit 3
 fi
 
-reload=0
+reload=$oomd_off
 restart_timer=0
 for entry in "${changed[@]}"; do
   IFS=: read -r src dst mode <<<"$entry"
   install -D -m "$mode" "$render/$src" "$dst"
   echo "installed $dst"
-  case "$dst" in *.service|*.timer) reload=1 ;; esac
+  case "$dst" in *.service|*.timer|*.service.d/*) reload=1 ;; esac
   case "$dst" in *.timer) restart_timer=1 ;; esac
   case "$dst" in */zram-generator.conf)
     [ -n "$root" ] || [ "$zram_off" = 1 ] || echo "a running zram0 stays: the new configuration applies after a reboot" ;;
@@ -232,6 +262,12 @@ if [ "$zram_off" = 1 ]; then
   modprobe zram
   systemctl daemon-reload
   systemctl start dev-zram0.swap
+fi
+
+if ! oomd_loaded; then
+  echo "memguard: user@$uid.service still has other oomd limits after the reload: a later drop-in overrides" \
+    "60-memguard-oomd-pressure.conf (systemctl cat user@$uid.service)" >&2
+  exit 1
 fi
 
 echo "=== memguard status ==="

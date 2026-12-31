@@ -216,6 +216,15 @@ the frozen set in `/run/memguard/frozen.json` and re-applies it on restart, so a
 dialog crash never silently thaws a hog. Freezes and thaws are logged with unit, class,
 bytes and reason, and emitted on the socket.
 
+**user@.service pressure kill** (installed by `modules/memguard/install.sh`):
+`/etc/systemd/system/user@.service.d/60-memguard-oomd-pressure.conf` sets
+`ManagedOOMMemoryPressureLimit=80%` and `ManagedOOMMemoryPressureDurationSec=60s` over Ubuntu's
+50 % / 20 s, which killed an agent session on 2026-12-17 with 22.6 GiB of RAM available. `--check` also
+reads both values back from `systemctl show user@<uid>.service` of the desktop user, so a failed reload or a
+later drop-in is drift, and an install whose reload leaves other limits loaded exits 1. A manager that cannot
+be read is named and only the file is checked. The duration needs systemd 257; an older one applies only the
+limit and the installer says so.
+
 Kill layers below the daemon, unchanged from `mem-guard.sh`:
 
 - **systemd-oomd**: `/etc/systemd/system/-.slice.d/90-memguard.conf` `ManagedOOMSwap=kill`;
@@ -479,7 +488,7 @@ Tests run both installers against a fake root and never as root:
 
 - `install.sh` of memguard accepts `MEMGUARD_ROOT=DIR` for a **staged install** too (no root
   needed, writes the files and `etc/memguard/installed.sha256` under `DIR`, never calls
-  `systemctl` or `runuser`). `modules/memguard/tests/test_install_check.py` checks the eight files and
+  `systemctl` or `runuser`). `modules/memguard/tests/test_install_check.py` checks the nine files and
   modes, the stamp lines (mode, sha256 of the rendered file, path), idempotency, drift repair, and
   that `--check` exits 0 afterwards, also with `/etc/polkit-1/rules.d` unreadable (the stamp vouches).
 - `apple-hid-battery/install.sh` runs under `APPLE_HID_ROOT` / `APPLE_HID_KVER` with stub
@@ -500,10 +509,13 @@ kernel headers and Secure Boot off for the HID module; never the workstation) ca
 
 Manual checklist, as root in the disposable machine, from a checkout of this repo:
 
-- [ ] `sudo modules/memguard/install.sh` exits 0 and prints `installed` for the eight files plus
+- [ ] `sudo modules/memguard/install.sh` exits 0 and prints `installed` for the nine files plus
       `installed /etc/memguard/installed.sha256`.
 - [ ] `ls -l /etc/memguard/installed.sha256 /usr/local/sbin/swap-drain` shows `root root`;
-      `cat /etc/memguard/installed.sha256` has eight `mode sha256 path` lines.
+      `cat /etc/memguard/installed.sha256` has nine `mode sha256 path` lines.
+- [ ] `systemctl show user@<uid of the desktop user>.service -p ManagedOOMMemoryPressureLimit
+      -p ManagedOOMMemoryPressureDurationUSec` shows the limit as 80 % (printed as a fraction of 2^32,
+      3435973836) and `1min`.
 - [ ] `modules/memguard/install.sh --check` as an unprivileged user exits 0
       (`memguard: nothing to change`); `echo $?` prints 0.
 - [ ] `sudo modules/memguard/install.sh` again prints `memguard: nothing to change`.

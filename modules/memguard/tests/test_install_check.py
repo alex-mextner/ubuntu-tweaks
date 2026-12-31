@@ -20,6 +20,7 @@ FILES = [
     ("swap-drain.service", "etc/systemd/system/swap-drain.service", 0o644),
     ("swap-drain.timer", "etc/systemd/system/swap-drain.timer", 0o644),
     ("92-memguard.sysctl.conf", "etc/sysctl.d/92-memguard.conf", 0o644),
+    ("user-oomd-pressure.conf", "etc/systemd/system/user@.service.d/60-memguard-oomd-pressure.conf", 0o644),
     ("50-memguard-swap-drain.rules", "etc/polkit-1/rules.d/50-memguard-swap-drain.rules", 0o644),
 ]
 USER = "alice"
@@ -38,8 +39,8 @@ class InstallCheck(unittest.TestCase):
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
 
-    def check(self, *args, root=True):
-        env = dict(os.environ, MEMGUARD_USER=USER)
+    def check(self, *args, root=True, env=None):
+        env = dict(os.environ, MEMGUARD_USER=USER, **(env or {}))
         if root:
             env["MEMGUARD_ROOT"] = self.root
         return subprocess.run([INSTALL, *args], env=env, capture_output=True, text=True, timeout=60)
@@ -64,6 +65,43 @@ class InstallCheck(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("+ " + self.root + "/etc/memguard/memguard.toml (new", r.stdout)
         self.assertNotIn("apply with", r.stdout)
+
+    def check_loaded(self, *properties):
+        """`--check` of a matching installation whose user manager shows these oomd properties."""
+        self.install_all()
+        fake = os.path.join(self.root, "systemctl")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\ncat <<'EOF'\n" + "".join(line + "\n" for line in properties) + "EOF\n")
+        os.chmod(fake, 0o755)
+        return self.check("--check", env={"MEMGUARD_SYSTEMCTL": fake})
+
+    def test_an_installed_drop_in_that_is_not_loaded_is_drift(self):
+        # a failed daemon-reload, or a later drop-in that restores the distro's 50 %
+        r = self.check_loaded(
+            "ManagedOOMMemoryPressureLimit=2147483648", "ManagedOOMMemoryPressureDurationUSec=[not set]"
+        )
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("daemon-reload", r.stdout)
+
+    def test_the_right_limit_with_the_distro_duration_is_drift(self):
+        r = self.check_loaded(
+            "ManagedOOMMemoryPressureLimit=3435973836", "ManagedOOMMemoryPressureDurationUSec=[not set]"
+        )
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+
+    def test_a_manager_that_shows_nothing_is_named_and_is_not_drift(self):
+        r = self.check_loaded()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("cannot read", r.stdout)
+
+    def test_loaded_oomd_limits_are_not_drift(self):
+        r = self.check_loaded("ManagedOOMMemoryPressureLimit=3435973836", "ManagedOOMMemoryPressureDurationUSec=1min")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "memguard: nothing to change"), r.stderr)
+
+    def test_a_systemd_without_the_duration_setting_is_named_and_is_not_drift(self):
+        r = self.check_loaded("ManagedOOMMemoryPressureLimit=3435973836")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("needs systemd 257", r.stdout)
 
     def test_matching_installation_is_ok_and_leaves_the_root_untouched(self):
         self.install_all()
