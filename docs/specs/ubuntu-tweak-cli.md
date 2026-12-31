@@ -479,6 +479,7 @@ switchable per machine with `[modules.<name>] enabled = false` in `machines/<hos
 | 8c | thumbnails in Files, the file chooser and the dock for 3D and web-development files | `thumbnailers` (86) |
 | 8d | cursor lag under load: the shell never swaps and wins CPU contention | `session-priority` (87) |
 | 8e | a desktop notification, naming the failed unit and its log line, when a plugged-in sound card has no PipeWire card of its own (opt-in; while off its retirement removes it) | `audio-health` (88) |
+| 8f | no "device memory is nearly full" banner for a command that only hit its own memory cap | `oom-banner` (89) |
 | 9 | GNOME settings and profile files | the settings and files phases (no module order: they follow the install phases) |
 | 10 | rig (opt-in: + tmux, omp, `ctmux`) | `rig` (100) |
 
@@ -517,6 +518,7 @@ covers all of them; `tests/test_init_pipeline.py` fails when this table and a `m
 | `thumbnailers` | 86 | `system` (user level, no root) | on |
 | `session-priority` | 87 | `system` (user level, no root) | on |
 | `audio-health` | 88 | `system` (user level, no root; retires itself while off) | off |
+| `oom-banner` | 89 | `system` (user level, no root) | on |
 | `gsconnect` | 90 | `packages` | off |
 | `allowlockedremotedesktop` | 91 | local extension link, toggle | off |
 | `autoheal` | 95 | `base` (a user timer, never root; *Reconcile and failover*, *Self-heal*) | off |
@@ -688,6 +690,22 @@ swappiness and zram are set by the memguard module (docs/specs/memguard.md § Sw
 `ignored-directories-with-content` (`.git`) already skips repository trees, and the indexer already runs at nice 19 and the idle I/O class.
 Tests: `modules/session-priority/tests`.
 
+### OOM banner (`oom-banner`)
+
+GNOME's `gsd-housekeeping` posts a critical "Application Stopped — Device memory is nearly full" banner for **any** user
+service or scope that ends with `Result=oom-kill`, without looking at the machine's memory, and has no setting. Commands
+capped on purpose (`systemd-run --user --scope -p MemoryMax=…`) raise it each time they hit their own cap (ticket #304).
+A user-level `system` module (`root = false`, order 89) writes an `OOMPolicy=continue` drop-in for `run-*.scope` and
+reloads the user manager. The kernel still ends the process over the cap, but the scope does not end as `oom-kill`, so
+no banner appears; the rest of the scope keeps running. The drop-in also wins over a caller's `-p OOMPolicy=`; a command
+that needs another policy takes a `--unit=` name outside `run-`.
+Trade-off: systemd cannot tell a unit's own cap from machine-wide exhaustion, so a kill in a `run-*` scope is never
+announced, and a scope whose name does not start with `run-` is not covered. Applications, agent sessions and services are
+untouched, so a real out-of-memory kill there is still shown. A failed reload puts the file back, so the next
+`apply` retries. Undo: `[modules.oom-banner] enabled = false` and `apply`, which removes the drop-in. `capture` never
+adopts a `50-ubuntu-tweaks-*.conf` drop-in of any module (this one, `session-priority`): it belongs to its module.
+Tests: `modules/oom-banner/tests`.
+
 ### Audio health (`audio-health`)
 
 A user-level `system` module (`root = false`, order 88, tickets #236 and #244, **off by default**; turn it on per machine with `[modules.audio-health] enabled = true` in `profile.toml` or the machine's `machine.toml`) that sends a desktop notification when a plugged-in sound card has no PipeWire card of its own. While it is off its declared retirement removes what an earlier apply installed. Full spec: [audio-health.md](audio-health.md).
@@ -801,6 +819,7 @@ After doing one, run `ubuntu-tweak apply --commit` again.
 | login shell, `brew-prefix` / `brew-install` under `--no-sudo` | `zsh`, `brew` | they need root | run without `--no-sudo`, or `chsh -s /usr/bin/zsh`; a root-owned existing prefix: `sudo chown -R <user>:<group> /home/linuxbrew/.linuxbrew` |
 | `sudo` password | every `[sudo]` action | root actions ask on the terminal | answer the prompt of `sudo` once, up front (*Elevation*; the same password covers the whole run). Without a terminal (ssh without `-t`, an agent or a sandbox with `no_new_privs`) every user-level action still runs, the root actions are listed as the root remainder with the command to run from a normal terminal, and the exit code is 6; or use a temporary NOPASSWD sudoers file for the remote run and remove it afterwards (ticket #54) |
 | user manager unreachable, or a foreign override of a setting | `session-priority` | the module reloads the user manager and reads the kernel's cgroup files back; without a session bus (ssh without a login session, a sandbox) it cannot, and an override by another drop-in or `set-property` survives a reload | run `systemctl --user daemon-reload` from the desktop session; if a value still differs, `systemctl --user cat session.slice org.gnome.Shell@ubuntu.service` shows the overriding drop-in |
+| user manager unreachable | `oom-banner` | the drop-in counts only after a reload, so without a session bus the module puts the file back | run `ubuntu-tweak apply --commit --only oom-banner` in the desktop session |
 | user manager silent while audio-health is switched off | `audio-health` | the retirement (`retire`) leaves the timer and the files alone when no user manager answers (ssh without a login session, `su`, cron): removing the units under a running timer would leave it firing at a missing script | run `ubuntu-tweak apply --commit --only audio-health` in the desktop user's own session (*Audio health*) |
 | `ssh-server` lock-out guard | `ssh-server` | `password_auth = false` with no key would lock you out | add a public key to `~/.ssh/authorized_keys` (`ssh-copy-id`) |
 | FileVault volume, or the kernel module under Secure Boot | `disks` | an encrypted APFS volume needs a password no unit can type and the module never stores; a DKMS module needs a signing key enrolled with a reboot | mount it by hand (`apfs-fuse -r <password> <device> <dir>`); or `sudo mokutil --import /var/lib/shim-signed/mok/MOK.der`, reboot, confirm; or keep the default `driver = "fuse"` (*Disks*) |

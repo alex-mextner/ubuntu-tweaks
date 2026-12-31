@@ -1,0 +1,18 @@
+description = "No false 'Application Stopped, device memory is nearly full' banner when a memory-capped command hits its own cap"
+enabled = true
+order = 89   # after audio-health (88): user level, no root
+manual = "run ubuntu-tweak apply --commit --only oom-banner in the desktop user's own session (the user manager must answer)"
+
+# gnome-settings-daemon (gsd-housekeeping) raises that critical banner for every user unit that ends with
+# Result=oom-kill, whatever the machine's free memory. Transient units that are memory-capped on purpose
+# (systemd-run --scope) get OOMPolicy=continue: the kernel still ends the process over the cap, the unit does not
+# end as oom-kill, so there is no banner. Other units keep the default and stay visible.
+[source]
+kind = "system"
+root = false
+install = "oom-banner install"
+check = "oom-banner check"
+preview = "oom-banner plan"
+retire = "oom-banner retire"
+retire_check = "oom-banner retire-check"
+retire_preview = "oom-banner retire-plan"

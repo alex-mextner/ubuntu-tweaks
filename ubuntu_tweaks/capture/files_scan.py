@@ -140,7 +140,23 @@ def _is_unit_file(rel: str) -> bool:
     return rel.startswith(f"{USER_UNIT_DIR.as_posix()}/")
 
 
+def _is_module_dropin(home: Path, rel: str) -> bool:
+    """A drop-in an engine module writes (``<unit>.d/50-ubuntu-tweaks-*.conf``), however ``rel`` is spelled."""
+    path = home / rel
+    if not (path.name.startswith("50-ubuntu-tweaks-") and path.suffix == ".conf"):
+        return False
+    units = home / USER_UNIT_DIR
+    # as named (the `.d` directory may itself be a link elsewhere) and as resolved (an alias may lead to it)
+    named = path.parent.suffix == ".d" and path.parent.parent == units
+    real = Path(os.path.realpath(path.parent))
+    return named or (real.suffix == ".d" and real.parent == Path(os.path.realpath(units)))
+
+
 def _adopt(home: Path, profile: Profile, rules: FileRules, rel: str, result: FilesResult) -> None:
+    if _is_module_dropin(home, rel):
+        # adopted into the profile it would come back after its module is switched off
+        result.skipped.append(SkippedFile(rel, "written by an ubuntu-tweaks module: the module owns it"))
+        return
     source = home / rel
     machine = rules.machine.matches(rel)
     dest = (profile.overlay_files_dir if machine else profile.files_dir) / rel

@@ -31,12 +31,15 @@ class AllowListTests(UnitCaptureCase):
         write(self.home() / USER / "demo.timer", "[Timer]\nOnCalendar=daily\n")
         write(self.home() / USER / "demo.service.d/10-limits.conf", "[Service]\nMemoryMax=1G\n")
         write(self.home() / USER / "notes.txt", "not a unit\n")
+        dropin = f"{USER}/run-.scope.d/50-ubuntu-tweaks-oom-banner.conf"
+        write(self.home() / dropin, "[Scope]\nOOMPolicy=continue\n")
         plan, _rules = make_plan(self)
         assert plan.files is not None
         self.assertEqual(
             {a.rel for a in plan.files.adopted if a.rel.startswith(USER)},
             {f"{USER}/demo.service", f"{USER}/demo.timer", f"{USER}/demo.service.d/10-limits.conf"},
         )
+        self.assertIn(dropin, {s.rel for s in plan.files.skipped})  # a module's drop-in stays the module's
 
     def test_a_unit_with_a_secret_is_skipped_alone_and_the_commit_goes_on(self) -> None:
         self.enable("clean.service")
@@ -58,6 +61,23 @@ class AllowListTests(UnitCaptureCase):
         self.assertFalse((self.home() / USER / "leaky.service").is_symlink())  # left where it was
         self.assertTrue((self.home() / USER / "clean.service").is_symlink())
         self.assertTrue((profile / "files/.config/mimeapps.list").is_file())  # the rest was captured
+
+    def test_a_module_drop_in_named_through_a_directory_alias_stays_out_of_the_profile(self) -> None:
+        write(self.home() / USER / "run-.scope.d/50-ubuntu-tweaks-oom-banner.conf", "[Scope]\nOOMPolicy=continue\n")
+        (self.home() / USER / "alias").symlink_to("run-.scope.d")
+        named = f"./{USER}/alias/50-ubuntu-tweaks-oom-banner.conf"
+        plan, _rules = make_plan(self, capture={"include_files": [named]})
+        assert plan.files is not None
+        self.assertEqual([a.rel for a in plan.files.adopted if "ubuntu-tweaks" in a.rel], [])
+        self.assertIn("ubuntu-tweaks module", {s.rel: s.reason for s in plan.files.skipped}[named])
+
+    def test_a_module_drop_in_in_a_linked_drop_in_directory_stays_out_of_the_profile(self) -> None:
+        write(self.home() / "dropins/50-ubuntu-tweaks-oom-banner.conf", "[Scope]\nOOMPolicy=continue\n")
+        (self.home() / USER).mkdir(parents=True)
+        (self.home() / USER / "run-.scope.d").symlink_to(self.home() / "dropins")
+        plan, _rules = make_plan(self)
+        assert plan.files is not None
+        self.assertEqual([a.rel for a in plan.files.adopted if "ubuntu-tweaks" in a.rel], [])
 
 
 class ProposalTests(UnitCaptureCase):
