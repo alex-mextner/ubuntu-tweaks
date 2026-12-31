@@ -92,8 +92,9 @@ export default class QuietNotifications extends Extension {
         }
 
         this._quietUntil = new Map();
-        // Apps whose quiet time was lifted: their next banner cannot lift it again.
-        this._lifted = new Set();
+        // Apps whose quiet time was lifted, with its end: a banner of theirs within it cannot
+        // lift again.
+        this._lifted = new Map();
         // Transient notifications that will get no banner, destroyed in the idle.
         this._expired = new Set();
         this._trimId = 0;
@@ -190,7 +191,9 @@ export default class QuietNotifications extends Extension {
     _trim() {
         const tray = Main.messageTray;
         for (const notification of this._expired) {
-            if (notification.isTransient && notification.source?.notifications.includes(notification) &&
+            // An update may have made it lasting or critical meanwhile.
+            if (notification.isTransient && notification.urgency < Urgency.CRITICAL &&
+                notification.source?.notifications.includes(notification) &&
                 notification !== tray._notification && !tray._notificationQueue.includes(notification))
                 notification.destroy(NotificationDestroyedReason.EXPIRED);
         }
@@ -254,18 +257,30 @@ export default class QuietNotifications extends Extension {
 
         const key = quietKey(source);
         let shownAt = now();
-        // A critical banner starts no quiet time: it is no ordinary banner of its app.
+        // A critical banner starts no quiet time: it is no ordinary banner of its app, and it
+        // ends none either.
         const quietens = notification.urgency < Urgency.CRITICAL;
-        if (quietens)
-            this._quietUntil.set(key, shownAt + QUIET_MS);
+        const until = shownAt + QUIET_MS;
+        if (quietens) {
+            // Forget what has run out, so sender names do not pile up.
+            for (const map of [this._quietUntil, this._lifted]) {
+                for (const [other, end] of map) {
+                    if (end <= shownAt)
+                        map.delete(other);
+                }
+            }
+            this._quietUntil.set(key, until);
+        }
+        // Ends the quiet time this banner started, not a later banner's.
+        const lift = () => this._quietUntil?.get(key) === until && this._quietUntil.delete(key);
         // Taken off screen before its time and not by the user (the stack's limit, an update or
         // a withdrawal): the next one may have a banner, once, or a burst would flash one for
         // every ten. Not tied to the banner actor: the tray destroys that before this runs.
         const mayLift = quietens && !this._lifted.delete(key);
         notification.connect('destroy', (_notification, reason) => {
             if (mayLift && reason !== NotificationDestroyedReason.DISMISSED && now() - shownAt < BANNER_MS &&
-                this._quietUntil?.delete(key))
-                this._lifted.add(key);
+                lift())
+                this._lifted.set(key, until);
         });
 
         const box = new St.BoxLayout({style_class: 'message-group-header', x_expand: true});
@@ -286,7 +301,7 @@ export default class QuietNotifications extends Extension {
                 this._controls = null;
             // The lock screen took the banner: it was not seen, so no quiet time for it.
             if (!Main.sessionMode.hasNotifications)
-                this._quietUntil?.delete(key);
+                lift();
         });
         source.connectObject('notify::count', () => this._updateControls(), box);
         // What queued up before this banner was shown collapses into it now.

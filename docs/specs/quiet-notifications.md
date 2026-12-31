@@ -11,7 +11,7 @@ notifications per source, shows one banner at a time and has a **Clear** button.
 |---|---|
 | Stacks per app | A sender that is not an installed app is keyed by its declared name instead of name and process |
 | Close an expanded stack | A close button in the stack's header |
-| Banners | Per source one non-critical banner waits or shows; then none for 30 s (a critical banner starts no quiet time). The quiet time is lifted when the lock screen takes the banner, and once when something else than the user takes it off screen before its 4 s (GNOME's stack limit, an update, a withdrawal). A transient notification the extension takes off the queue is not kept |
+| Banners | Per source one non-critical banner waits or shows; then none for 30 s (a critical banner starts and ends no quiet time, and what waits behind it keeps its place). The quiet time is lifted when the lock screen takes the banner, and once when something else than the user takes it off screen before its 4 s (GNOME's stack limit, an update, a withdrawal). A transient notification the extension takes off the queue is not kept |
 | "+N more", "Close all" | The counter is the source's unseen notifications. "Close all" hides the banner and the waiting app banners |
 | Fast menu | At most 50 non-critical app notifications in total, oldest dropped; an expanded stack is left alone |
 

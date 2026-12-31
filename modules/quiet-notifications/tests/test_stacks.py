@@ -55,6 +55,13 @@ class Stacks(unittest.TestCase):
         )
         self.assertEqual(got, [[1, 2], []])
 
+    def test_an_ordinary_banner_keeps_its_place_behind_a_critical_one(self):
+        got = self.run_js(
+            "return s.collapseBanners({source: 'a', urgency: 3}, [{id: 1, source: 'a', urgency: 1}],"
+            " () => false).map(n => n.id);"
+        )
+        self.assertEqual(got, [1])
+
     def test_the_history_cap_drops_the_oldest_and_never_what_is_kept(self):
         got = self.run_js(
             "const all = [{id: 1, time: 5}, {id: 2, time: 1, keep: true}, {id: 3, time: 2},"
