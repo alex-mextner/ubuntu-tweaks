@@ -29,14 +29,40 @@ class Stacks(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
-    def test_processes_of_one_app_name_share_a_stack_unnamed_and_critical_stay_apart(self):
+    def test_a_stack_is_one_sender_and_one_kind_of_message(self):
         got = self.run_js(
-            "return [s.stackPid(11, 'notify-send'), s.stackPid(12, 'notify-send'),"
-            " s.stackPid(11, ''), s.stackPid(12, 'notify-send', true)];"
+            "const key = (sender, category, title, urgent) =>"
+            " s.stackKey(sender, s.messageKind(category, title, urgent));"
+            "return [key('ci', undefined, 'Build 3 passed'), key('ci', undefined, 'Build 12 passed'),"
+            " key('ci', undefined, 'Build 3 failed'), key('bot', undefined, 'Build 3 passed'),"
+            " key('chat', 'im.received', 'Alice'), key('chat', 'im.received', 'Bob'),"
+            " key('chat', 'im.received', 'Alice', true),"
+            " key('ops', 'build\\nfailed', ''), key('ops\\nbuild', 'failed', ''),"
+            " key('ci', undefined, 'Report', true), key('ci', undefined, 'urgent Report')];"
         )
         self.assertEqual(got[0], got[1])
-        self.assertTrue(got[0])
-        self.assertEqual(got[2:], [11, 12])
+        self.assertEqual(got[4], got[5])
+        self.assertEqual(len(set(got[2:5] + got[6:] + got[:1])), 9)
+
+    def test_only_the_kill_notices_of_gnome_settings_daemon_are_dropped(self):
+        got = self.run_js(
+            # a translation that moves the application's name
+            "const de = {'%s Stopped': 'Gestoppt: %s',"
+            " 'Device memory is nearly full. %s was using a lot of memory and was forced to stop.':"
+            " 'Speicher voll. %s wurde beendet.'};"
+            "const killed = 'Device memory is nearly full. An application was using a lot of memory and was forced to stop.';"
+            "const files = 'Device memory is nearly full. Files was using a lot of memory and was forced to stop.';"
+            "const en = msgid => msgid;"
+            "return [s.isKillNotice('Files Stopped', files, en),"
+            " s.isKillNotice('Application Stopped', killed, en),"
+            " s.isKillNotice('Virtual Terminal Stopped', 'Device memory is nearly full. Virtual terminal processes"
+            " were using a lot of memory and were forced to stop.', en),"
+            " s.isKillNotice('Gestoppt: Files', 'Speicher voll. Files wurde beendet.', msgid => de[msgid] ?? msgid),"
+            " s.isKillNotice('Docker Stopped', 'The service exited.', en),"
+            " s.isKillNotice('Files Stopped', '', en),"
+            " s.isKillNotice('Low Disk Space', 'The volume has only 1 GB disk space remaining.', en)];"
+        )
+        self.assertEqual(got, [True, True, True, True, False, False, False])
 
     def test_one_waiting_banner_per_source_newest_of_the_most_urgent_wins(self):
         got = self.run_js(

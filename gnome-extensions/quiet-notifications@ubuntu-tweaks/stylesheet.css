@@ -1,0 +1,4 @@
+/* A banner that stands for a stack shows the edge of a card behind it, as the stacks in the list do. */
+.notification-banner.quiet-stacked {
+    box-shadow: 0 10px 0 -6px rgba(128, 128, 128, 0.85);
+}

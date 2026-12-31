@@ -1,23 +1,26 @@
 #!/usr/bin/env bash
 # Smoke run of the quiet-notifications extension inside a headless GNOME Shell of its own: a
 # private session bus, runtime dir, data dir, config dir and HOME, so the live shell is never
-# touched. Three runs, the first without the extension: it records what GNOME itself does at its
-# 10-per-source limit and under the lock screen, which the extension leaves unchanged.
-#   1. stock Shell members: bursts of notify-send are stacked per app, one banner with a counter
-#      and "Close all", an expanded stack closes as a whole, "Clear" empties the menu, critical
-#      notices are neither merged nor dropped;
+# touched. Runs without the extension record what GNOME itself does, to show what the extension
+# changes and what it leaves (10-per-source limit, lock screen). With it:
+#   1. stock Shell members: bursts of notify-send are stacked per sender and kind, one banner with
+#      a counter and "Close all", every banner leaves by itself, an expanded stack closes as a
+#      whole, "Clear" empties the menu, the top bar names the next calendar event;
 #   2. _notificationQueue removed while it is off, then it is enabled again (what a Shell
-#      rename looks like): one error naming that member, nothing patched.
+#      rename looks like): one error naming that member, nothing patched;
+#   3. beside the real gsd-housekeeping and a stand-in for systemd, in English and in Russian: no
+#      notice about a killed unit, its low disk space warning still shown.
 # A throwaway probe extension drives the Shell, reports what it sees and takes screenshots.
 # Screenshots are copied to $SMOKE_SHOTS when set.
-# Needs gnome-shell, notify-send and dbus-run-session; not part of scripts/ci.sh (CI has no Shell).
+# Needs gnome-shell, gsd-housekeeping (with the Russian language pack), python3-gi, notify-send,
+# gdbus and dbus-run-session; not part of scripts/ci.sh (CI has no Shell).
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 uuid=quiet-notifications@ubuntu-tweaks
-timeout_s=${SMOKE_TIMEOUT:-90}
+timeout_s=${SMOKE_TIMEOUT:-180}
 
-for tool in gnome-shell dbus-run-session notify-send; do
+for tool in gnome-shell dbus-run-session notify-send /usr/libexec/gsd-housekeeping; do
   command -v "$tool" >/dev/null || { echo "smoke: $tool is not installed" >&2; exit 2; }
 done
 
@@ -25,9 +28,41 @@ work=$(mktemp -d)
 # Services of the nested session may still be writing: a failed removal is not a failed run.
 trap 'rm -rf "$work" || true' EXIT
 
-# One headless shell: $1 = "break" to rename the member first. Leaves its log in $work/$1.log.
+# The stand-in for the user manager: owns org.freedesktop.systemd1 and, on SmokeKill, reports a
+# unit's Result=oom-kill the way systemd does.
+cat >"$work/systemd1.py" <<'PY'
+from gi.repository import Gio, GLib
+
+XML = """<node><interface name="org.freedesktop.systemd1.Manager">
+<method name="Subscribe"/><method name="SmokeKill"><arg type="s" direction="in"/></method>
+</interface></node>"""
+
+
+def called(bus, _sender, _path, _interface, method, parameters, invocation):
+    if method == "SmokeKill":
+        unit = parameters.unpack()[0]
+        escaped = "".join(c if c.isascii() and c.isalnum() else f"_{ord(c):02x}" for c in unit)
+        kind = "Scope" if unit.endswith(".scope") else "Service"
+        changed = (f"org.freedesktop.systemd1.{kind}", {"Result": GLib.Variant("s", "oom-kill")}, [])
+        bus.emit_signal(None, f"/org/freedesktop/systemd1/unit/{escaped}", "org.freedesktop.DBus.Properties",
+                        "PropertiesChanged", GLib.Variant("(sa{sv}as)", changed))
+    invocation.return_value(None)
+
+
+def acquired(bus, _name):
+    node = Gio.DBusNodeInfo.new_for_xml(XML)
+    bus.register_object("/org/freedesktop/systemd1", node.interfaces[0], called, None, None)
+
+
+Gio.bus_own_name(Gio.BusType.SESSION, "org.freedesktop.systemd1", Gio.BusNameOwnerFlags.NONE, acquired, None, None)
+GLib.MainLoop().run()
+PY
+
+# One headless shell. $1: stock (no extension), normal, break (rename a member first), kills-stock,
+# kills-en, kills-ru (with gsd-housekeeping). Leaves its log in $work/$1.log.
 run_shell() {
-  local mode=$1 root=$work/$1
+  local mode=$1 root=$work/$1 language=en
+  [[ $mode != *-ru ]] || language=ru
   mkdir -p "$root"/{run,data/gnome-shell/extensions/probe@smoke,config/glib-2.0/settings,cache,home,shots}
   chmod 700 "$root/run"
   ln -s "$repo/gnome-extensions/$uuid" "$root/data/gnome-shell/extensions/$uuid"
@@ -36,6 +71,7 @@ run_shell() {
  "session-modes": ["user", "unlock-dialog"]}
 JSON
   cat >"$root/data/gnome-shell/extensions/probe@smoke/extension.js" <<'JS'
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Shell from 'gi://Shell';
@@ -91,7 +127,8 @@ async function scenario() {
     await sleep(2000);
     run('for i in $(seq 1 12); do notify-send -a mem-sentinel "Memory report $i" "20 GB of RAM free"; done');
     await sleep(1500);
-    run('notify-send -a ci "Build passed" "main"; notify-send -a chat "Alice" "lunch?"; notify-send -a chat "Bob" "yes"');
+    run('notify-send -a ci "Build passed" "main"; notify-send -c im.received -a chat "Alice" "lunch?"; ' +
+        'notify-send -c im.received -a chat "Bob" "yes"');
     await sleep(1500);
     say(`burst banner=${banner()} stacks=${stacks()}`);
     await shot('1-burst-banner');
@@ -104,8 +141,11 @@ async function scenario() {
     say(`after-close-all banner=${banner()} stacks=${stacks()}`);
     run('notify-send -a mem-sentinel "Memory report 13" "20 GB of RAM free"');
     await sleep(1000);
-    say(`muted banner=${banner()}`);
+    const waiting = [tray._notification, ...tray._notificationQueue];
+    say(`muted banner-again=${waiting.some(n => n?.source.title === 'mem-sentinel')}`);
     await shot('2-after-close-all-banners');
+    run('for i in $(seq 14 22); do notify-send -a mem-sentinel "Memory report $i" x; done');
+    await sleep(1500);
 
     dateMenu.menu.open();
     await sleep(1500);
@@ -128,17 +168,19 @@ async function scenario() {
     await shot('6-after-clear');
     dateMenu.menu.close();
 
-    run('notify-send -a talk "Talk" a');
-    await sleep(1000);
-    run('notify-send -u critical -a power "Power critical" p; notify-send -e -a osd "Volume" 40');
-    await sleep(1000);
+    // "Close all" takes the urgent ones of its stack with it, and nothing of another stack.
+    await drain();
+    run('notify-send -u critical -a power "Power alarm 1" p; sleep 0.3; ' +
+        'notify-send -u critical -a power "Power alarm 2" p; notify-send -a talk "Talk" a');
+    await sleep(1500);
     const hide = tray._banner && findButton(tray._banner, 'Close all');
     const mapped = !!hide?.mapped;
     hide?.emit('clicked', 1);
     await sleep(1500);
-    say(`close-all-keeps button=${mapped} critical=${tray._notification?.title} transient=${stacks().includes('osd')}`);
-    tray._expireNotification();
-    await sleep(1000);
+    say(`close-all-critical button=${mapped} stacks=${stacks()}`);
+    await drain();
+    view.clear();
+    await sleep(1500);
 
     // A critical banner starts no quiet time for the app's ordinary notifications.
     run('notify-send -u critical -a mix "Mix critical" x');
@@ -162,14 +204,17 @@ async function scenario() {
     view.clear();
     await sleep(1500);
 
-    // Critical notices are never merged: none can be pushed out by a stack's limit.
+    // Urgent ones of one kind share a stack, under GNOME's limit of ten per stack.
     run('for i in $(seq 1 12); do notify-send -u critical -a mon "Alarm $i" x; done');
     await sleep(2000);
-    say(`critical-pile sources=${view._notificationSourceToGroup.size} queued=${tray._notificationQueue.length}`);
-    for (let i = 0; i < 12; i++) {
-        tray._expireNotification();
-        await sleep(600);
-    }
+    say(`critical-pile stacks=${stacks()}`);
+    view.clear();
+    await sleep(1500);
+
+    await kindsAndGtk();
+    await calendar();
+    await leaving();
+    await updateAndToggle();
     view.clear();
     await sleep(1500);
 
@@ -186,12 +231,212 @@ async function scenario() {
     await stockFacts();
 }
 
+const titles = () => Main.messageTray.getSources()
+    .flatMap(source => source.notifications.map(n => n.title)).sort().join(',');
+
+async function drain() {
+    const tray = Main.messageTray;
+    for (let i = 0; i < 30 && tray._notification; i++) {
+        tray._expireNotification();
+        await sleep(600);
+    }
+}
+
+async function kindsAndGtk() {
+    const dateMenu = Main.panel.statusArea.dateMenu;
+    const view = dateMenu._messageList._messageView;
+    const stacks = () => [...view._notificationSourceToGroup]
+        .map(([source]) => `${source.title}:${source.notifications.length}`).sort().join(',');
+
+    run('notify-send -a ci "Build 1 passed" x; notify-send -a ci "Build 2 passed" x; ' +
+        'notify-send -a ci "Build 3 failed" x; notify-send -a bot "Build 4 passed" x; ' +
+        'notify-send -u critical -a ci "Build 5 failed" x');
+    await sleep(2000);
+    say(`kinds stacks=${stacks()}`);
+    await drain();
+    dateMenu.menu.open();
+    await sleep(1500);
+    await shot('8-stacks-by-kind');
+    [...view._notificationSourceToGroup]
+        .find(([source]) => source.notifications.some(n => n.title === 'Build 3 failed'))[1].close();
+    await sleep(1500);
+    say(`kinds-closed titles=${titles()}`);
+    dateMenu.menu.close();
+    view.clear();
+    await sleep(1500);
+
+    // GTK apps keep GNOME's one stack per app, and can still withdraw from it.
+    const gtk = (method, args) => run('gdbus call --session --dest org.gtk.Notifications ' +
+        `--object-path /org/gtk/Notifications --method org.gtk.Notifications.${method} org.smoke.App ${args}`);
+    gtk('AddNotification', 'a1 "{\'title\': <\'Alarm 1\'>, \'priority\': <\'urgent\'>}"');
+    await sleep(500);
+    gtk('AddNotification', 'a2 "{\'title\': <\'Alarm 2\'>, \'priority\': <\'urgent\'>}"');
+    await sleep(500);
+    gtk('AddNotification', 'b1 "{\'title\': <\'Meeting notes\'>}"');
+    await sleep(1000);
+    say(`gtk stacks=${stacks()}`);
+    gtk('RemoveNotification', 'a2');
+    await sleep(1000);
+    say(`gtk-removed stacks=${stacks()}`);
+    await drain();
+    view.clear();
+    await sleep(1500);
+}
+
+// An update arriving while its banner is leaving strands stock's tray; and what an earlier enable
+// of the extension stacked must be stacked on, not beside.
+async function updateAndToggle() {
+    const tray = Main.messageTray;
+    const view = Main.panel.statusArea.dateMenu._messageList._messageView;
+    const uuid = 'quiet-notifications@ubuntu-tweaks';
+    view.clear();
+    await sleep(1500);
+    await drain();
+    run('notify-send -u critical -a upd "Updated while leaving" x');
+    await sleep(1500);
+    const notification = tray._notification;
+    tray._expireNotification();
+    await sleep(50);
+    // What an update by ID does (notify-send -r cannot be timed this closely).
+    notification.body = 'y';
+    notification.acknowledged = false;
+    await sleep(1000);
+    run('notify-send -a next "Next one" y');
+    await sleep(1000);
+    say(`after-update banner=${tray._notification?.title ?? 'none'}`);
+    await drain();
+    view.clear();
+    await sleep(1500);
+
+    run('notify-send -a toggle "Build 1 passed" x');
+    await sleep(1000);
+    Main.extensionManager.disableExtension(uuid);
+    await sleep(2000);
+    Main.extensionManager.enableExtension(uuid);
+    await sleep(2000);
+    run('notify-send -a toggle "Build 2 passed" x');
+    await sleep(1500);
+    say(`toggled stacks=${[...view._notificationSourceToGroup]
+        .map(([source]) => `${source.title}:${source.notifications.length}`).join(',')}`);
+    await drain();
+}
+
+// The event is in the nested session's own local calendar: GNOME's calendar server reads it.
+async function calendar() {
+    const dateMenu = Main.panel.statusArea.dateMenu;
+    const line = () => dateMenu._clockDisplay.get_next_sibling();
+    say(`calendar line=${line().visible ? line().text : ''}`);
+    await shot('9-calendar-line');
+    const source = dateMenu._eventSource;
+    const real = source.getEvents;
+    source.getEvents = () => [];
+    source.emit('changed');
+    say(`calendar-empty visible=${line().visible}`);
+    source.getEvents = real;
+    source.emit('changed');
+}
+
+// Banners leave by themselves. Nobody has touched this Shell yet (the user is idle), and then the
+// pointer rests on a banner: stock keeps an urgent one through both.
+async function leaving() {
+    const tray = Main.messageTray;
+    const view = Main.panel.statusArea.dateMenu._messageList._messageView;
+    view.clear();
+    await sleep(1500);
+    await drain();
+    const banner = () => tray._notification?.title ?? 'none';
+
+    run('notify-send -u critical -a leave "Urgent leaves" x; notify-send -e -a leave2 "Transient unseen" y');
+    await sleep(1000);
+    say(`leaving shown=${banner()}`);
+    await shot('10-urgent-banner');
+    // Past its four seconds: the next one has the screen.
+    await sleep(4500);
+    say(`deadline banner=${banner()}`);
+    await sleep(7500);
+    say(`left banner=${banner()} listed=${titles()}`);
+    await shot('11-urgent-banner-gone');
+    await drain();
+    view.clear();
+    await sleep(1500);
+
+    const pointer = Clutter.get_default_backend().get_default_seat()
+        .create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
+    const move = (x, y) => pointer.notify_absolute_motion(GLib.get_monotonic_time(), x, y);
+    move(20, 700);
+    await sleep(500);
+    // An ordinary one: stock keeps it only because of the pointer.
+    run('notify-send -a rest "Pointer rests here" x');
+    await sleep(1500);
+    const [x, y] = tray._banner.get_transformed_position();
+    const [width, height] = tray._banner.get_transformed_size();
+    move(x + width / 2, y + height / 2);
+    await sleep(1000);
+    say(`resting hover=${tray._bannerBin.hover}`);
+    await shot('12-pointer-on-banner');
+    await sleep(6000);
+    say(`rested banner=${banner()} listed=${titles()}`);
+    move(20, 700);
+    await drain();
+}
+
+// The "kills" runs: the real gsd-housekeeping (started once this says "ready") beside a stand-in
+// for systemd that reports units ending as oom-kill. Its kill notices, its low disk space warning
+// and somebody else's "Stopped".
+async function kills() {
+    const tray = Main.messageTray;
+    const dateMenu = Main.panel.statusArea.dateMenu;
+    const daemon = Main.notificationDaemon._fdoNotificationDaemon;
+    // Everything that ever enters the list, however short it stays there.
+    const listed = [];
+    const watch = source => source.connect('notification-added', (_source, n) => listed.push(n.title));
+    tray.connect('source-added', (_tray, source) => watch(source));
+    tray.getSources().forEach(watch);
+    const reportKill = unit => new Promise((resolve, reject) => Gio.DBus.session.call(
+        'org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager',
+        'SmokeKill', new GLib.Variant('(s)', [unit]), null, Gio.DBusCallFlags.NONE, -1, null, (bus, result) => {
+            try {
+                bus.call_finish(result);
+                resolve();
+            } catch (e) {
+                reject(e);
+            }
+        }));
+
+    Main.overview.hide();
+    say('ready');
+    // gsd-housekeeping starts now and subscribes to the units.
+    await sleep(6000);
+    const before = daemon._nextNotificationId;
+    for (const unit of ['app-gnome-org.gnome.Nautilus-4242.scope', 'vte-spawn-4242.scope', 'worker.service']) {
+        await reportKill(unit);
+        await sleep(1500);
+    }
+    // The IDs handed out show that the three notices did reach the Shell.
+    say(`kill-calls=${daemon._nextNotificationId - before} banner=${tray._notification?.title ?? 'none'}`);
+    await shot('1-after-kills');
+    run('notify-send -a docker "Docker Stopped" "The service exited."');
+    await sleep(700);
+    // Another program using the very words of gsd-housekeeping is not gsd-housekeeping.
+    run('notify-send -a monitor "Application Stopped" "Device memory is nearly full. An application was ' +
+        'using a lot of memory and was forced to stop."');
+    // Its first look at the disks comes a minute after its start.
+    for (let i = 0; i < 90 && !listed.some(title => /^(Low Disk Space|Заканчивается свободное)/.test(title)); i++)
+        await sleep(1000);
+    dateMenu.menu.open();
+    await sleep(1500);
+    await shot('2-list');
+    dateMenu.menu.close();
+    say(`listed=${JSON.stringify(listed)}`);
+}
+
 // What GNOME does by itself, run with and without the extension: an installed app's waiting
 // critical notice against the per-source limit, and banners the lock screen takes down.
 async function stockFacts() {
     const tray = Main.messageTray;
     const view = Main.panel.statusArea.dateMenu._messageList._messageView;
     const titles = () => tray.getSources().flatMap(source => source.notifications.map(n => n.title));
+    // The reports are of one kind (their category), the urgent notice of another.
     const app = 'notify-send -h string:desktop-entry:smokeapp';
 
     view.clear();
@@ -202,9 +447,17 @@ async function stockFacts() {
     }
     run('notify-send -a holder "Holding the screen" x');
     await sleep(700);
-    run(`${app} -u critical "Installed critical" x; for i in $(seq 1 10); do ${app} "Report $i" x; done`);
-    await sleep(2000);
+    // -w keeps the senders alive: stock empties an app's source when its first sender exits.
+    run(`${app} -w -c im.received -u critical "Installed critical" x & sleep 0.5; ` +
+        `for i in $(seq 1 10); do ${app} -w -c im.received "Report $i" x & done; wait`);
+    await sleep(2500);
     say(`fact stack-limit critical-kept=${titles().includes('Installed critical')}`);
+    view.clear();
+    await sleep(1500);
+
+    run(`${app} "Sender exited" x`);
+    await sleep(1500);
+    say(`fact sender-exited listed=${titles().includes('Sender exited')}`);
     view.clear();
     await sleep(1500);
 
@@ -247,19 +500,20 @@ export default class Probe extends Extension {
                 tray._notificationQueue = queue;
                 const state = Main.extensionManager.lookup(uuid)?.state;
                 const own = Main.notificationDaemon._fdoNotificationDaemon
-                    ._getSourceForPidAndName.toString().includes('stackPid');
+                    ._getSourceForPidAndName.toString().includes('stackKey');
                 say(`done patched=${own} state=${state}`);
             };
             rename().catch(e => console.error(`SMOKE failed: ${e}`));
             return;
         }
-        const work = GLib.getenv('QN_SMOKE_MODE') === 'stock'
-            ? async () => {
-                Main.overview.hide();
-                await sleep(2000);
-                await stockFacts();
-            }
-            : scenario;
+        const mode = GLib.getenv('QN_SMOKE_MODE');
+        const stock = async () => {
+            Main.overview.hide();
+            await sleep(2000);
+            await leaving();
+            await stockFacts();
+        };
+        const work = mode.startsWith('kills') ? kills : mode === 'stock' ? stock : scenario;
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {
             work().catch(e => console.error(`SMOKE failed: ${e}\n${e.stack}`)).finally(() => say('done'));
             return GLib.SOURCE_REMOVE;
@@ -270,34 +524,56 @@ export default class Probe extends Extension {
 }
 JS
   local enabled="'probe@smoke', '$uuid'"
-  [ "$mode" != stock ] || enabled="'probe@smoke'"
+  [[ $mode != *stock ]] || enabled="'probe@smoke'"
   mkdir -p "$root/data/applications"
   printf '[Desktop Entry]\nType=Application\nName=Smoke App\nExec=true\n' >"$root/data/applications/smokeapp.desktop"
+  printf '[Desktop Entry]\nType=Application\nName=Smoke GTK\nExec=true\n' >"$root/data/applications/org.smoke.App.desktop"
+  mkdir -p "$root/data/evolution/calendar/system"
+  printf '%s\n' 'BEGIN:VCALENDAR' 'VERSION:2.0' 'PRODID:smoke' 'BEGIN:VEVENT' 'UID:smoke-review' \
+    "DTSTAMP:$(date -u +%Y%m%dT%H%M%SZ)" "DTSTART:$(date -u -d '+10 min' +%Y%m%dT%H%M%SZ)" \
+    "DTEND:$(date -u -d '+40 min' +%Y%m%dT%H%M%SZ)" 'SUMMARY:Design review' 'END:VEVENT' 'END:VCALENDAR' \
+    >"$root/data/evolution/calendar/system/calendar.ics"
   cat >"$root/config/glib-2.0/settings/keyfile" <<EOF
 [org/gnome/shell]
 enabled-extensions=[$enabled]
 disable-user-extensions=false
 welcome-dialog-last-shown-version='999'
+
+[org/gnome/desktop/interface]
+enable-hot-corners=false
+
+# A warning for every disk, whatever its free space: gsd-housekeeping's other notice.
+[org/gnome/settings-daemon/plugins/housekeeping]
+free-percent-notify=1.0
+free-size-gb-no-notify=1000000
 EOF
   # shellcheck disable=SC2016  # expanded by the inner shell
   QN_SMOKE_MODE=$mode QN_SHOTS=$root/shots HOME=$root/home XDG_RUNTIME_DIR=$root/run XDG_DATA_HOME=$root/data \
     XDG_CONFIG_HOME=$root/config XDG_CACHE_HOME=$root/cache GSETTINGS_BACKEND=keyfile \
-    XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland \
+    XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland LC_ALL=en_US.UTF-8 LANGUAGE=$language \
     timeout "$timeout_s" dbus-run-session -- bash -c '
+      systemd1= housekeeping=
+      [[ $2 != kills* ]] || { /usr/bin/python3 -B "$3" & systemd1=$!; }
       gnome-shell --headless --wayland --no-x11 --virtual-monitor 1280x800 >"$0" 2>&1 &
       shell=$!
       for _ in $(seq 1 "$1"); do
+        if [ -n "$systemd1" ] && [ -z "$housekeeping" ] && grep -q "SMOKE ready" "$0" 2>/dev/null; then
+          WAYLAND_DISPLAY=wayland-0 /usr/libexec/gsd-housekeeping >"$0.housekeeping" 2>&1 &
+          housekeeping=$!
+        fi
         grep -q "SMOKE done" "$0" 2>/dev/null && break
         kill -0 "$shell" 2>/dev/null || break
         sleep 1
       done
-      kill "$shell" 2>/dev/null || true
-      wait "$shell" 2>/dev/null || true
-    ' "$root.log" "$timeout_s" || true
-  if [ -n "${SMOKE_SHOTS:-}" ] && [ "$mode" = normal ]; then
+      kill $housekeeping $systemd1 "$shell" 2>/dev/null || true
+      wait 2>/dev/null || true
+    ' "$root.log" "$timeout_s" "$mode" "$work/systemd1.py" || true
+  if [ -n "${SMOKE_SHOTS:-}" ]; then
     mkdir -p "$SMOKE_SHOTS"
-    cp "$root"/shots/*.png "$SMOKE_SHOTS"/ 2>/dev/null || true
-    cp "$root.log" "$SMOKE_SHOTS/shell.log"
+    for shot in "$root"/shots/*.png; do
+      [ ! -f "$shot" ] || cp "$shot" "$SMOKE_SHOTS/$mode-${shot##*/}"
+    done
+    cp "$root.log" "$SMOKE_SHOTS/$mode.log"
   fi
 }
 
@@ -306,7 +582,6 @@ fail() { echo "smoke: FAIL: $*" >&2; exit 1; }
 expect() { grep -qE "$2" "$work/$1.log" || { grep -E 'SMOKE|JS ERROR|quiet-notif' "$work/$1.log" >&2 || cat "$work/$1.log" >&2; fail "$3"; }; }
 
 facts=(
-  'SMOKE fact stack-limit critical-kept=false'
   'SMOKE fact transient-without-banner listed=true'
   'SMOKE fact lock-transient shown=true again=false listed=false'
   'SMOKE fact lock-lasting shown=true again=false listed=true'
@@ -314,31 +589,70 @@ facts=(
 run_shell stock
 grep SMOKE "$work/stock.log" || true
 for fact in "${facts[@]}"; do expect stock "$fact" "stock GNOME does not behave as recorded: $fact"; done
+expect stock 'SMOKE fact stack-limit critical-kept=false' "stock GNOME's stack limit does not behave as recorded"
+expect stock 'SMOKE fact sender-exited listed=false' "stock GNOME kept what an exited sender sent: the run proves nothing"
+expect stock 'SMOKE left banner=Urgent leaves ' "stock GNOME took an urgent banner off: the run proves nothing"
+expect stock 'SMOKE rested banner=Pointer rests here ' "stock GNOME took a banner from under the pointer"
 echo "smoke: stock GNOME without the extension: facts as recorded"
 
 run_shell normal
 grep SMOKE "$work/normal.log" || true
 for fact in "${facts[@]}"; do expect normal "$fact" "the extension changed stock behaviour: $fact"; done
 expect normal 'SMOKE burst banner=mem-sentinel queued=[0-2] stacks=chat:2,ci:1,mem-sentinel:10' \
-  "a burst did not become one banner and one stack per app"
-expect normal 'SMOKE close-all-keeps button=true critical=Power critical transient=false' \
-  "Close all was not offered, swallowed a critical notice or kept a transient one"
+  "a burst did not become one banner and one stack per sender and kind"
+expect normal 'SMOKE close-all-critical button=true stacks=talk:1$' \
+  "Close all did not remove exactly its stack, urgent notices included"
 expect normal 'SMOKE after-critical banner=Mix ordinary' "a critical banner silenced the app's ordinary one"
 expect normal 'SMOKE critical banner=Battery low queued=1' "a second critical notice did not wait"
 expect normal 'SMOKE critical next=Battery empty' "a second critical notice got no banner"
-expect normal 'SMOKE closeall-button=true counter=\+[1-9][0-9]* more' "no counter and Close all on the banner"
-expect normal 'SMOKE after-close-all banner=none stacks=chat:2,ci:1,mem-sentinel:10' \
-  "Close all did not hide every banner while keeping the list"
-expect normal 'SMOKE muted banner=none' "a muted app bannered again"
+expect normal 'SMOKE closeall-button=true counter=\+9 more' "no counter and Close all on the banner"
+expect normal 'SMOKE after-close-all banner=.* stacks=chat:2,ci:1$' "Close all did not remove its stack alone"
+expect normal 'SMOKE muted banner-again=false' "a muted stack bannered again"
 expect normal 'SMOKE closestack-button=true' "no close button on the expanded stack"
 expect normal 'SMOKE after-close-stack stacks=chat:2,ci:1 expanded=false overlay=false' \
   "closing the expanded stack failed"
 expect normal 'SMOKE after-clear messages=0 sources=0' "Clear left notifications"
-expect normal 'SMOKE critical-pile sources=12 queued=11' "critical notices were merged or dropped"
+expect normal 'SMOKE critical-pile stacks=mon:10$' "urgent notices of one kind did not stack"
+expect normal 'SMOKE kinds stacks=bot:1,ci:1,ci:1,ci:2$' "kinds, urgencies or senders were mixed in one stack"
+expect normal 'SMOKE kinds-closed titles=Build 1 passed,Build 2 passed,Build 4 passed,Build 5 failed$' \
+  "closing a stack did not remove exactly its notifications"
+expect normal 'SMOKE gtk stacks=Smoke GTK:3$' "GTK notifications left their app's stack"
+expect normal 'SMOKE gtk-removed stacks=Smoke GTK:2$' "a GTK app could not withdraw from its stack"
+expect normal 'SMOKE deadline banner=Transient unseen$' "a banner outstayed its time"
+expect normal 'SMOKE after-update banner=Next one$' "an update of a leaving banner stopped all banners"
+expect normal 'SMOKE toggled stacks=toggle:2$' "turning the extension off and on split a stack"
+expect normal 'SMOKE calendar line=in ([6-9]|10) min: Design review$' "the next event is not named by the clock"
+expect normal 'SMOKE calendar-empty visible=false' "the line stayed without an event"
+expect normal 'SMOKE fact stack-limit critical-kept=true' "another kind pushed an urgent notice out"
+expect normal 'SMOKE fact sender-exited listed=true' "a notification left the list with the process that sent it"
+expect normal 'SMOKE leaving shown=Urgent leaves' "no urgent banner appeared"
+expect normal 'SMOKE left banner=none listed=Transient unseen,Urgent leaves$' \
+  "a banner stayed with the user idle, or left the list"
+expect normal 'SMOKE resting hover=true' "the pointer never reached the banner: the run proves nothing"
+expect normal 'SMOKE rested banner=none listed=Pointer rests here$' "a banner stayed under the pointer"
 expect normal 'SMOKE flood total=50 ' "a flood of different apps was not capped"
 expect normal 'SMOKE done' "the scenario did not finish"
 if grep -nE 'JS ERROR|SMOKE failed' "$work/normal.log" >&2; then fail "a JavaScript error"; fi
 echo "smoke: stacks, banners, close and clear: OK"
+
+run_shell kills-stock
+grep SMOKE "$work/kills-stock.log" || true
+expect kills-stock 'SMOKE kill-calls=3 banner=Files Stopped$' \
+  "gsd-housekeeping posted no kill banner: the run proves nothing"
+for notice in 'Files Stopped' 'Virtual Terminal Stopped' 'Application Stopped' 'Docker Stopped' 'Low Disk Space'; do
+  expect kills-stock "SMOKE listed=.*$notice" "stock: '$notice' never appeared, the run proves nothing"
+done
+# The list holds the two other programs' notices and the low disk warning, nothing else of gsd's;
+# the warning's words show that the run really was in its language.
+for run in 'kills-en Low Disk Space' 'kills-ru Заканчивается свободное'; do
+  read -r mode warning <<<"$run"
+  run_shell "$mode"
+  grep SMOKE "$work/$mode.log" || true
+  expect "$mode" 'SMOKE kill-calls=3 banner=none$' "$mode: a kill notice got a banner, or gsd sent none"
+  expect "$mode" "SMOKE listed=\\[\"Docker Stopped\",\"Application Stopped\",\"$warning" \
+    "$mode: a kill notice entered the list, or another notice was dropped"
+done
+echo "smoke: no notice about killed units, the low disk warning stays: OK"
 
 run_shell break
 expect break 'SMOKE done patched=false' "renamed run: something was patched or the probe never reported"
