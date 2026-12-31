@@ -1,7 +1,7 @@
 {
   "uuid": "quiet-notifications@ubuntu-tweaks",
   "name": "Quiet Notifications",
-  "description": "Notifications stay in the calendar menu as one stack per app; banners do not queue up, and all of them close at once.",
+  "description": "Banners leave on their own; notifications stay in the calendar menu as one stack per sender and kind.",
   "shell-version": ["50"],
   "session-modes": ["user", "unlock-dialog"]
 }
