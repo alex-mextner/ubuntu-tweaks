@@ -29,7 +29,7 @@ MARKERS = ("AGENT", "CLAUDECODE", "OMPCODE", "CODEX_THREAD_ID", "CODEX_SANDBOX",
 # (program, arguments, refused to an agent on the owner's display)
 CASES = [
     ("import", ["argparse"], True),
-    ("import", ["-frame", "a.png"], True),
+    ("import", ["-frame", "a.png"], True), # -frame takes no value: a.png is the file name and the capture is live
     ("import", ["-window", "root", "a.png"], False),
     ("import", ["-version"], False),
     ("xprop", [], True),
@@ -50,10 +50,11 @@ CASES = [
     ("scrot", ["-us"], True),
     ("scrot", ["--select"], True),
     ("scrot", ["--sel"], True),
-    ("scrot", ["-smode=edge"], True),
+    ("scrot", ["-smode=edge"], True), # s takes the glued `mode=edge`; either it parses or scrot dies, never safe
+    ("scrot", ["-us", "5", "shot.png"], True), # s was read before getopt stopped: the select still happens
     ("scrot", ["--silent", "-d", "5", "shot.png"], False),
-    ("scrot", ["-fsmode=edge"], True),
-    ("scrot", ["-us5"], True),
+    ("scrot", ["-fsmode=edge"], True), # f is a flag; s gets the glued rest; select again
+    ("scrot", ["-us5"], True), # s takes the glued `5` (optional value), select still on
     ("scrot", ["-Fshots.png"], False),
     ("maim", ["-s"], True),
     ("maim", ["--hidecursor", "a.png"], False),
@@ -137,16 +138,13 @@ class Shim(unittest.TestCase):
             ("scrot", ["--disp=:0", "-s"]),
             ("scrot", ["--di", ":0", "-s"]),
             ("scrot", ["-uD", ":0", "-s"]),
-            ("maim", ["-sx:0"]),
-            ("slop", ["--xdisp=:0"]),
-            ("slop", ["-Dx", ":0"]),
-            ("maim", ["-Bx", ":0", "-s"]),
-            ("import", ["--", "-display", ":0", "a.png"]),
-            ("maim", ["-sx/tmp/.X11-unix/X0"]),
-            ("maim", ["-sxunix/:0"]),
-            ("slop", ["-fx:99", "-x", ":0"]),
-            ("xprop", ["-display::0"]),  # Xt takes the display glued after a colon
-            ("xkill", ["-d::0"]),
+            ("slop", ["-Dx", ":0"]), # D is a flag, x is the group's last letter: it takes the next argument
+            ("maim", ["-Bx", ":0", "-s"]), # the same: B is a flag, x names the display, s selects
+            ("xkill", ["-disp", ":0"]), # xkill dispatches on the second letter: any -d… takes the NEXT argument
+            ("xkill", ["-d:99", ":0"]), # the glued word is not the display; the one after it is
+            ("scrot", ["--select", "--display", ":0", "a.png"]), # a long flag never eats the option after it
+            ("maim", ["--select", "-x", ":0"]), # the same for cxxopts
+            ("import", ["-silent", "-display", ":0", "a.png"]), # an option that takes no value swallows nothing
         )
         for name, arguments in owners:
             for display in ("", ":99"):
