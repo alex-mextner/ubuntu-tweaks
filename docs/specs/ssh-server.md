@@ -32,6 +32,29 @@ The checker reads the same files sshd does. A file that exists but the desktop u
 `0600` `50-cloud-init.conf`) makes `check` fail with exit 1 and the file's name rather than guess a
 different configuration than the root install sees; make it readable (mode 644).
 
+### Optional operator recovery login
+
+Keep `PermitRootLogin no` in the global configuration. If a host needs a recovery login, keep its
+host-specific policy in a separate root-owned OpenSSH drop-in. Restrict the exception to a single
+operator and a literal source address; neither the address nor the public key belongs in a portable
+profile. The following uses placeholders:
+
+```text
+Match User root Address <operator-address>
+    PermitRootLogin prohibit-password
+    AuthenticationMethods publickey
+    AllowUsers root@<operator-address>
+Match all
+```
+
+The `AllowUsers` match matters when the global list allows only named desktop users. Give root's
+`authorized_keys` only the intended operator's public key and limit that row with `from=`; keep
+the file at mode 0600. Keep a recovery connection and a timed rollback open while applying the
+drop-in. Validate the syntax with `sshd -t` and the two source policies with `sshd -T -C`. Confirm
+a new root connection from the operator and refusal from a different source before cancelling
+the rollback. Verify the desktop user still connects after the reload. The Ubuntu Tweaks module
+does not rewrite this site-specific policy or manage the key.
+
 **The module does not change `Port`, `AllowUsers`, `ListenAddress` or any other sshd setting that is
 already there**: a machine's own `sshd_config.d` is its business (this machine's
 `99-moshi-tailscale.conf` keeps working as it is). The stock Ubuntu `sshd_config` is already a sane
