@@ -1,0 +1,14 @@
+description = "TMPDIR=$HOME/.cache/tmp for the user's session (environment.d): scratch on disk, not in the tmpfs /tmp"
+enabled = true
+
+[source]
+kind = "system"
+root = false
+install = "tmpdir install"
+check = "tmpdir check"
+preview = "tmpdir plan"
+
+[[coverage]]
+match = ["file:~/.config/environment.d", "file:~/.config/user-tmpfiles.d"]
+class = "tracked"
+reason = "rendered from [modules.tmpdir] by modules/tmpdir; the files adapter lists these two directories whole"

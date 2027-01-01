@@ -1,0 +1,17 @@
+description = "tmpfs /tmp capped (8G, 200k inodes) and scratch left by agent tools aged out after a day (root)"
+# On everywhere: a machine whose /tmp is on disk (tmp.mount masked) gets the age-out rules
+# and an unused drop-in, and the running-mount fact is skipped.
+enabled = true
+manual = "push or discard every git clone under /tmp that the install lists as holding unsaved work, and free /tmp below the cap if it says /tmp is above it, then run apply again"
+
+[source]
+kind = "system"
+root = true
+install = "tmp-scratch install"
+check = "tmp-scratch check"
+preview = "tmp-scratch plan"
+
+[[coverage]]
+match = ["etc:/etc/systemd/system/tmp.mount.d"]
+class = "tracked"
+reason = "rendered from [modules.tmp-scratch] by modules/tmp-scratch"

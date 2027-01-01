@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -76,7 +77,7 @@ class StagedScript(Staged):
         result = self.run_script("check")
         self.assertEqual(result.returncode, 3)
         self.assertIn("missing /etc/sysctl.d/60-inotify.conf", result.stdout)
-        self.assertIn("the kernel allows 2048 inotify instances per user: now 128", result.stdout)
+        self.assertIn("the kernel allows at least 2048 inotify instances per user: now 128", result.stdout)
 
     def test_install_writes_the_drop_in_with_the_value(self):
         result = self.run_script("install")
@@ -116,7 +117,7 @@ class StagedScript(Staged):
         plan = self.run_script("plan").stdout
         self.assertIn("-fs.inotify.max_user_instances=64", plan)
         self.assertIn("+fs.inotify.max_user_instances=2048", plan)
-        self.assertIn("sysctl --system", plan)
+        self.assertIn("sysctl --pattern", plan)
 
     def test_bad_options_are_refused_before_anything_is_written(self):
         for options in (
@@ -153,7 +154,7 @@ class Converge(Staged):
     def test_sysctl_runs_after_the_file_is_written_and_the_kernel_follows(self):
         sysctl = FakeSysctl(self.root)
         output = self.apply(self.module(sysctl))
-        self.assertEqual(sysctl.calls, [["sysctl", "--system"]])
+        self.assertEqual(sysctl.calls, [script.SYSCTL_COMMAND])
         self.assertIn("is now 2048", output)
         self.assertEqual(self.module(sysctl).findings()[-1].ok, True)
 
@@ -163,7 +164,7 @@ class Converge(Staged):
         (self.root / script.LIVE_VALUE).write_text("128\n")  # a reboot that did not read the file
         sysctl.calls.clear()
         self.apply(self.module(sysctl))
-        self.assertEqual(sysctl.calls, [["sysctl", "--system"]])
+        self.assertEqual(sysctl.calls, [script.SYSCTL_COMMAND])
 
     def test_a_clean_machine_runs_nothing(self):
         sysctl = FakeSysctl(self.root)
@@ -173,8 +174,30 @@ class Converge(Staged):
         self.assertEqual(sysctl.calls, [])
 
     def test_a_later_sysctl_file_that_wins_is_reported(self):
-        with self.assertRaisesRegex(ModuleError, "sets it again"):
+        with self.assertRaisesRegex(ModuleError, "sets it lower again"):
             self.apply(self.module(FakeSysctl(self.root, ignores=True)))
+
+    def test_sysctl_touches_only_the_inotify_key(self):
+        # procps stops reading options at --system, so --pattern must come first
+        self.assertLess(script.SYSCTL_COMMAND.index("--pattern"), script.SYSCTL_COMMAND.index("--system"))
+        pattern = re.compile(script.SYSCTL_COMMAND[script.SYSCTL_COMMAND.index("--pattern") + 1])
+        self.assertTrue(pattern.search("fs.inotify.max_user_instances"))
+        self.assertFalse(pattern.search("fs.inotify.max_user_watches"))
+
+    def test_a_higher_limit_in_force_is_never_lowered_even_when_the_file_is_written(self):
+        (self.root / script.LIVE_VALUE).write_text("8192\n")
+        sysctl = FakeSysctl(self.root)
+        module = self.module(sysctl)
+        self.assertTrue(module.findings()[-1].ok)
+        self.assertNotIn("--pattern", " ".join(module.plan()))
+        self.apply(module)
+        self.assertEqual(sysctl.calls, [])
+        self.assertEqual((self.root / script.LIVE_VALUE).read_text().strip(), "8192")
+
+    def test_plan_on_a_converged_machine_says_nothing_to_change(self):
+        sysctl = FakeSysctl(self.root)
+        self.apply(self.module(sysctl))
+        self.assertEqual(self.module(sysctl).plan(), ["nothing to change"])
 
     def test_a_failing_sysctl_is_reported(self):
         with self.assertRaises(CommandError):

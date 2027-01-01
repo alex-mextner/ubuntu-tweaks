@@ -1,0 +1,346 @@
+#!/usr/bin/python3 -B
+"""tmp-scratch module: a size cap for the tmpfs /tmp and an age-out of the scratch tools leave in it.
+
+    tmp-scratch check|status|plan|install     install as root (sudo)
+
+Options (`[modules.tmp-scratch]`): `size` (default "8G"), `max_inodes` (default "200k"), `age` (default "1d"),
+`patterns` (names under /tmp aged out; default review-cli-omp-*, bunx-*, uv-*, tmp*, hyp*, omp-sshots*).
+Writes /etc/systemd/system/tmp.mount.d/10-ubuntu-tweaks-size.conf (the cap, for the next boot) and
+/etc/tmpfiles.d/tmp-scratch.conf (one `e` rule per pattern, run by the stock systemd-tmpfiles-clean.timer), reloads
+systemd and remounts the running /tmp with the cap when what it holds fits under it. Before it writes anything it
+looks for git clones under /tmp (depth 1 and 2) with unsaved work (uncommitted files, commits no remote has, stash)
+and stops with `needs manual` listing them: the cap and the next reboot would lose them silently.
+`TMP_SCRATCH_ROOT=DIR` stages the two files and the clone scan below DIR (tests; needs no root, no mount, no systemd).
+The TMPDIR half of the story is the `tmpdir` module (which also ages out its own directory).
+Spec: docs/specs/tmp-scratch.md.
+"""
+
+from __future__ import annotations
+
+import os
+import pwd
+import re
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ubuntu_tweaks.managed_files import MARKER, ManagedFile, ManagedFiles  # noqa: E402
+from ubuntu_tweaks.module_script import Finding, ModuleError, NeedsManual, main, module_config  # noqa: E402
+from ubuntu_tweaks.process import Process  # noqa: E402
+
+ROOT_ENV = "TMP_SCRATCH_ROOT"
+MOUNT_DROP_IN = "etc/systemd/system/tmp.mount.d/10-ubuntu-tweaks-size.conf"
+TMPFILES = "etc/tmpfiles.d/tmp-scratch.conf"
+TMP = "tmp"
+OPTIONS = {"size", "max_inodes", "age", "patterns"}
+DEFAULT_PATTERNS = ("review-cli-omp-*", "bunx-*", "uv-*", "tmp*", "hyp*", "omp-sshots*")
+SIZE = re.compile(r"([1-9]\d*)([KMGT]?)", re.IGNORECASE)  # no leading zero: the kernel would read it as octal
+PAGE = (
+    4096  # the kernel rounds a tmpfs size up to whole pages; a cap that is not a multiple would never read back equal
+)
+FILTER_KEY = re.compile(r"filter\..+\.(clean|smudge|process)")
+AGE = re.compile(r"[1-9]\d*[smhdw]")
+PATTERN = re.compile(r"[A-Za-z0-9._*?\[\]-]+")
+UNITS = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
+GIT_TIMEOUT = 10.0  # per call; the engine gives the whole preview 60 s
+# The stock tmp.mount Options with only the two limits replaced; usrquota is kept (graceful: old kernels skip it).
+STOCK_TMP_MOUNT = ("/usr/lib/systemd/system/tmp.mount", "/lib/systemd/system/tmp.mount")
+MOUNT_OPTIONS = "mode=1777,strictatime,nosuid,nodev,size={size},nr_inodes={inodes},x-systemd.graceful-option=usrquota"
+
+
+def _count(option: str, value: object) -> tuple[str, int]:
+    found = SIZE.fullmatch(value) if isinstance(value, str) else None
+    if not found or int(found.group(1)) == 0:
+        raise ModuleError(f'[modules.tmp-scratch] {option} must be a string like "8G" or "200k" (K, M, G, T; not zero)')
+    return value, int(found.group(1)) * UNITS[found.group(2).upper()]
+
+
+def _page_aligned(size: int) -> int:
+    return -(-size // PAGE) * PAGE
+
+
+class Options:
+    def __init__(self, options: Mapping[str, object], *, ram_bytes: int | None = None) -> None:
+        unknown = sorted(set(options) - OPTIONS)
+        if unknown:
+            raise ModuleError(f"[modules.tmp-scratch] unknown option(s): {', '.join(unknown)}")
+        self.size, self.size_bytes = _count("size", options.get("size", "8G"))
+        self.size_bytes = _page_aligned(self.size_bytes)
+        if ram_bytes is not None and self.size_bytes > ram_bytes // 2:
+            # Never raise /tmp above the stock half of RAM: a small machine would end up with a /tmp as big as its RAM.
+            self.size_bytes = ram_bytes // 2 // PAGE * PAGE
+            self.size = str(self.size_bytes)
+        self.inodes, self.max_inodes = _count("max_inodes", options.get("max_inodes", "200k"))
+        age = options.get("age", "1d")
+        if not isinstance(age, str) or not AGE.fullmatch(age):
+            raise ModuleError('[modules.tmp-scratch] age must look like "1d" (a number and one of s, m, h, d, w)')
+        self.age = age
+        patterns = options.get("patterns", list(DEFAULT_PATTERNS))
+        if not isinstance(patterns, list) or not all(isinstance(item, str) for item in patterns):
+            raise ModuleError("[modules.tmp-scratch] patterns must be a list of names (globs) under /tmp")
+        for pattern in patterns:
+            if not PATTERN.fullmatch(pattern) or pattern.strip("*?.") == "" or ".." in pattern:
+                raise ModuleError(
+                    f"[modules.tmp-scratch] patterns: {pattern!r} is not a name under /tmp "
+                    "(letters, digits, . _ - and the glob characters * ? [ ]; not just * ? or dots, no ..)"
+                )
+        self.patterns = tuple(dict.fromkeys(patterns))
+
+
+def render_mount_drop_in(options: Options) -> str:
+    return (
+        f"{MARKER} (tmp-scratch): change [modules.tmp-scratch] in the profile instead.\n"
+        "# /tmp is a tmpfs: its pages live in RAM and spill into swap. The stock cap is half of RAM and a million\n"
+        "# inodes, which agent scratch filled (25 GB, 8,700 entries) until the machine stalled.\n"
+        "[Mount]\n"
+        f"Options={MOUNT_OPTIONS.format(size=options.size, inodes=options.inodes)}\n"
+    )
+
+
+def render_tmpfiles(options: Options) -> str:
+    rules = "".join(f"e /{TMP}/{pattern} - - - {options.age}\n" for pattern in options.patterns)
+    return (
+        f"{MARKER} (tmp-scratch): change [modules.tmp-scratch] in the profile instead.\n"
+        "# Scratch that tools leave under /tmp. `e` ages the CONTENTS of every directory the glob matches (the empty\n"
+        "# directory itself stays, and a plain file at the top level is not touched).\n"
+        "# Run by systemd-tmpfiles-clean.timer; the stock `q /tmp 10d` line still covers the rest.\n"
+        f"{rules}"
+    )
+
+
+def _fmt(value: float) -> str:
+    for unit in ("B", "K", "M", "G"):
+        if value < 1024 or unit == "G":
+            return f"{value:.1f}{unit}" if unit != "B" else f"{int(value)}B"
+        value /= 1024
+    return str(value)
+
+
+class TmpScratch(ManagedFiles):
+    name = "tmp-scratch"
+
+    def __init__(self, root: Path, options: Options, process: Process, *, is_root: bool, staged: bool) -> None:
+        self._process = process
+        self._staged = staged  # no mount, no systemd below a staged root
+        self._unmanaged_mount = None if staged else self._foreign_tmp_mount()
+        files = [ManagedFile(root / TMPFILES, render_tmpfiles(options))]
+        if self._unmanaged_mount is None:
+            files.insert(0, ManagedFile(root / MOUNT_DROP_IN, render_mount_drop_in(options)))
+        super().__init__(root, files, is_root=is_root)
+        self._options = options
+
+    def _foreign_tmp_mount(self) -> str | None:
+        """Why the tmp.mount drop-in must not be written, or None when tmp.mount is the vendor unit nobody changed: a
+        drop-in's `Options=` replaces the whole list, so on an fstab /tmp (maybe a disk) or a hand-edited unit it would
+        break the mount or undo the admin's options."""
+        fragment = self._process.query(["systemctl", "show", "-P", "FragmentPath", "tmp.mount"], timeout=20)
+        if fragment.returncode != 0:
+            return "systemctl cannot describe tmp.mount"
+        if fragment.stdout.strip() not in STOCK_TMP_MOUNT:
+            return f"tmp.mount is not the stock unit ({fragment.stdout.strip() or 'masked or from /etc/fstab'})"
+        dropins = self._process.query(["systemctl", "show", "-P", "DropInPaths", "tmp.mount"], timeout=20)
+        others = [path for path in dropins.stdout.split() if Path(path) != Path("/") / MOUNT_DROP_IN]
+        return f"tmp.mount has other drop-ins ({', '.join(others)})" if others else None
+
+    # -- the running /tmp ------------------------------------------------------------------------------------
+
+    def _live_tmpfs(self) -> os.statvfs_result | None:
+        """statvfs of /tmp when it is a tmpfs (a disk /tmp, or a staged root, has no cap to apply)."""
+        if self._staged:
+            return None
+        found = self._process.query(["findmnt", "-no", "FSTYPE", "--target", "/tmp"], timeout=20)
+        return os.statvfs("/tmp") if found.returncode == 0 and found.stdout.strip() == "tmpfs" else None
+
+    def _live_state(self) -> tuple[str, str]:
+        """``("ok" | "remount" | "full" | "none", detail)``."""
+        stat = self._live_tmpfs()
+        if stat is None:
+            return "none", ""
+        size, inodes = stat.f_blocks * stat.f_frsize, stat.f_files
+        used, used_inodes = size - stat.f_bavail * stat.f_frsize, stat.f_files - stat.f_ffree
+        if self._unmanaged_mount is not None or (
+            size <= self._options.size_bytes and inodes <= self._options.max_inodes
+        ):
+            return "ok", ""  # a /tmp already at or under the cap (a stricter admin choice) is never raised
+        detail = f"now {_fmt(size)} and {inodes} inodes"
+        if used > self._options.size_bytes or used_inodes > self._options.max_inodes:
+            return "full", f"{detail}; it holds {_fmt(used)} in {used_inodes} inodes, above the cap"
+        return "remount", detail
+
+    def extra_findings(self) -> list[Finding]:
+        state, detail = self._live_state()
+        if state == "none":
+            return []
+        if self._unmanaged_mount is not None:
+            return []
+        return [
+            Finding(
+                state == "ok",
+                f"the running /tmp is at most {self._options.size} and {self._options.inodes} inodes",
+                detail,
+                manual=state == "full",
+            )
+        ]
+
+    def needs_converge(self) -> bool:
+        return self._live_state()[0] in ("remount", "full")
+
+    # -- unsaved work ----------------------------------------------------------------------------------------
+
+    def _owner(self, repo: Path) -> int | None:
+        """The uid git may be run as in this clone: its owner's, and only when that is the caller's own account or root
+        is dropping to it. Anyone else's repository is never entered (its config can name programs git would run)."""
+        try:
+            owner = (repo / ".git").stat().st_uid
+        except OSError:  # gone since it was listed
+            return None
+        return owner if self._staged or os.geteuid() in (0, owner) else None
+
+    def _run_git(self, repo: Path, owner: int, options: list[str], argv: tuple[str, ...]) -> tuple[bool, str]:
+        command = ["git", *options, "--no-optional-locks", "-C", str(repo), *argv]
+        if not self._staged and os.geteuid() == 0 and owner != 0:
+            try:
+                account = pwd.getpwuid(owner).pw_name
+            except KeyError:
+                return False, ""
+            # the account's own groups and HOME: its global ignore file decides what counts as untracked
+            command = ["setpriv", f"--reuid={account}", "--init-groups", "--reset-env", *command]
+        result = self._process.query(command, timeout=GIT_TIMEOUT)
+        return result.returncode == 0, result.stdout
+
+    def _git(self, repo: Path, owner: int, *argv: str) -> tuple[bool, str]:
+        options = ["-c", "core.fsmonitor=false", "-c", "log.showSignature=false"]
+        # a `.gitattributes` filter named in the repository's own config would run a program on `status`
+        _, names = self._run_git(repo, owner, [], ("config", "--name-only", "--get-regexp", r"^filter\."))
+        for name in names.split():
+            found = FILTER_KEY.fullmatch(name)
+            if found:
+                options += ["-c", f"{name}="]
+        return self._run_git(repo, owner, options, argv)
+
+    def _clones(self) -> list[Path]:
+        top = self._root / TMP
+        if not top.is_dir():
+            return []
+        found: list[Path] = []
+        for child in sorted(top.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                continue
+            try:
+                if (child / ".git").exists():
+                    found.append(child)
+                    continue
+                found += [
+                    grand for grand in sorted(child.iterdir()) if not grand.is_symlink() and (grand / ".git").exists()
+                ]
+            except OSError:
+                continue  # not readable (a root-only private directory): not ours to judge
+        return found
+
+    def unsaved_clones(self) -> list[str]:
+        """One line per clone under /tmp that holds work nowhere else has."""
+        lines: list[str] = []
+        for repo in self._clones():
+            owner = self._owner(repo)
+            if owner is None or not self._git(repo, owner, "rev-parse", "--git-dir")[0]:
+                continue  # somebody else's, or a bare `.git` directory that is no repository: nothing of ours to lose
+            reasons: list[str] = []
+            ok_status, status = self._git(repo, owner, "status", "--porcelain")
+            if (repo / ".git").is_file():
+                # a linked worktree shares its branches and stash with the repository it came from: only its files
+                # exist nowhere else
+                ok_log = ok_stash = True
+                log = stash = ""
+            else:
+                # --all covers a detached HEAD; fetched tags are somebody else's history, the stash is asked below
+                exclude = ("--exclude=refs/stash", "--exclude=refs/tags/*")
+                ok_log, log = self._git(repo, owner, "log", *exclude, "--all", "--not", "--remotes", "--oneline")
+                ok_stash, stash = self._git(repo, owner, "stash", "list")
+            if not (ok_status and ok_log and ok_stash):
+                reasons.append("could not be inspected")
+            if status.strip():
+                reasons.append(f"{len(status.splitlines())} uncommitted file(s)")
+            if log.strip():
+                reasons.append(f"{len(log.splitlines())} commit(s) no remote has")
+            if stash.strip():
+                reasons.append(f"{len(stash.splitlines())} stash entr{'y' if len(stash.splitlines()) == 1 else 'ies'}")
+            if reasons:
+                lines.append(f"{self.shown(repo)}: {', '.join(reasons)}")
+        return lines
+
+    def _has_work(self) -> bool:
+        return bool(self._stale_files()) or self.needs_converge()
+
+    def blocked(self) -> str | None:
+        if not self._has_work():
+            return None
+        unsaved = self.unsaved_clones()
+        if not unsaved:
+            return None
+        return (
+            "git clones under /tmp hold work that exists nowhere else, and the cap (and the next reboot) would lose it: "
+            "push or discard each, then run apply again: " + "; ".join(unsaved)
+        )
+
+    # -- converge --------------------------------------------------------------------------------------------
+
+    def extra_plan(self, changed: bool) -> list[str]:
+        lines = [f"  note: no tmp.mount cap is written: {self._unmanaged_mount}"] if self._unmanaged_mount else []
+        if changed and not self._staged and not self._unmanaged_mount:
+            lines.append("  systemctl daemon-reload")
+        state, detail = self._live_state()
+        if state == "remount":
+            lines.append(
+                f"  mount -o remount,size={self._options.size},nr_inodes={self._options.inodes} /tmp ({detail})"
+            )
+        elif state == "full":
+            lines.append(f"  needs manual: /tmp is {detail}: the cap applies at the next boot, or free it first")
+        return lines
+
+    def converge(self, changed: bool) -> None:
+        if self._staged:
+            return
+        if changed and not self._unmanaged_mount:
+            self._process.execute(["systemctl", "daemon-reload"])
+        state, detail = self._live_state()
+        if state == "remount":
+            self._process.execute(
+                ["mount", "-o", f"remount,size={self._options.size},nr_inodes={self._options.inodes}", "/tmp"]
+            )
+            after, why = self._live_state()
+            if after != "ok":
+                raise ModuleError(f"remounting /tmp did not apply the cap ({why or after})")
+            sys.stdout.write(f"/tmp is now capped at {self._options.size} and {self._options.inodes} inodes\n")
+        elif state == "full":
+            raise NeedsManual(
+                f"/tmp is {detail}: the cap is in place for the next boot; free /tmp, then run apply again"
+            )
+
+
+def build(env: Mapping[str, str]) -> TmpScratch:
+    staged = env.get(ROOT_ENV)
+    ram = None if staged else os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    options = Options(module_config(env), ram_bytes=ram)
+    return TmpScratch(
+        Path(staged) if staged else Path("/"),
+        options,
+        Process(),
+        is_root=bool(staged) or os.geteuid() == 0,
+        staged=bool(staged),
+    )
+
+
+def cli(argv: list[str]) -> int:
+    try:
+        module = build(os.environ)
+    except ModuleError as error:
+        sys.stderr.write(f"tmp-scratch: {error}\n")
+        return 1
+    return main(module, argv, out=sys.stdout, err=sys.stderr)
+
+
+if __name__ == "__main__":
+    sys.exit(cli(sys.argv[1:]))

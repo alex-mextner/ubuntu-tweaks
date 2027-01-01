@@ -5,7 +5,8 @@
 
 Option (`[modules.inotify-limits]`): `max_user_instances` (integer, default 2048). Ubuntu's default is 128, which
 several dev servers, file watchers and test runs of one user exhaust (EMFILE from inotify_init). The module owns the
-drop-in, applies it with `sysctl --system` when the file changed or the running kernel does not carry the value
+drop-in, applies it with `sysctl --pattern <the key> --system` when the running kernel is below the value (a higher limit in
+force is kept; at the next boot the file sets its own value, as sysctl.d applies files in name order)
 (the kernel value is a fact of `check`, so a file that was edited back and a boot that did not read it both show).
 `INOTIFY_LIMITS_ROOT=DIR` stages the file and the proc value below DIR (tests; needs no root, runs no sysctl).
 Spec: docs/specs/inotify-limits.md.
@@ -30,6 +31,8 @@ DROP_IN = "etc/sysctl.d/60-inotify.conf"
 LIVE_VALUE = "proc/sys/fs/inotify/max_user_instances"
 DEFAULT_INSTANCES = 2048
 LARGEST_INSTANCES = 2**31 - 1
+# Only this key: a bare `--system` would also put every other runtime-tuned setting back to its file value.
+SYSCTL_COMMAND = ["sysctl", "--pattern", r"^fs\.inotify\.max_user_instances$", "--system"]  # --system ends option parsing
 
 
 def parse_instances(options: Mapping[str, object]) -> int:
@@ -68,31 +71,37 @@ class InotifyLimits(ManagedFiles):
         except (FileNotFoundError, ValueError):
             return None
 
+    def _satisfied(self) -> bool:
+        """The option is a minimum: a higher limit set elsewhere on the machine is not drift and is never lowered."""
+        live = self._live()
+        return live is not None and live >= self._instances
+
     def extra_findings(self) -> list[Finding]:
         live = self._live()
         return [
             Finding(
-                live == self._instances,
-                f"the kernel allows {self._instances} inotify instances per user",
-                "" if live == self._instances else f"now {live if live is not None else 'unreadable'}",
+                self._satisfied(),
+                f"the kernel allows at least {self._instances} inotify instances per user",
+                "" if self._satisfied() else f"now {live if live is not None else 'unreadable'}",
             )
         ]
 
     def needs_converge(self) -> bool:
-        return self._live() != self._instances
+        return not self._satisfied()
 
     def extra_plan(self, changed: bool) -> list[str]:
-        return ["  sysctl --system"]
+        return [f"  {' '.join(SYSCTL_COMMAND)}"] if self.needs_converge() else []
 
     def converge(self, changed: bool) -> None:
-        if self._staged:
-            return
-        self._process.execute(["sysctl", "--system"])
+        if self._staged or self._satisfied():
+            return  # a higher limit is in force already: running sysctl could only lower it to this file's value
+        self._process.execute(SYSCTL_COMMAND)
         live = self._live()
-        if live != self._instances:
+        if not self._satisfied():
             raise ModuleError(
-                f"sysctl --system ran, but {LIVE_VALUE} is {live}, not {self._instances}: "
-                "a later file in /etc/sysctl.d or /usr/lib/sysctl.d sets it again (sysctl --system --pattern inotify)"
+                f"sysctl ran, but {LIVE_VALUE} is {live}, below {self._instances}: a later file (/etc/sysctl.conf, "
+                "or one in /etc/sysctl.d, /run/sysctl.d or /usr/lib/sysctl.d sorting after 60-inotify.conf) "
+                "sets it lower again"
             )
         sys.stdout.write(f"fs.inotify.max_user_instances is now {live}\n")
 

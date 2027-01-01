@@ -2,7 +2,7 @@
 # The repo's checks, run by .github/workflows/ci.yml and runnable locally as-is: ShellCheck
 # on shell scripts, ruff + a compile pass on Python (including extensionless scripts with a
 # python shebang), every modules/*/tests unittest suite, a syntax check of the GNOME
-# extensions' JavaScript (ES modules, as GNOME Shell loads them) and JSON validation.
+# extensions' JavaScript (ES modules, as GNOME Shell loads them), JSON validation and the /tmp scratch lint.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -48,6 +48,8 @@ if [ ${#json_files[@]} -gt 0 ]; then
     python3 -m json.tool "$f" >/dev/null || status=1
   done
 fi
+echo "== scratch under /tmp"
+scripts/check-tmp-scratch.sh || status=1
 for tests in modules/*/tests; do
   [ -d "$tests" ] || continue
   echo "== unittest $tests"

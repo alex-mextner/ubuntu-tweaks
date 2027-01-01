@@ -14,14 +14,18 @@ and the next `inotify_init` fails with `EMFILE` (hyper-saas `gh-ship` tests). Th
 | Fact | Checked by |
 |---|---|
 | `/etc/sysctl.d/60-inotify.conf` equals the rendered text (a managed header, then `fs.inotify.max_user_instances=2048`) | file read |
-| the running kernel reports that value | `/proc/sys/fs/inotify/max_user_instances` |
+| the running kernel reports that value or more | `/proc/sys/fs/inotify/max_user_instances` |
 
-`install` (as root) writes the file (mode 644, atomically) and runs `sysctl --system` when the file changed **or** the
-kernel does not carry the value (a file that was edited back, or a boot that did not read it). It then reads the proc
-value again and fails with a message when a later file in `/etc/sysctl.d` or `/usr/lib/sysctl.d` overrides it. A file
-that exists and was not written by the module is copied to `/var/backups/ubuntu-tweaks/inotify-limits/<UTC stamp>/`
-before it is replaced (the machine's hand-made one-liner is such a file: its content is the same, the header is new).
-A second `apply` reports nothing to change and runs no `sysctl`. `plan` prints the diff and `sysctl --system`.
+`install` (as root) writes the file (mode 644, atomically) and, when the running kernel is below the value (a file
+that was edited back, or a boot that did not read it), runs `sysctl --pattern <the key> --system`: only that key, so no
+other runtime-tuned setting is reset (`--pattern` must precede `--system`, which ends procps' option parsing). A higher
+limit already in force counts as satisfied and the module never lowers it at run time; at the next boot systemd applies
+the `sysctl.d` files in name order, so `60-inotify.conf` sets its own value unless a later file overrides it. After
+sysctl it reads the proc value again and fails when a later file (`/etc/sysctl.conf`, or one in `/etc/sysctl.d`,
+`/run/sysctl.d`, `/usr/lib/sysctl.d` sorting after it) sets it lower again. A file that exists and was not written by
+the module is copied to `/var/backups/ubuntu-tweaks/inotify-limits/<UTC stamp>/` before it is replaced (the machine's
+hand-made one-liner is such a file: its content is the same, the header is new).
+A second `apply` reports nothing to change and runs no `sysctl`. `plan` prints the diff and the sysctl command, or `nothing to change`.
 
 Option `[modules.inotify-limits] max_user_instances` (integer 1 to 2147483647, default 2048); anything else is refused
 before a write.
@@ -30,7 +34,8 @@ before a write.
 
 `INOTIFY_LIMITS_ROOT=DIR` stages the drop-in and a stand-in `proc/sys/fs/inotify/max_user_instances` below `DIR`; no
 root, no `sysctl`. `modules/inotify-limits/tests` run the staged scripts, and the real converge step against a fake
-`sysctl` (runs once after a write, again for a wrong kernel value, never when clean, reports an overriding file).
+`sysctl` (runs after a write only when the kernel is below the value, again for a wrong kernel value, never when clean or when a
+higher limit is in force, reports an overriding file).
 
 ## Coverage
 
