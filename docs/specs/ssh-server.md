@@ -19,9 +19,10 @@ Facts, in the order `status` prints them:
    documents for a non-default port);
 5. `ssh.service` is enabled;
 6. ... and active;
-7. systemd has loaded the current unit files (`systemctl show -p NeedDaemonReload` is `no`): a
+7. `/run/sshd` exists: an active listener cannot start a new session without the privilege-separation directory;
+8. systemd has loaded the current unit files (`systemctl show -p NeedDaemonReload` is `no`): a
    `daemon-reload` that failed after a drop-in was written is drift again, not forgotten;
-8. sshd accepts connections on every `(address, port)` its configuration names: the `Port` lines
+9. sshd is listening on every `(address, port)` its configuration names: the `Port` lines
    (default 22) and the `ListenAddress` lines, read from `/etc/ssh/sshd_config` and its `Include`
    chain (a `Match` block ends a file's global part), compared with `ss -H -ltn`; a wildcard
    socket covers a named address of its own family (`*` covers both, `0.0.0.0` only IPv4, `::` only IPv6: sshd sets `IPV6_V6ONLY`), a host
@@ -75,10 +76,11 @@ the installer cannot tell which user to protect (a root shell without `sudo`), w
 `Include` line overrides the drop-in (the file just written is removed again). Without the option an
 existing file is left as it is (disabling a module never uninstalls).
 
-*Install order and validation.* As root: `apt-get install -y openssh-server` when missing; write the
-password-policy drop-in (rolled back when `sshd -t` rejects it); `sshd -t` **before** anything is
-restarted or the unit drop-in is written, so a rejected run leaves no file behind and the next run still
-reloads systemd; the unit drop-in, then `systemctl daemon-reload` when systemd says it is needed;
+*Install order and validation.* As root: `apt-get install -y openssh-server` when missing; ensure
+`/run/sshd` exists, since `sshd -t` runs before systemd would create it; write the password-policy
+drop-in (rolled back when `sshd -t` rejects it); `sshd -t` **before** anything is restarted or the
+unit drop-in is written, so a rejected run leaves no configuration or unit file behind;
+the unit drop-in, then `systemctl daemon-reload` when systemd says it is needed;
 `disable --now ssh.socket` when socket activation is on; `enable ssh.service`; `reset-failed` + `start`
 when it is not active; otherwise `restart` when the socket was just switched off (the running sshd
 was started by the socket and holds systemd's listener, so it must re-exec to bind `sshd_config`'s
