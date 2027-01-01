@@ -1,0 +1,14 @@
+description = "fstrim.timer runs daily instead of Ubuntu's weekly: a drop-in in /etc/systemd/system/fstrim.timer.d (root)"
+enabled = true
+
+[source]
+kind = "system"
+root = true
+install = "fstrim-daily install"
+check = "fstrim-daily check"
+preview = "fstrim-daily plan"
+
+[[coverage]]
+match = ["etc:/etc/systemd/system/fstrim.timer.d"]
+class = "tracked"
+reason = "the daily schedule drop-in written by modules/fstrim-daily"

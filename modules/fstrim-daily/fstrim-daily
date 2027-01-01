@@ -1,0 +1,117 @@
+#!/usr/bin/python3 -B
+"""fstrim-daily module: a drop-in that makes fstrim.timer run daily instead of weekly.
+
+    fstrim-daily check|status|plan|install     install as root (sudo)
+
+Ubuntu trims once a week; a nearly full SSD slows writes to about a second each long before that (#328). The facts:
+`/etc/systemd/system/fstrim.timer.d/00-daily.conf` is in place, and the timer systemd has loaded is enabled, active,
+persistent and carries the `daily` calendar. Triggers another drop-in adds to it are left alone; one that replaces the
+`daily` calendar shows as drift. The file is this module's own: it is rewritten, never merged or backed up.
+Spec: docs/specs/fstrim-daily.md.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ubuntu_tweaks.managed_files import MARKER  # noqa: E402
+from ubuntu_tweaks.module_script import Finding, Module, ModuleError, module_config, run_cli, write_file  # noqa: E402
+from ubuntu_tweaks.process import Process  # noqa: E402
+
+TIMER = "fstrim.timer"
+# 00: the empty OnCalendar= also clears every trigger set before it, so nothing but the vendor unit may sort earlier
+DROP_IN = f"etc/systemd/system/{TIMER}.d/00-daily.conf"
+TEXT = (
+    f"{MARKER} (fstrim-daily).\n"
+    "# A nearly full SSD slows down within days without TRIM; the vendor default is weekly.\n"
+    "[Timer]\n"
+    "OnCalendar=\n"
+    "OnCalendar=daily\n"
+    "Persistent=true\n"
+)
+PROPERTIES = ("TimersCalendar", "Unit", "Persistent", "UnitFileState", "ActiveState", "NeedDaemonReload")
+SHOW = ["systemctl", "show", TIMER, *(f"--property={name}" for name in PROPERTIES)]
+REQUIRED = (
+    "Unit=fstrim.service",
+    "Persistent=yes",
+    "UnitFileState=enabled",
+    "ActiveState=active",
+    "NeedDaemonReload=no",
+)
+# `daily` as systemd prints it in a `TimersCalendar={ OnCalendar=... ; next_elapse=... }` line
+DAILY = "OnCalendar=*-*-* 00:00:00 ;"
+
+
+class FstrimDaily(Module):
+    name = "fstrim-daily"
+
+    def __init__(self, root: Path, process: Process, *, is_root: bool) -> None:
+        self._drop_in = root / DROP_IN
+        self._process = process
+        self._is_root = is_root
+
+    def findings(self) -> list[Finding]:
+        try:
+            # `check` runs as the desktop user: a directory or file closed to others is drift, not a crash
+            written = (
+                self._drop_in.read_bytes() == TEXT.encode()
+                and self._drop_in.stat().st_mode & 0o7777 == 0o644
+                and self._drop_in.parent.stat().st_mode & 0o7777 == 0o755
+            )
+        except OSError:
+            written = False  # missing or unreadable: install rewrites it
+        shown = self._process.query(SHOW, timeout=20)
+        lines = shown.stdout.splitlines()
+        if shown.returncode != 0:
+            unmet = [f"systemctl show failed: {shown.stderr.strip() or shown.returncode}"]
+        else:
+            unmet = [want for want in REQUIRED if want not in lines]
+            if not any(line.startswith("TimersCalendar=") and DAILY in line for line in lines):
+                unmet.insert(0, "a daily calendar")
+        return [
+            Finding(written, f"/{DROP_IN}", "" if written else "missing or differs"),
+            Finding(not unmet, f"{TIMER} runs daily", f"wants {', '.join(unmet)}" if unmet else ""),
+        ]
+
+    def _converged(self) -> bool:
+        return all(finding.ok for finding in self.findings())
+
+    def plan(self) -> list[str]:
+        if self._converged():
+            return ["nothing to change"]
+        return [f"write /{DROP_IN}", f"systemctl daemon-reload, enable and restart {TIMER}"]
+
+    def apply(self) -> None:
+        if not self._is_root:
+            raise ModuleError("must run as root (ubuntu-tweak runs it through sudo)")
+        if self._converged():
+            sys.stdout.write("nothing to change\n")
+            return
+        write_file(self._drop_in, TEXT, 0o644)
+        self._drop_in.parent.chmod(0o755)
+        for argv in (["daemon-reload"], ["enable", TIMER], ["restart", TIMER]):
+            self._process.execute(["systemctl", *argv])
+        unmet = "; ".join(finding.line() for finding in self.findings() if not finding.ok)
+        if unmet:
+            raise ModuleError(
+                f"still not as declared after the restart: {unmet}. Look for a later drop-in that overrides it "
+                f"(systemctl cat {TIMER}); in a container the vendor timer never starts: disable the module there"
+            )
+        sys.stdout.write(f"{TIMER} now runs daily\n")
+
+
+def build(env: Mapping[str, str]) -> FstrimDaily:
+    options = module_config(env)
+    if options:
+        raise ModuleError(f"[modules.fstrim-daily] takes no options, got: {', '.join(sorted(options))}")
+    return FstrimDaily(Path("/"), Process(), is_root=os.geteuid() == 0)
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli("fstrim-daily", build, sys.argv[1:]))
