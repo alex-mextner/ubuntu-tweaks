@@ -46,6 +46,7 @@ PACKAGE = "openssh-server"
 SERVICE = "ssh.service"
 SOCKET = "ssh.socket"
 SSHD = "/usr/sbin/sshd"
+SSHD_RUNTIME_DIR = "run/sshd"
 SSHD_CONFIG = "etc/ssh/sshd_config"
 AUTH_DROPIN = "etc/ssh/sshd_config.d/00-ubuntu-tweaks.conf"
 UNIT_DROPIN = "etc/systemd/system/ssh.service.d/10-ubuntu-tweaks-tailscale.conf"
@@ -358,6 +359,7 @@ class SshServer(Module):
         )
         found.append(Finding(self._unit_is("is-enabled", SERVICE, "enabled"), f"{SERVICE} enabled"))
         found.append(Finding(self._unit_is("is-active", SERVICE, "active"), f"{SERVICE} active"))
+        found.append(Finding(self._path(SSHD_RUNTIME_DIR).is_dir(), f"/{SSHD_RUNTIME_DIR} exists"))
         found.append(Finding(not self._needs_daemon_reload(), f"systemd has loaded the current {SERVICE} files"))
         _, listing = self._query("ss", "-H", "-ltn")
         listeners = parse_listeners(listing)
@@ -432,6 +434,11 @@ class SshServer(Module):
             raise ModuleError("must run as root (ubuntu-tweak runs it through sudo)")
         if not self._installed():
             apt_get(self._process, "install", "-y", PACKAGE)
+        # ssh.service creates this directory at startup, but sshd -t needs it first.
+        try:
+            self._path(SSHD_RUNTIME_DIR).mkdir(mode=0o755, exist_ok=True)
+        except OSError as error:
+            raise ModuleError(f"cannot prepare OpenSSH runtime directory: {error}") from error
         settings = read_sshd_settings(self._root)
 
         config_changed = self._apply_password_policy(settings) if self._password_auth is not None else None

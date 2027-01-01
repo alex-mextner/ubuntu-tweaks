@@ -117,6 +117,8 @@ class FakeMachine(Process):
             lines = [f"LISTEN 0 128 {host}:{port} 0.0.0.0:*" for host, port in self.listeners()]
             return CommandResult(0, "\n".join(lines), "")
         if argv == [ssh.SSHD, "-t"]:
+            if not (self.root / "run/sshd").is_dir():
+                return CommandResult(255, "", "Missing privilege separation directory: /run/sshd")
             return CommandResult(0 if self.sshd_ok else 255, "", "" if self.sshd_ok else "bad configuration option")
         return CommandResult(127, "", f"{argv[0]}: not faked")
 
@@ -148,6 +150,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        (self.root / "run").mkdir()
         self.home = self.root / "home/alice"
         (self.home / ".ssh").mkdir(parents=True)
         self.account = Account("alice", self.home, 1000)
@@ -351,6 +354,25 @@ class Install(Base):
         )
         # the machine's own configuration is untouched
         self.assertEqual((self.root / "etc/ssh/sshd_config.d/99-moshi-tailscale.conf").read_text(), MOSHI)
+
+    def test_validation_succeeds_before_the_service_creates_its_runtime_directory(self):
+        self.write("etc/ssh/sshd_config", STOCK_CONFIG)
+        machine = FakeMachine(self.root)
+
+        self.module(machine).apply()
+
+        self.assertIn(("systemctl", "start", "ssh.service"), machine.executed)
+
+    def test_runtime_directory_is_repaired_when_the_listener_is_already_active(self):
+        self.write("etc/ssh/sshd_config", STOCK_CONFIG)
+        machine = FakeMachine(self.root, active=True, enabled=True)
+        module = self.module(machine)
+
+        self.assertEqual([fact.subject for fact in module.findings() if not fact.ok], ["/run/sshd exists"])
+        module.apply()
+
+        self.assertTrue(all(fact.ok for fact in module.findings()))
+        self.assertEqual(machine.executed, [])
 
     def test_second_run_changes_nothing(self):
         machine = self.tailscale_box()

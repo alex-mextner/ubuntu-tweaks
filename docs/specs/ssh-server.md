@@ -19,9 +19,10 @@ Facts, in the order `status` prints them:
    documents for a non-default port);
 5. `ssh.service` is enabled;
 6. ... and active;
-7. systemd has loaded the current unit files (`systemctl show -p NeedDaemonReload` is `no`): a
+7. `/run/sshd` exists: an active listener cannot start a new session without the privilege-separation directory;
+8. systemd has loaded the current unit files (`systemctl show -p NeedDaemonReload` is `no`): a
    `daemon-reload` that failed after a drop-in was written is drift again, not forgotten;
-8. sshd accepts connections on every `(address, port)` its configuration names: the `Port` lines
+9. sshd is listening on every `(address, port)` its configuration names: the `Port` lines
    (default 22) and the `ListenAddress` lines, read from `/etc/ssh/sshd_config` and its `Include`
    chain (a `Match` block ends a file's global part), compared with `ss -H -ltn`; a wildcard
    socket covers a named address of its own family (`*` covers both, `0.0.0.0` only IPv4, `::` only IPv6: sshd sets `IPV6_V6ONLY`), a host
@@ -30,6 +31,29 @@ Facts, in the order `status` prints them:
 The checker reads the same files sshd does. A file that exists but the desktop user cannot read (a
 `0600` `50-cloud-init.conf`) makes `check` fail with exit 1 and the file's name rather than guess a
 different configuration than the root install sees; make it readable (mode 644).
+
+### Optional operator recovery login
+
+Keep `PermitRootLogin no` in the global configuration. If a host needs a recovery login, keep its
+host-specific policy in a separate root-owned OpenSSH drop-in. Restrict the exception to a single
+operator and a literal source address; neither the address nor the public key belongs in a portable
+profile. The following uses placeholders:
+
+```text
+Match User root Address <operator-address>
+    PermitRootLogin prohibit-password
+    AuthenticationMethods publickey
+    AllowUsers root@<operator-address>
+Match all
+```
+
+The `AllowUsers` match matters when the global list allows only named desktop users. Give root's
+`authorized_keys` only the intended operator's public key and limit that row with `from=`; keep
+the file at mode 0600. Keep a recovery connection and a timed rollback open while applying the
+drop-in. Validate the syntax with `sshd -t` and the two source policies with `sshd -T -C`. Confirm
+a new root connection from the operator and refusal from a different source before cancelling
+the rollback. Verify the desktop user still connects after the reload. The Ubuntu Tweaks module
+does not rewrite this site-specific policy or manage the key.
 
 **The module does not change `Port`, `AllowUsers`, `ListenAddress` or any other sshd setting that is
 already there**: a machine's own `sshd_config.d` is its business (this machine's
@@ -75,10 +99,11 @@ the installer cannot tell which user to protect (a root shell without `sudo`), w
 `Include` line overrides the drop-in (the file just written is removed again). Without the option an
 existing file is left as it is (disabling a module never uninstalls).
 
-*Install order and validation.* As root: `apt-get install -y openssh-server` when missing; write the
-password-policy drop-in (rolled back when `sshd -t` rejects it); `sshd -t` **before** anything is
-restarted or the unit drop-in is written, so a rejected run leaves no file behind and the next run still
-reloads systemd; the unit drop-in, then `systemctl daemon-reload` when systemd says it is needed;
+*Install order and validation.* As root: `apt-get install -y openssh-server` when missing; ensure
+`/run/sshd` exists, since `sshd -t` runs before systemd would create it; write the password-policy
+drop-in (rolled back when `sshd -t` rejects it); `sshd -t` **before** anything is restarted or the
+unit drop-in is written, so a rejected run leaves no configuration or unit file behind;
+the unit drop-in, then `systemctl daemon-reload` when systemd says it is needed;
 `disable --now ssh.socket` when socket activation is on; `enable ssh.service`; `reset-failed` + `start`
 when it is not active; otherwise `restart` when the socket was just switched off (the running sshd
 was started by the socket and holds systemd's listener, so it must re-exec to bind `sshd_config`'s
